@@ -1004,6 +1004,7 @@ test('resumed Hermes sessions omit usage-less hermes-history points from trend c
   // Real session indices (#13, #14) are preserved on the axis/tooltips.
   assert.match(cacheSection.text(), /13\./u);
   assert.match(cacheSection.text(), /14\./u);
+  assert.doesNotMatch(el('session-overview').text(), /仅包含所选 pi 分支/u);
 
   // Pure hermes-history session without agentUsage hides the empty SVG chart and shows a one-line notice.
   const pure = await page(

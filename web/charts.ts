@@ -1461,25 +1461,19 @@ export function renderOverview(
       );
       grid.append(card);
     }
-    section.append(
-      grid,
-      node(
-        'p',
-        t(
-          `共 ${capturedCount} 条历史记录；当前用量来自 ${fullAgent} 本地数据库记录的会话与模型级累计统计（不含单轮用量明细）。输入包含缓存读取与写入，缓存命中率按累计输入 token 加权。`,
-          `${capturedCount} historical records; totals come from ${fullAgent} session- and model-level cumulative stats (no per-turn usage stored). Input includes cache reads/writes; cache hit rate is weighted by cumulative input tokens.`,
-        ),
-        'muted overview-hint',
+    const fallbackNote = node(
+      'p',
+      t(
+        `共 ${capturedCount} 条历史记录；当前用量来自 ${fullAgent} 本地数据库记录的会话与模型级累计统计（不含单轮用量明细）。输入包含缓存读取与写入，缓存命中率按累计输入 token 加权。`,
+        `${capturedCount} historical records; totals come from ${fullAgent} session- and model-level cumulative stats (no per-turn usage stored). Input includes cache reads/writes; cache hit rate is weighted by cumulative input tokens.`,
       ),
-      node(
-        'p',
-        t(
-          '费用按当前已保存的官方价格快照基于模型级累计用量估算，并非实际账单；缺少价格映射的模型未计入费用。',
-          'Costs are estimated from saved official pricing snapshots using cumulative per-model usage (not actual billing); models without pricing entries are excluded.',
-        ),
-        'muted overview-hint',
-      ),
+      'muted overview-hint',
     );
+    fallbackNote.title = t(
+      '费用按当前已保存的官方价格快照估算（非实际账单）；缺少价格映射的模型未计入。',
+      'Costs are estimated from saved official pricing snapshots (not actual billing); models without pricing entries are excluded.',
+    );
+    section.append(grid, fallbackNote);
     return;
   }
   metric(t('输入 token', 'Input Tokens'), format(input), input.length);
@@ -1522,27 +1516,19 @@ export function renderOverview(
     );
     grid.append(card);
   }
-  section.append(
-    grid,
-    node(
-      'p',
-      t(
-        `共 ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}`,
-        `${capturedCount} requests total; figures accumulate across requests with historical context counted each time. Cache hit rate is weighted by input tokens with complete cache data.${histories.length ? ' Merged with Pi history usage; unconfirmed duplicates may be double-counted, input includes cache reads/writes, and missing data is excluded.' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' History usage not yet loaded.' : ''}`,
-      ),
-      'muted overview-hint',
+  const overviewNote = node(
+    'p',
+    t(
+      `共 ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}`,
+      `${capturedCount} requests total; figures accumulate across requests with historical context counted each time. Cache hit rate is weighted by input tokens with complete cache data.${histories.length ? ' Merged with Pi history usage; unconfirmed duplicates may be double-counted, input includes cache reads/writes, and missing data is excluded.' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' History usage not yet loaded.' : ''}`,
     ),
+    'muted overview-hint',
   );
-  section.append(
-    node(
-      'p',
-      t(
-        '费用按当前已保存的官方价格快照估算，并非实际账单；仅包含所选 pi 分支和捕获记录。无法确认重复时可能重复计入，缺少价格、时段或用量的记录未计入。',
-        'Costs are estimated from saved official pricing snapshots (not actual billing) for the selected Pi branch and captured requests only. Unconfirmed duplicates may be double-counted; records missing pricing, timestamps, or usage are excluded.',
-      ),
-      'muted overview-hint',
-    ),
+  overviewNote.title = t(
+    `费用按当前已保存的官方价格快照估算（非实际账单）；${histories.length ? '包含所选 Pi 分支与捕获记录，无法确认重复时可能重复计入；' : ''}缺少价格、时段或用量的记录未计入。`,
+    `Costs are estimated from saved official pricing snapshots (not actual billing); ${histories.length ? 'includes the selected Pi branch and captured requests (unconfirmed duplicates may be double-counted); ' : ''}records missing pricing, timestamps, or usage are excluded.`,
   );
+  section.append(grid, overviewNote);
 }
 
 export function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[] {
