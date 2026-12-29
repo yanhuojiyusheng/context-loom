@@ -96,6 +96,11 @@ function topLevelInlinePartTexts(value: unknown): Map<number, string> {
   return texts;
 }
 
+function shortToolCallId(callId: string): string {
+  const sep = callId.indexOf('|');
+  return sep > 0 ? callId.slice(0, sep) : callId;
+}
+
 function anchorKey(anchor: ContextAnchor | { kind: 'tail' }): string {
   switch (anchor.kind) {
     case 'system':
@@ -103,9 +108,9 @@ function anchorKey(anchor: ContextAnchor | { kind: 'tail' }): string {
     case 'tail':
       return 'tail';
     case 'tool_result':
-      return `tool_result:${anchor.callId}`;
+      return `tool_result:${shortToolCallId(anchor.callId)}`;
     case 'tool_call':
-      return `tool_call:${anchor.callId}${anchor.block ? ':block' : ''}`;
+      return `tool_call:${shortToolCallId(anchor.callId)}${anchor.block ? ':block' : ''}`;
     case 'message':
       return `message:${anchor.role}:${anchor.contentHash}:${anchor.occurrence}`;
   }
@@ -695,10 +700,10 @@ function simulateSelectionCacheImpact(): SimulatedCacheResult | null {
     list.push(unit);
     byMsg.set(unit.messageIndex, list);
     const item = items[unit.messageIndex];
-    if (unit.kind === 'call') pairedCallIds.add(unit.callId);
+    if (unit.kind === 'call') pairedCallIds.add(shortToolCallId(unit.callId));
     else if (unit.kind === 'message' && item) {
-      if (item.callId) pairedCallIds.add(item.callId);
-      for (const cid of item.pairedWithCallIds ?? []) pairedCallIds.add(cid);
+      if (item.callId) pairedCallIds.add(shortToolCallId(item.callId));
+      for (const cid of item.pairedWithCallIds ?? []) pairedCallIds.add(shortToolCallId(cid));
     }
   }
 
@@ -724,11 +729,11 @@ function simulateSelectionCacheImpact(): SimulatedCacheResult | null {
         chosen.length > 0 &&
         allUnits.every((u) => chosen.some((c) => c.id === u.id)));
     const pairedDropped =
-      Boolean(item.callId && pairedCallIds.has(item.callId)) ||
+      Boolean(item.callId && pairedCallIds.has(shortToolCallId(item.callId))) ||
       (item.pairedWithCallIds !== undefined &&
         item.pairedWithCallIds.length > 0 &&
         !item.effectiveText.trim() &&
-        item.pairedWithCallIds.every((cid) => pairedCallIds.has(cid)));
+        item.pairedWithCallIds.every((cid) => pairedCallIds.has(shortToolCallId(cid))));
 
     if (wholeMsg || pairedDropped) {
       eff = 0;
@@ -1232,15 +1237,15 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
       const p = previewByIndex.get(idx);
       if (!p) continue;
       keysToDrop.add(anchorKey(p.anchor));
-      if (p.callId) callIdsToDrop.add(p.callId);
-      for (const cid of p.pairedWithCallIds ?? []) callIdsToDrop.add(cid);
+      if (p.callId) callIdsToDrop.add(shortToolCallId(p.callId));
+      for (const cid of p.pairedWithCallIds ?? []) callIdsToDrop.add(shortToolCallId(cid));
     }
     const relatedOpIds = new Set<string>();
     for (const item of editorData.preview.items) {
       if (!item.opId || (item.status !== 'deleted' && item.status !== 'paired-deleted')) continue;
       if (
-        (item.callId && callIdsToDrop.has(item.callId)) ||
-        item.pairedWithCallIds?.some((callId) => callIdsToDrop.has(callId))
+        (item.callId && callIdsToDrop.has(shortToolCallId(item.callId))) ||
+        item.pairedWithCallIds?.some((callId) => callIdsToDrop.has(shortToolCallId(callId)))
       ) {
         relatedOpIds.add(item.opId);
       }
@@ -1250,7 +1255,7 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
       if (keysToDrop.has(anchorKey(op.anchor))) return false;
       if (
         (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
-        callIdsToDrop.has(op.anchor.callId)
+        callIdsToDrop.has(shortToolCallId(op.anchor.callId))
       )
         return false;
       return true;
@@ -1267,8 +1272,8 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
 
   if (action.kind === 'revert_message') {
     const callIds = new Set<string>([
-      ...(preview.callId ? [preview.callId] : []),
-      ...(preview.pairedWithCallIds ?? []),
+      ...(preview.callId ? [shortToolCallId(preview.callId)] : []),
+      ...(preview.pairedWithCallIds ?? []).map(shortToolCallId),
     ]);
     // Undoing a paired-deleted result card must also drop the parent message delete op that
     // triggered the paired deletion, otherwise the draft keeps the whole group deleted.
@@ -1276,8 +1281,8 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
     for (const item of editorData.preview.items) {
       if (!item.opId || (item.status !== 'deleted' && item.status !== 'paired-deleted')) continue;
       if (
-        (item.callId && callIds.has(item.callId)) ||
-        item.pairedWithCallIds?.some((callId) => callIds.has(callId))
+        (item.callId && callIds.has(shortToolCallId(item.callId))) ||
+        item.pairedWithCallIds?.some((callId) => callIds.has(shortToolCallId(callId)))
       ) {
         relatedOpIds.add(item.opId);
       }
@@ -1287,7 +1292,7 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
       if (anchorKey(op.anchor) === aKey) return false;
       if (
         (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
-        callIds.has(op.anchor.callId)
+        callIds.has(shortToolCallId(op.anchor.callId))
       )
         return false;
       return true;
@@ -1303,10 +1308,14 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
   }
 
   if (action.kind === 'revert_call') {
+    const targetCallId = shortToolCallId(action.callId);
     const relatedOpIds = new Set<string>();
     for (const item of editorData.preview.items) {
       if (!item.opId || (item.status !== 'deleted' && item.status !== 'paired-deleted')) continue;
-      if (item.callId === action.callId || item.pairedWithCallIds?.includes(action.callId)) {
+      if (
+        (item.callId && shortToolCallId(item.callId) === targetCallId) ||
+        item.pairedWithCallIds?.some((cid) => shortToolCallId(cid) === targetCallId)
+      ) {
         relatedOpIds.add(item.opId);
       }
     }
@@ -1315,7 +1324,7 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
         !relatedOpIds.has(op.id) &&
         !(
           (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
-          op.anchor.callId === action.callId
+          shortToolCallId(op.anchor.callId) === targetCallId
         ),
     );
     return mutateDraft({ ...draft, ops: nextOps }, t('已恢复工具调用块', 'Tool call restored'));

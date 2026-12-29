@@ -347,6 +347,7 @@ function replaceSystemContent(content: unknown, newText: string, partIndex?: num
 function compactSystemContent(content: unknown): unknown {
   if (!Array.isArray(content)) return content;
   return content.filter((item) => {
+    if (typeof item === 'string') return item.length > 0;
     const type = String(object(item).type ?? '');
     if (type !== 'text' && type !== 'input_text' && type !== 'output_text') return true;
     return String(object(item).text ?? '').length > 0;
@@ -2604,7 +2605,7 @@ interface ResponsesRewriteGroup {
 
 function isAssistantResponsesItem(item: Record<string, unknown>): boolean {
   if (item.type === 'reasoning' || item.type === 'function_call') return true;
-  return item.type === 'message' && item.role === 'assistant';
+  return (item.type === 'message' || item.type === undefined) && item.role === 'assistant';
 }
 
 function responsesReasoningText(item: Record<string, unknown>): string {

@@ -16,8 +16,8 @@ import {
   previewContextEdit,
   rewriteRequestPayload,
 } from '../src/context-edit.ts';
-import { requestContext } from '../src/protocol.ts';
-import { responsesRequest } from '../src/responses.ts';
+import { requestContext, restoreResponsesMessageSemantics } from '../src/protocol.ts';
+import { isResponsesReasoningMessage, responsesRequest } from '../src/responses.ts';
 import { createLoomServer } from '../src/server.ts';
 
 async function listen(server: ReturnType<typeof createServer>) {
@@ -3425,4 +3425,100 @@ test('system 纯字符串 content 数组按 partIndex 局部替换保持数组�
   const output = rewritten.payload.messages as Array<{ content: unknown }>;
   assert.deepEqual(output[0]?.content, ['FIRST', 'SECOND']);
   assert.equal(rewritten.summary.unmatchedOps, 0);
+});
+
+test('system 纯字符串 content 数组清空一项后转发不再保留空字符串元素', () => {
+  const payload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'system', content: ['first', 'second'] },
+      { role: 'user', content: 'hi' },
+    ],
+  };
+  const messages = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = base.items[0]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear-part0', op: 'replace_text', anchor, text: '', partIndex: 0 }],
+  };
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.changed, true);
+  const output = rewritten.payload.messages as Array<{ content: unknown }>;
+  assert.deepEqual(output[0]?.content, ['second']);
+});
+
+test('restoreResponsesMessageSemantics 兼容旧库持久化的无 reasoning 字段的加密思考项', () => {
+  const raw = JSON.stringify({
+    id: 'resp_legacy_enc',
+    object: 'response',
+    model: 'o3',
+    output: [
+      { id: 'rs_1', type: 'reasoning', summary: [], encrypted_content: 'enc_blob_123' },
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'final answer' }],
+      },
+    ],
+  });
+  // Legacy persisted response messages omitted `reasoning: ''` for encrypted-only reasoning items.
+  const legacyStored = [
+    {
+      role: 'assistant',
+      reasoning_details: [{ type: 'reasoning.encrypted', data: 'enc_blob_123' }],
+    },
+    { role: 'assistant', content: 'final answer' },
+  ];
+  const restored = restoreResponsesMessageSemantics(legacyStored, raw, {
+    model: 'o3',
+    input: [{ role: 'user', content: 'hello' }],
+  });
+  assert(Array.isArray(restored));
+  assert.equal(isResponsesReasoningMessage(restored[0]), true);
+});
+
+test('Responses 分组转发将省略 type 的 assistant EasyInputMessage 归入同一助手轮次', () => {
+  const payload = {
+    model: 'gpt-5',
+    input: [
+      { role: 'user', content: 'run tool' },
+      { id: 'rs_1', type: 'reasoning', summary: [{ type: 'summary_text', text: 'plan' }] },
+      { role: 'assistant', content: 'running now' },
+      { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'bash', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+    ],
+  };
+  const anchor: ContextAnchor = {
+    kind: 'message',
+    role: 'assistant',
+    contentHash: hashCanonicalText('running now'),
+    occurrence: 0,
+    baseline: 'pi-current',
+  };
+  const plan: ContextEditPlan = {
+    baselineSource: 'pi-current',
+    presetIds: [],
+    ops: [
+      { id: 'strip-1', op: 'strip_reasoning', anchor },
+      { id: 'edit-1', op: 'replace_text', anchor, text: 'updated text' },
+    ],
+  };
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.changed, true);
+  assert.equal(rewritten.summary.unmatchedOps, 0);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  assert.equal(
+    input.some((item) => item.type === 'reasoning'),
+    false,
+  );
+  const assistantMsg = input.find((item) => item.role === 'assistant');
+  assert.ok(assistantMsg);
+  assert.equal(extractVisibleText(assistantMsg.content), 'updated text');
 });

@@ -266,10 +266,13 @@ export function restoreResponsesMessageSemantics(
     if (!reasoning && !unknown) return value;
     const stored = object(value);
     const freshObj = object(fresh);
+    const reasoningCompatible =
+      sameResponseMessageField(stored.reasoning, freshObj.reasoning) ||
+      (reasoning && stored.reasoning === undefined && freshObj.reasoning === '');
     const compatible =
       stored.role === freshObj.role &&
       sameResponseMessageField(stored.content, freshObj.content) &&
-      sameResponseMessageField(stored.reasoning, freshObj.reasoning) &&
+      reasoningCompatible &&
       sameResponseMessageField(stored.reasoning_details, freshObj.reasoning_details) &&
       sameResponseMessageField(stored.tool_calls, freshObj.tool_calls);
     if (!compatible || !copyResponsesMessageKind(fresh, value)) return value;
