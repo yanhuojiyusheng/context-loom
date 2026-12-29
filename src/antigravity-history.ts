@@ -4,7 +4,11 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
+import {
+  type AgentDiscoverOptions,
+  type CanonicalTurn,
+  isMissingPathError,
+} from './agent-history.ts';
 import { titlePreview } from './session-title.ts';
 import type { RequestBody } from './storage-types.ts';
 
@@ -342,20 +346,36 @@ function fileIdentity(stat: {
  */
 export async function discoverAntigravitySessionArtifacts(
   roots: readonly string[],
-): Promise<{ artifacts: AntigravitySessionArtifact[]; missingRoots: string[] }> {
+  options?: AgentDiscoverOptions,
+): Promise<{
+  artifacts: AntigravitySessionArtifact[];
+  missingRoots: string[];
+  partialRoots?: string[];
+}> {
+  const strict = options?.strict === true;
   const artifacts: AntigravitySessionArtifact[] = [];
   const missingRoots: string[] = [];
+  const partialRootSet = new Set<string>();
   const seenResolvedRoots = new Set<string>();
   const subagentByChild = new Map<string, AntigravitySubagentLink>();
   const workspaceBySession = new Map<string, string>();
+  const markPartial = (rawRoot: string, resolvedRoot?: string) => {
+    partialRootSet.add(rawRoot);
+    if (resolvedRoot) partialRootSet.add(resolvedRoot);
+  };
 
   for (const rawRoot of roots) {
     const normalizedRoot = normalizeBrainRoot(rawRoot);
     let resolvedRoot: string;
     try {
       resolvedRoot = await realpath(normalizedRoot);
-    } catch {
-      missingRoots.push(rawRoot);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        missingRoots.push(rawRoot);
+        continue;
+      }
+      if (strict) throw error;
+      markPartial(rawRoot);
       continue;
     }
     if (seenResolvedRoots.has(resolvedRoot)) continue;
@@ -364,8 +384,13 @@ export async function discoverAntigravitySessionArtifacts(
     let rootStat: Awaited<ReturnType<typeof lstat>>;
     try {
       rootStat = await lstat(resolvedRoot);
-    } catch {
-      missingRoots.push(rawRoot);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        missingRoots.push(rawRoot);
+        continue;
+      }
+      if (strict) throw error;
+      markPartial(rawRoot, resolvedRoot);
       continue;
     }
     if (!rootStat.isDirectory()) continue;
@@ -375,7 +400,9 @@ export async function discoverAntigravitySessionArtifacts(
       convNames = readdirSync(resolvedRoot);
     } catch (error) {
       if (isMissingPathError(error)) continue;
-      throw error;
+      if (strict) throw error;
+      markPartial(rawRoot, resolvedRoot);
+      continue;
     }
 
     const surface = inferAntigravitySurface(resolvedRoot);
@@ -388,7 +415,9 @@ export async function discoverAntigravitySessionArtifacts(
         convStat = await lstat(convDir);
       } catch (error) {
         if (isMissingPathError(error)) continue;
-        throw error;
+        if (strict) throw error;
+        markPartial(rawRoot, resolvedRoot);
+        continue;
       }
       if (!convStat.isDirectory() || convStat.isSymbolicLink()) continue;
 
@@ -418,7 +447,10 @@ export async function discoverAntigravitySessionArtifacts(
             break;
           }
         } catch (error) {
-          if (!isMissingPathError(error)) throw error;
+          if (!isMissingPathError(error)) {
+            if (strict) throw error;
+            markPartial(rawRoot, resolvedRoot);
+          }
           // Try fallback transcript path.
         }
       }
@@ -452,7 +484,11 @@ export async function discoverAntigravitySessionArtifacts(
     if (ws) artifact.workspacePath = ws;
   }
 
-  return { artifacts, missingRoots };
+  return {
+    artifacts,
+    missingRoots,
+    ...(partialRootSet.size > 0 ? { partialRoots: [...partialRootSet] } : {}),
+  };
 }
 
 function readBoundedFilePrefix(

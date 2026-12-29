@@ -93,8 +93,12 @@ export function createHermesHistoryAdapter(options: HermesAdapterOptions): Agent
     sourceTag: 'hermes-history',
     roots,
 
-    async discover(): Promise<{ artifacts: AgentArtifact[]; missingRoots: string[] }> {
-      const { artifacts: rawArtifacts, missingRoots } = await discoverHermesSessionArtifacts(roots);
+    async discover(options) {
+      const {
+        artifacts: rawArtifacts,
+        missingRoots,
+        partialRoots,
+      } = await discoverHermesSessionArtifacts(roots, options);
       const artifacts: AgentArtifact[] = rawArtifacts.map((raw) => ({
         agent: 'hermes',
         sourceId: hermesSourceIdForArtifact(raw),
@@ -109,7 +113,7 @@ export function createHermesHistoryAdapter(options: HermesAdapterOptions): Agent
         size: raw.size,
         mtimeMs: raw.mtimeMs,
       }));
-      return { artifacts, missingRoots };
+      return { artifacts, missingRoots, ...(partialRoots ? { partialRoots } : {}) };
     },
 
     async parse(artifact: AgentArtifact): Promise<CanonicalSession | null> {

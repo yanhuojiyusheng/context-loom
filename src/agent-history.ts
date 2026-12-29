@@ -100,12 +100,23 @@ export interface CanonicalSession {
   warnings: string[];
 }
 
+export interface AgentDiscoverOptions {
+  /** When true, rethrow non-ENOENT discovery errors instead of recording partial roots. */
+  strict?: boolean;
+}
+
+export interface AgentDiscoverResult {
+  artifacts: AgentArtifact[];
+  missingRoots: string[];
+  partialRoots?: string[];
+}
+
 export interface AgentHistoryAdapter {
   readonly agent: KnownAgentId;
   /** Reconstructed turn summary.source tag, e.g. 'dsh-history'. */
   readonly sourceTag: string;
   readonly roots: readonly string[];
-  discover(): Promise<{ artifacts: AgentArtifact[]; missingRoots: string[] }>;
+  discover(options?: AgentDiscoverOptions): Promise<AgentDiscoverResult>;
   parse(artifact: AgentArtifact): Promise<CanonicalSession | null>;
   isSessionLocked?(targetPath: string, artifactKind: AgentArtifactKind): Promise<boolean>;
   archiveLocal?(options: {

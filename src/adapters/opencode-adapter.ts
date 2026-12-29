@@ -94,9 +94,12 @@ export function createOpenCodeHistoryAdapter(options: OpenCodeAdapterOptions): A
     sourceTag: 'opencode-history',
     roots,
 
-    async discover(): Promise<{ artifacts: AgentArtifact[]; missingRoots: string[] }> {
-      const { artifacts: rawArtifacts, missingRoots } =
-        await discoverOpenCodeSessionArtifacts(roots);
+    async discover(options) {
+      const {
+        artifacts: rawArtifacts,
+        missingRoots,
+        partialRoots,
+      } = await discoverOpenCodeSessionArtifacts(roots, process.env, options);
       const artifacts: AgentArtifact[] = rawArtifacts.map((raw) => ({
         agent: 'opencode',
         sourceId: openCodeSourceIdForArtifact(raw),
@@ -111,7 +114,7 @@ export function createOpenCodeHistoryAdapter(options: OpenCodeAdapterOptions): A
         size: raw.size,
         mtimeMs: raw.mtimeMs,
       }));
-      return { artifacts, missingRoots };
+      return { artifacts, missingRoots, ...(partialRoots ? { partialRoots } : {}) };
     },
 
     async parse(artifact: AgentArtifact): Promise<CanonicalSession | null> {

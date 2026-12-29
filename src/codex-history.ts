@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
-import { type Dirent, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
+import {
+  type AgentDiscoverOptions,
+  type CanonicalTurn,
+  isMissingPathError,
+} from './agent-history.ts';
 import { getCodexHomeDir } from './codex-config.ts';
 import { object } from './protocol.ts';
 import { firstUserTitle } from './session-title.ts';
@@ -293,6 +297,8 @@ function collectRolloutFiles(
   baseDir: string,
   resolvedRoot: string,
   maxDepth = 5,
+  strict = false,
+  onPartial?: () => void,
 ): Array<{ path: string; dir: string; size: number; mtimeMs: number; ino: number; dev: number }> {
   const results: Array<{
     path: string;
@@ -311,7 +317,9 @@ function collectRolloutFiles(
       entries = readdirSync(dir, { withFileTypes: true });
     } catch (error) {
       if (isMissingPathError(error)) return;
-      throw error;
+      if (strict) throw error;
+      onPartial?.();
+      return;
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
@@ -335,8 +343,11 @@ function collectRolloutFiles(
             dev: st.dev,
           });
         } catch (error) {
-          if (!isMissingPathError(error)) throw error;
-          // Skip vanishing files.
+          if (!isMissingPathError(error)) {
+            if (strict) throw error;
+            onPartial?.();
+          }
+          // Skip vanishing or unreadable files.
         }
       }
     }
@@ -369,6 +380,8 @@ function extractSessionIdFromRolloutHeader(filePath: string): string | null {
 
 function discoverThreadHistorySqliteIds(
   dbPath: string,
+  strict = false,
+  onPartial?: () => void,
 ): Array<{ threadId: string; itemCount: number; updatedAtMs: number }> {
   if (!existsSync(dbPath)) return [];
   let db: DatabaseSync | undefined;
@@ -391,7 +404,9 @@ function discoverThreadHistorySqliteIds(
       .filter((entry) => entry.threadId.length > 0 && entry.itemCount > 0);
   } catch (error) {
     if (isMissingPathError(error)) return [];
-    throw error;
+    if (strict) throw error;
+    onPartial?.();
+    return [];
   } finally {
     try {
       db?.close();
@@ -403,26 +418,46 @@ function discoverThreadHistorySqliteIds(
 
 export async function discoverCodexSessionArtifacts(
   roots: readonly string[],
-): Promise<{ artifacts: CodexSessionArtifact[]; missingRoots: string[] }> {
+  options?: AgentDiscoverOptions,
+): Promise<{
+  artifacts: CodexSessionArtifact[];
+  missingRoots: string[];
+  partialRoots?: string[];
+}> {
+  const strict = options?.strict === true;
   const artifacts: CodexSessionArtifact[] = [];
   const missingRoots: string[] = [];
+  const partialRootSet = new Set<string>();
   const seenResolvedRoots = new Set<string>();
+  const markPartial = (root: string, resolvedRoot?: string) => {
+    partialRootSet.add(root);
+    if (resolvedRoot) partialRootSet.add(resolvedRoot);
+  };
 
   for (const root of roots) {
     // Follow a configured root that is itself a symlink/junction; nested files and
     // directories are still checked without following links by collectRolloutFiles().
+    let rootError = false;
     const st = await stat(root).catch((error) => {
       if (isMissingPathError(error)) return null;
-      throw error;
+      if (strict) throw error;
+      rootError = true;
+      markPartial(root);
+      return null;
     });
+    if (rootError) continue;
     if (!st?.isDirectory()) {
       missingRoots.push(root);
       continue;
     }
     const resolvedRoot = await realpath(root).catch((error) => {
       if (isMissingPathError(error)) return null;
-      throw error;
+      if (strict) throw error;
+      rootError = true;
+      markPartial(root);
+      return null;
     });
+    if (rootError) continue;
     if (!resolvedRoot) {
       missingRoots.push(root);
       continue;
@@ -436,9 +471,10 @@ export async function discoverCodexSessionArtifacts(
     const scanDirs = [join(resolvedRoot, 'sessions'), join(resolvedRoot, 'archived_sessions')];
     const hasStandardSubdir = scanDirs.some((dir) => existsSync(dir));
     const targetDirs = hasStandardSubdir ? scanDirs : [resolvedRoot];
+    const onRootPartial = () => markPartial(root, resolvedRoot);
 
     for (const dir of targetDirs) {
-      for (const file of collectRolloutFiles(dir, resolvedRoot)) {
+      for (const file of collectRolloutFiles(dir, resolvedRoot, 5, strict, onRootPartial)) {
         const sessionId =
           extractSessionIdFromRolloutHeader(file.path) ??
           `codex_${createHash('sha256').update(file.path).digest('hex').slice(0, 16)}`;
@@ -468,15 +504,22 @@ export async function discoverCodexSessionArtifacts(
 
     const historyDbPath = join(resolvedRoot, CODEX_THREAD_HISTORY_DB_FILENAME);
     if (existsSync(historyDbPath)) {
-      let dbStat: ReturnType<typeof statSync> | undefined;
+      let dbStat: ReturnType<typeof lstatSync> | undefined;
       try {
-        dbStat = statSync(historyDbPath);
+        dbStat = lstatSync(historyDbPath);
       } catch (error) {
-        if (!isMissingPathError(error)) throw error;
+        if (!isMissingPathError(error)) {
+          if (strict) throw error;
+          onRootPartial();
+        }
         dbStat = undefined;
       }
-      if (dbStat && isInsideRoot(resolvedRoot, historyDbPath)) {
-        for (const row of discoverThreadHistorySqliteIds(historyDbPath)) {
+      if (
+        dbStat?.isFile() &&
+        !dbStat.isSymbolicLink() &&
+        isInsideRoot(resolvedRoot, historyDbPath)
+      ) {
+        for (const row of discoverThreadHistorySqliteIds(historyDbPath, strict, onRootPartial)) {
           if (seenSessionIds.has(row.threadId)) continue;
           seenSessionIds.add(row.threadId);
           const meta = stateMeta.get(row.threadId);
@@ -497,7 +540,11 @@ export async function discoverCodexSessionArtifacts(
     }
   }
 
-  return { artifacts, missingRoots };
+  return {
+    artifacts,
+    missingRoots,
+    ...(partialRootSet.size > 0 ? { partialRoots: [...partialRootSet] } : {}),
+  };
 }
 
 function extractResponsesContentText(content: unknown): string {

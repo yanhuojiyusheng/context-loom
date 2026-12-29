@@ -1084,3 +1084,50 @@ test('DSH purging old trash after revival preserves the first active request', a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('DSH JSONL log rotation in an existing directory keeps a single source without duplicating', async () => {
+  const dir = tempDir('loom-dsh-rotate-dir-');
+  const root = join(dir, 'dsh-root');
+  const dbPath = join(dir, 'loom.sqlite');
+  const storage = new AsyncStorage(dbPath);
+  try {
+    const pathV4 = writeDshGeneration(root, SESSION_ID, {
+      version: 4,
+      fileName: 'session.v4.jsonl.zstd',
+      userText: 'Initial turn before rotation',
+      assistantText: 'Initial reply.',
+    });
+    const manager = new AgentSyncManager(storage, {
+      adapters: [createDshHistoryAdapter({ roots: [root] })],
+      intervalMs: 0,
+    });
+    try {
+      await manager.scanAgent('dsh');
+      let sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      const originalId = sources[0]!.id;
+
+      // Rotate log file inside the same session directory (remove v4, write v5).
+      rmSync(pathV4);
+      const pathV5 = writeDshGeneration(root, SESSION_ID, {
+        version: 5,
+        fileName: 'session.v5.jsonl.zstd',
+        userText: 'Initial turn before rotation',
+        assistantText: 'Initial reply.',
+      });
+      appendDshTurn(pathV5, 2, 'Turn after rotation', 'Reply after rotation.');
+
+      await manager.scanAgent('dsh');
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0]!.id, originalId);
+      assert.equal(sources[0]!.status, 'available');
+      assert.equal(sources[0]!.path, pathV5);
+    } finally {
+      await manager.stop();
+    }
+  } finally {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

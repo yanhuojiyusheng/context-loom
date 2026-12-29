@@ -49,12 +49,22 @@ function sameSessionSource(row: AgentSourceRow, artifact: AgentArtifact): boolea
   );
 }
 
+function rowLocationTarget(row: Pick<AgentSourceRow, 'artifactKind' | 'dir' | 'path'>): string {
+  return row.artifactKind === 'dir' ? row.dir : row.path;
+}
+
+function artifactLocationTarget(
+  artifact: Pick<AgentArtifact, 'artifactKind' | 'dir' | 'path'>,
+): string {
+  return artifact.artifactKind === 'dir' ? artifact.dir : artifact.path;
+}
+
 function sameArtifactLocation(row: AgentSourceRow, artifact: AgentArtifact): boolean {
   return (
     row.agent === artifact.agent &&
     row.backend === artifact.backend &&
     row.root === artifact.resolvedRoot &&
-    (artifact.artifactKind === 'dir' ? row.dir === artifact.dir : row.path === artifact.path)
+    rowLocationTarget(row) === artifactLocationTarget(artifact)
   );
 }
 
@@ -218,9 +228,17 @@ class SingleAgentSyncRunner {
     this.state = { phase: 'scanning', completed: 0, failed: 0, error: null, failures: [] };
 
     try {
-      const { artifacts, missingRoots } = await this.adapter.discover();
+      const { artifacts, missingRoots, partialRoots } = await this.adapter.discover();
       const missingRootSet = new Set(missingRoots);
-      const scannedRoots = this.adapter.roots.filter((r) => !missingRootSet.has(r));
+      const partialRootSet = new Set(partialRoots ?? []);
+      if (partialRootSet.size > 0) {
+        this.onWarning?.(
+          `[${agent}-sync] Partial discovery in ${partialRootSet.size} root(s); skipping missing-source pruning for unreadable roots`,
+        );
+      }
+      const scannedRoots = this.adapter.roots.filter(
+        (r) => !missingRootSet.has(r) && !partialRootSet.has(r),
+      );
 
       const existingSources = await this.storage.listAgentSources({
         agent,
@@ -239,23 +257,28 @@ class SingleAgentSyncRunner {
         if (sessionBucket) sessionBucket.push(row);
         else sourcesBySessionBackend.set(sessionKey, [row]);
         if (row.status === 'cleaned') continue;
-        const exactLocationKey = `${row.agent}\0${sessionId}\0${row.backend}\0${row.root}\0${row.path}`;
+        const target = rowLocationTarget(row);
+        const exactLocationKey = `${row.agent}\0${sessionId}\0${row.backend}\0${row.root}\0${target}`;
         if (!sourcesByExactLocation.has(exactLocationKey)) {
           sourcesByExactLocation.set(exactLocationKey, row);
         }
-        const locationKey = `${row.agent}\0${row.backend}\0${row.root}\0${row.path}`;
+        const locationKey = `${row.agent}\0${row.backend}\0${row.root}\0${target}`;
         if (!sourcesByLocation.has(locationKey)) sourcesByLocation.set(locationKey, row);
       }
       const locationRows = artifacts.map((artifact) => {
+        const target = artifactLocationTarget(artifact);
         if (artifact.sessionId) {
           return sourcesByExactLocation.get(
-            `${artifact.agent}\0${artifact.sessionId}\0${artifact.backend}\0${artifact.resolvedRoot}\0${artifact.path}`,
+            `${artifact.agent}\0${artifact.sessionId}\0${artifact.backend}\0${artifact.resolvedRoot}\0${target}`,
           );
         }
         return sourcesByLocation.get(
-          `${artifact.agent}\0${artifact.backend}\0${artifact.resolvedRoot}\0${artifact.path}`,
+          `${artifact.agent}\0${artifact.backend}\0${artifact.resolvedRoot}\0${target}`,
         );
       });
+      const matchedExistingIds = new Set(
+        locationRows.filter((row): row is AgentSourceRow => Boolean(row)).map((row) => row.id),
+      );
       const newCandidateCounts = new Map<string, number>();
       artifacts.forEach((artifact, index) => {
         if (!artifact.sessionId || locationRows[index]) return;
@@ -264,6 +287,7 @@ class SingleAgentSyncRunner {
       });
       const allocatedIds = new Set<string>();
       const reusedOldIds = new Set<string>();
+      const seenSourceIdSet = new Set<string>();
       const reuseOldSourceId = async (
         artifact: AgentArtifact,
         sessionId: string,
@@ -274,8 +298,15 @@ class SingleAgentSyncRunner {
         );
         if (oldCandidates.length !== 1) return undefined;
         const old = oldCandidates[0];
-        if (!old || reusedOldIds.has(old.id)) return undefined;
-        if (!(await sourcePathAbsent(old.path))) return undefined;
+        if (
+          !old ||
+          reusedOldIds.has(old.id) ||
+          matchedExistingIds.has(old.id) ||
+          seenSourceIdSet.has(old.id)
+        ) {
+          return undefined;
+        }
+        if (!(await sourcePathAbsent(rowLocationTarget(old)))) return undefined;
         reusedOldIds.add(old.id);
         return old.id;
       };
@@ -318,12 +349,15 @@ class SingleAgentSyncRunner {
       for (let artifactIndex = 0; artifactIndex < artifacts.length; artifactIndex++) {
         const artifact = artifacts[artifactIndex];
         if (!artifact || this.stopped) break;
-        seenResolvedRoots.add(artifact.resolvedRoot);
+        if (!partialRootSet.has(artifact.root) && !partialRootSet.has(artifact.resolvedRoot)) {
+          seenResolvedRoots.add(artifact.resolvedRoot);
+        }
         if (artifact.sessionId) {
           observedSessionGroups.add(`${artifact.sessionId}\0${artifact.backend}`);
         }
         let sourceId = await resolveSourceId(artifact, artifactIndex);
         seenSourceIds.push(sourceId);
+        seenSourceIdSet.add(sourceId);
         const artifactSourceId = artifact.sourceId;
         const parsedArtifact = sourceId === artifactSourceId ? artifact : { ...artifact, sourceId };
         let existing = existingById.get(sourceId);
@@ -354,7 +388,16 @@ class SingleAgentSyncRunner {
             artifactCwd !== null &&
             artifactCwd !== existing.cwd
           ) {
-            await this.storage.upsertAgentSource(sourceInputFromExisting(existing, artifactCwd));
+            try {
+              await this.storage.upsertAgentSource(sourceInputFromExisting(existing, artifactCwd));
+              changed = true;
+            } catch (error) {
+              failed++;
+              const message = error instanceof Error ? error.message : String(error);
+              failures.push({ root: artifact.root, path: artifact.path, error: message });
+              this.onWarning?.(`[${agent}-sync] Failed to update ${artifact.path}: ${message}`);
+              continue;
+            }
           }
           completed++;
           continue;
@@ -369,8 +412,10 @@ class SingleAgentSyncRunner {
           if (!artifact.sessionId && sourceId === artifactSourceId) {
             const reused = await reuseOldSourceId(artifact, session.sessionId);
             if (reused && reused !== sourceId) {
+              seenSourceIdSet.delete(sourceId);
               sourceId = reused;
               seenSourceIds[seenSourceIds.length - 1] = sourceId;
+              seenSourceIdSet.add(sourceId);
               existing = existingById.get(sourceId);
               session = {
                 ...session,
@@ -498,7 +543,7 @@ class SingleAgentSyncRunner {
         );
         const rootsToCheck = [
           ...new Set([...seenResolvedRoots, ...scannedRoots, ...resolvedScannedRoots]),
-        ];
+        ].filter((root) => !partialRootSet.has(root));
         if (!this.stopped && rootsToCheck.length > 0) {
           const marked = await this.storage.markAgentSourcesMissing(
             agent,
@@ -517,8 +562,9 @@ class SingleAgentSyncRunner {
               row.status !== 'available' ||
               seen.has(row.id) ||
               checkedRoots.has(row.root) ||
+              partialRootSet.has(row.root) ||
               !observedSessionGroups.has(`${row.sessionId}\0${row.backend}`) ||
-              !(await sourcePathAbsent(row.path))
+              !(await sourcePathAbsent(rowLocationTarget(row)))
             ) {
               continue;
             }

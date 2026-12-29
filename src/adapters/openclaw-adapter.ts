@@ -111,9 +111,12 @@ export function createOpenClawHistoryAdapter(options: OpenClawAdapterOptions): A
     sourceTag: 'openclaw-history',
     roots,
 
-    async discover(): Promise<{ artifacts: AgentArtifact[]; missingRoots: string[] }> {
-      const { artifacts: rawArtifacts, missingRoots } =
-        await discoverOpenClawSessionArtifacts(roots);
+    async discover(options) {
+      const {
+        artifacts: rawArtifacts,
+        missingRoots,
+        partialRoots,
+      } = await discoverOpenClawSessionArtifacts(roots, options);
       const artifacts: AgentArtifact[] = rawArtifacts.map((raw) => ({
         agent: 'openclaw',
         sourceId: openClawSourceIdForArtifact(raw),
@@ -132,7 +135,7 @@ export function createOpenClawHistoryAdapter(options: OpenClawAdapterOptions): A
           ...(raw.sessionKey ? { sessionKey: raw.sessionKey } : {}),
         },
       }));
-      return { artifacts, missingRoots };
+      return { artifacts, missingRoots, ...(partialRoots ? { partialRoots } : {}) };
     },
 
     async parse(artifact: AgentArtifact): Promise<CanonicalSession | null> {

@@ -4,7 +4,11 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
+import {
+  type AgentDiscoverOptions,
+  type CanonicalTurn,
+  isMissingPathError,
+} from './agent-history.ts';
 import { object } from './protocol.ts';
 import { normalizeHermesUsage } from './server-hermes-routes.ts';
 import { firstUserTitle } from './session-title.ts';
@@ -252,10 +256,21 @@ function sessionSyntheticSize(row: {
  */
 export async function discoverHermesSessionArtifacts(
   roots: readonly string[],
-): Promise<{ artifacts: HermesSessionArtifact[]; missingRoots: string[] }> {
+  options?: AgentDiscoverOptions,
+): Promise<{
+  artifacts: HermesSessionArtifact[];
+  missingRoots: string[];
+  partialRoots?: string[];
+}> {
+  const strict = options?.strict === true;
   const artifacts: HermesSessionArtifact[] = [];
   const missingRoots: string[] = [];
+  const partialRootSet = new Set<string>();
   const seenDbPaths = new Set<string>();
+  const markPartial = (root: string, resolvedRoot?: string) => {
+    partialRootSet.add(root);
+    if (resolvedRoot) partialRootSet.add(resolvedRoot);
+  };
 
   for (const root of roots) {
     let resolvedRoot: string;
@@ -266,8 +281,13 @@ export async function discoverHermesSessionArtifacts(
         continue;
       }
       resolvedRoot = await realpath(root);
-    } catch {
-      missingRoots.push(root);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        missingRoots.push(root);
+        continue;
+      }
+      if (strict) throw error;
+      markPartial(root);
       continue;
     }
 
@@ -280,7 +300,9 @@ export async function discoverHermesSessionArtifacts(
       if (!isInsideRoot(resolvedRoot, dbRealPath)) continue;
     } catch (error) {
       if (isMissingPathError(error)) continue;
-      throw error;
+      if (strict) throw error;
+      markPartial(root, resolvedRoot);
+      continue;
     }
 
     if (seenDbPaths.has(dbRealPath)) continue;
@@ -356,12 +378,20 @@ export async function discoverHermesSessionArtifacts(
           mtimeMs: activityMs,
         });
       }
+    } catch (error) {
+      if (isMissingPathError(error)) continue;
+      if (strict) throw error;
+      markPartial(root, resolvedRoot);
     } finally {
       db?.close();
     }
   }
 
-  return { artifacts, missingRoots };
+  return {
+    artifacts,
+    missingRoots,
+    ...(partialRootSet.size > 0 ? { partialRoots: [...partialRootSet] } : {}),
+  };
 }
 
 function parseJsonObject(raw: unknown): Record<string, unknown> {

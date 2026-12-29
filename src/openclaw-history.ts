@@ -4,7 +4,11 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
+import {
+  type AgentDiscoverOptions,
+  type CanonicalTurn,
+  isMissingPathError,
+} from './agent-history.ts';
 import { object } from './protocol.ts';
 import { normalizeOpenClawUsage } from './server-openclaw-routes.ts';
 import { firstUserTitle } from './session-title.ts';
@@ -299,16 +303,32 @@ function hasTable(db: DatabaseSync, table: string): boolean {
  */
 export async function discoverOpenClawSessionArtifacts(
   roots: readonly string[],
-): Promise<{ artifacts: OpenClawSessionArtifact[]; missingRoots: string[] }> {
+  options?: AgentDiscoverOptions,
+): Promise<{
+  artifacts: OpenClawSessionArtifact[];
+  missingRoots: string[];
+  partialRoots?: string[];
+}> {
+  const strict = options?.strict === true;
   const artifacts: OpenClawSessionArtifact[] = [];
   const missingRoots: string[] = [];
+  const partialRootSet = new Set<string>();
   const seenKeys = new Set<string>();
+  const markPartial = (root: string, resolvedRoot?: string) => {
+    partialRootSet.add(root);
+    if (resolvedRoot) partialRootSet.add(resolvedRoot);
+  };
 
   for (const root of roots) {
+    let rootError = false;
     const resolvedRoot = await realpath(root).catch((error) => {
       if (isMissingPathError(error)) return undefined;
-      throw error;
+      if (strict) throw error;
+      rootError = true;
+      markPartial(root);
+      return undefined;
     });
+    if (rootError) continue;
     if (!resolvedRoot) {
       missingRoots.push(root);
       continue;
@@ -324,7 +344,9 @@ export async function discoverOpenClawSessionArtifacts(
         .sort();
     } catch (error) {
       if (isMissingPathError(error)) continue;
-      throw error;
+      if (strict) throw error;
+      markPartial(root, resolvedRoot);
+      continue;
     }
 
     for (const agentId of agentDirs) {
@@ -336,12 +358,16 @@ export async function discoverOpenClawSessionArtifacts(
       if (existsSync(sqlitePath)) {
         const realDb = await realpath(sqlitePath).catch((error) => {
           if (isMissingPathError(error)) return undefined;
-          throw error;
+          if (strict) throw error;
+          markPartial(root, resolvedRoot);
+          return undefined;
         });
         const st = realDb
           ? await lstat(realDb).catch((error) => {
               if (isMissingPathError(error)) return undefined;
-              throw error;
+              if (strict) throw error;
+              markPartial(root, resolvedRoot);
+              return undefined;
             })
           : undefined;
         if (
@@ -397,7 +423,10 @@ export async function discoverOpenClawSessionArtifacts(
               }
             }
           } catch (error) {
-            if (!isMissingPathError(error)) throw error;
+            if (!isMissingPathError(error)) {
+              if (strict) throw error;
+              markPartial(root, resolvedRoot);
+            }
           } finally {
             db?.close();
           }
@@ -414,19 +443,25 @@ export async function discoverOpenClawSessionArtifacts(
           .sort();
       } catch (error) {
         if (isMissingPathError(error)) continue;
-        throw error;
+        if (strict) throw error;
+        markPartial(root, resolvedRoot);
+        continue;
       }
 
       for (const fileName of files) {
         const candidate = join(sessionsDir, fileName);
         const realFile = await realpath(candidate).catch((error) => {
           if (isMissingPathError(error)) return undefined;
-          throw error;
+          if (strict) throw error;
+          markPartial(root, resolvedRoot);
+          return undefined;
         });
         if (!realFile || !isInsideRoot(resolvedRoot, realFile)) continue;
         const st = await lstat(realFile).catch((error) => {
           if (isMissingPathError(error)) return undefined;
-          throw error;
+          if (strict) throw error;
+          markPartial(root, resolvedRoot);
+          return undefined;
         });
         if (!st?.isFile()) continue;
 
@@ -456,7 +491,11 @@ export async function discoverOpenClawSessionArtifacts(
     }
   }
 
-  return { artifacts, missingRoots };
+  return {
+    artifacts,
+    missingRoots,
+    ...(partialRootSet.size > 0 ? { partialRoots: [...partialRootSet] } : {}),
+  };
 }
 
 function normalizeTranscriptMessageRecord(

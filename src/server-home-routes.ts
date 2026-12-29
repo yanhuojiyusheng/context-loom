@@ -116,14 +116,14 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
     if (!pending) {
       pending = (async () => {
         try {
-          const result = await adapter.discover();
-          const missingRoots = new Set(result.missingRoots);
+          const result = await adapter.discover({ strict: true });
+          const unverifiedRoots = new Set([...result.missingRoots, ...(result.partialRoots ?? [])]);
           const scannedRoots = new Set<string>();
           for (const root of adapter.roots) {
-            if (missingRoots.has(root)) continue;
+            if (unverifiedRoots.has(root)) continue;
             try {
               const resolved = await realpath(root);
-              if (!missingRoots.has(resolved)) scannedRoots.add(resolved);
+              if (!unverifiedRoots.has(resolved)) scannedRoots.add(resolved);
             } catch {
               // A configured root that cannot be resolved was not verified as scanned.
             }
@@ -400,9 +400,13 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 ),
               ),
             ];
-            for (const agent of deferredAgents) await agentSync.pause(agent);
+            const pausedAgents: KnownAgentId[] = [];
             const deferredDiscovery = new Map<KnownAgentId, Promise<DeferredDiscovery>>();
             try {
+              for (const agent of deferredAgents) {
+                await agentSync.pause(agent);
+                pausedAgents.push(agent);
+              }
               for (const item of deferredItems) {
                 if (isShuttingDown()) break;
                 const itemAgent: KnownAgentId =
@@ -460,7 +464,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 }
               }
             } finally {
-              for (const agent of deferredAgents) agentSync.resume(agent);
+              for (const agent of pausedAgents) agentSync.resume(agent);
             }
           }
           const result = await storage.purgeExpiredTrash(nowIso, 50, skipKeys, [...allowedKeys]);

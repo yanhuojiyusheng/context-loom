@@ -95,8 +95,12 @@ export function createCodexHistoryAdapter(options: CodexAdapterOptions): AgentHi
     sourceTag: 'codex-history',
     roots,
 
-    async discover(): Promise<{ artifacts: AgentArtifact[]; missingRoots: string[] }> {
-      const { artifacts: rawArtifacts, missingRoots } = await discoverCodexSessionArtifacts(roots);
+    async discover(options) {
+      const {
+        artifacts: rawArtifacts,
+        missingRoots,
+        partialRoots,
+      } = await discoverCodexSessionArtifacts(roots, options);
       const artifacts: AgentArtifact[] = rawArtifacts.map((raw) => ({
         agent: 'codex',
         sourceId: codexSourceIdForArtifact(raw),
@@ -111,7 +115,7 @@ export function createCodexHistoryAdapter(options: CodexAdapterOptions): AgentHi
         size: raw.size,
         mtimeMs: raw.mtimeMs,
       }));
-      return { artifacts, missingRoots };
+      return { artifacts, missingRoots, ...(partialRoots ? { partialRoots } : {}) };
     },
 
     async parse(artifact: AgentArtifact): Promise<CanonicalSession | null> {

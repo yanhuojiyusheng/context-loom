@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdDecompressSync } from 'node:zlib';
-import { isMissingPathError } from './agent-history.ts';
+import { type AgentDiscoverOptions, isMissingPathError } from './agent-history.ts';
 import { getDshHomeDir } from './agent-integrations.ts';
 import { dedupeReasoningAliases, object } from './protocol.ts';
 import { firstUserTitle } from './session-title.ts';
@@ -474,6 +474,8 @@ export async function readDshJsonlFile(
 async function discoverDshSqliteArtifacts(
   configuredRoot: string,
   resolvedRoot: string,
+  strict = false,
+  onPartial?: () => void,
 ): Promise<DshSessionArtifact[]> {
   const segmentsDir = join(resolvedRoot, '.segments');
   const dbPath = join(segmentsDir, 'sessions.sqlite');
@@ -482,12 +484,16 @@ async function discoverDshSqliteArtifacts(
     info = await lstat(dbPath);
   } catch (error) {
     if (isMissingPathError(error)) return [];
-    throw error;
+    if (strict) throw error;
+    onPartial?.();
+    return [];
   }
   if (!info.isFile()) return [];
   const actualDbPath = await realpath(dbPath).catch((error) => {
     if (isMissingPathError(error)) return undefined;
-    throw error;
+    if (strict) throw error;
+    onPartial?.();
+    return undefined;
   });
   if (!actualDbPath || !isInsideRoot(resolvedRoot, actualDbPath)) return [];
 
@@ -535,7 +541,9 @@ async function discoverDshSqliteArtifacts(
     return results;
   } catch (error) {
     if (isMissingPathError(error)) return [];
-    throw error;
+    if (strict) throw error;
+    onPartial?.();
+    return [];
   } finally {
     db?.close();
   }
@@ -688,10 +696,21 @@ export function readDshSqliteSession(dbPath: string, sessionId: string): DshPars
  */
 export async function discoverDshSessionArtifacts(
   roots: readonly string[],
-): Promise<{ artifacts: DshSessionArtifact[]; missingRoots: string[] }> {
+  options?: AgentDiscoverOptions,
+): Promise<{
+  artifacts: DshSessionArtifact[];
+  missingRoots: string[];
+  partialRoots?: string[];
+}> {
+  const strict = options?.strict === true;
   const artifacts: DshSessionArtifact[] = [];
   const missingRoots: string[] = [];
+  const partialRootSet = new Set<string>();
   const visitedRoots = new Set<string>();
+  const markPartial = (configuredRoot: string, resolvedRoot?: string) => {
+    partialRootSet.add(configuredRoot);
+    if (resolvedRoot) partialRootSet.add(resolvedRoot);
+  };
 
   for (const configuredRoot of roots) {
     let resolvedRoot: string;
@@ -707,15 +726,26 @@ export async function discoverDshSessionArtifacts(
         missingRoots.push(configuredRoot);
         continue;
       }
-    } catch {
-      missingRoots.push(configuredRoot);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        missingRoots.push(configuredRoot);
+        continue;
+      }
+      if (strict) throw error;
+      markPartial(configuredRoot);
       continue;
     }
 
     if (visitedRoots.has(resolvedRoot)) continue;
     visitedRoots.add(resolvedRoot);
+    const onRootPartial = () => markPartial(configuredRoot, resolvedRoot);
 
-    const sqliteArtifacts = await discoverDshSqliteArtifacts(configuredRoot, resolvedRoot);
+    const sqliteArtifacts = await discoverDshSqliteArtifacts(
+      configuredRoot,
+      resolvedRoot,
+      strict,
+      onRootPartial,
+    );
     const sqliteSessionIds = new Set(
       sqliteArtifacts.map((a) => a.sessionId).filter((id): id is string => Boolean(id)),
     );
@@ -726,7 +756,9 @@ export async function discoverDshSessionArtifacts(
       rootDir = await opendir(resolvedRoot);
     } catch (error) {
       if (isMissingPathError(error)) continue;
-      throw error;
+      if (strict) throw error;
+      onRootPartial();
+      continue;
     }
     try {
       for await (const projectEntry of rootDir) {
@@ -736,7 +768,9 @@ export async function discoverDshSessionArtifacts(
         const projectPath = join(resolvedRoot, projectName);
         const actualProjectPath = await realpath(projectPath).catch((error) => {
           if (isMissingPathError(error)) return undefined;
-          throw error;
+          if (strict) throw error;
+          onRootPartial();
+          return undefined;
         });
         if (!actualProjectPath || !isInsideRoot(resolvedRoot, actualProjectPath)) continue;
 
@@ -745,7 +779,9 @@ export async function discoverDshSessionArtifacts(
           projectHandle = await opendir(actualProjectPath);
         } catch (error) {
           if (isMissingPathError(error)) continue;
-          throw error;
+          if (strict) throw error;
+          onRootPartial();
+          continue;
         }
         try {
           for await (const sessionEntry of projectHandle) {
@@ -755,7 +791,9 @@ export async function discoverDshSessionArtifacts(
             const sessionDirPath = join(actualProjectPath, sessionName);
             const actualSessionDir = await realpath(sessionDirPath).catch((error) => {
               if (isMissingPathError(error)) return undefined;
-              throw error;
+              if (strict) throw error;
+              onRootPartial();
+              return undefined;
             });
             if (!actualSessionDir || !isInsideRoot(resolvedRoot, actualSessionDir)) continue;
 
@@ -775,7 +813,9 @@ export async function discoverDshSessionArtifacts(
               sessionHandle = await opendir(actualSessionDir);
             } catch (error) {
               if (isMissingPathError(error)) continue;
-              throw error;
+              if (strict) throw error;
+              onRootPartial();
+              continue;
             }
             try {
               for await (const fileEntry of sessionHandle) {
@@ -785,7 +825,9 @@ export async function discoverDshSessionArtifacts(
                 const candidatePath = join(actualSessionDir, fileEntry.name);
                 const info = await lstat(candidatePath).catch((error) => {
                   if (isMissingPathError(error)) return undefined;
-                  throw error;
+                  if (strict) throw error;
+                  onRootPartial();
+                  return undefined;
                 });
                 if (!info?.isFile()) continue;
                 const isBetter =
@@ -836,7 +878,11 @@ export async function discoverDshSessionArtifacts(
     }
   }
 
-  return { artifacts, missingRoots };
+  return {
+    artifacts,
+    missingRoots,
+    ...(partialRootSet.size > 0 ? { partialRoots: [...partialRootSet] } : {}),
+  };
 }
 
 /**

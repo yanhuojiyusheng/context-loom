@@ -4,7 +4,11 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
+import {
+  type AgentDiscoverOptions,
+  type CanonicalTurn,
+  isMissingPathError,
+} from './agent-history.ts';
 import { object } from './protocol.ts';
 import { firstUserTitle } from './session-title.ts';
 import type { RequestBody } from './storage-types.ts';
@@ -311,7 +315,12 @@ function sessionSyntheticSize(row: {
   );
 }
 
-function candidateDbFilesInDir(resolvedRoot: string, env: NodeJS.ProcessEnv): string[] {
+function candidateDbFilesInDir(
+  resolvedRoot: string,
+  env: NodeJS.ProcessEnv,
+  strict = false,
+  onPartial?: () => void,
+): string[] {
   const names = new Set<string>();
   const explicitDb = env.OPENCODE_DB?.trim();
   if (explicitDb && explicitDb !== ':memory:') {
@@ -333,8 +342,11 @@ function candidateDbFilesInDir(resolvedRoot: string, env: NodeJS.ProcessEnv): st
       }
     }
   } catch (error) {
-    if (!isMissingPathError(error)) throw error;
-    // Directory missing.
+    if (!isMissingPathError(error)) {
+      if (strict) throw error;
+      onPartial?.();
+    }
+    // Directory missing or unreadable.
   }
   return [...names].sort((a, b) => {
     if (a === OPENCODE_DB_FILENAME) return -1;
@@ -351,10 +363,21 @@ function candidateDbFilesInDir(resolvedRoot: string, env: NodeJS.ProcessEnv): st
 export async function discoverOpenCodeSessionArtifacts(
   roots: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ artifacts: OpenCodeSessionArtifact[]; missingRoots: string[] }> {
+  options?: AgentDiscoverOptions,
+): Promise<{
+  artifacts: OpenCodeSessionArtifact[];
+  missingRoots: string[];
+  partialRoots?: string[];
+}> {
+  const strict = options?.strict === true;
   const artifacts: OpenCodeSessionArtifact[] = [];
   const missingRoots: string[] = [];
+  const partialRootSet = new Set<string>();
   const seenDbPaths = new Set<string>();
+  const markPartial = (root: string, resolvedRoot?: string) => {
+    partialRootSet.add(root);
+    if (resolvedRoot) partialRootSet.add(resolvedRoot);
+  };
 
   for (const root of roots) {
     let resolvedRoot: string;
@@ -365,12 +388,18 @@ export async function discoverOpenCodeSessionArtifacts(
         continue;
       }
       resolvedRoot = await realpath(root);
-    } catch {
-      missingRoots.push(root);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        missingRoots.push(root);
+        continue;
+      }
+      if (strict) throw error;
+      markPartial(root);
       continue;
     }
 
-    for (const dbName of candidateDbFilesInDir(resolvedRoot, env)) {
+    const onRootPartial = () => markPartial(root, resolvedRoot);
+    for (const dbName of candidateDbFilesInDir(resolvedRoot, env, strict, onRootPartial)) {
       const dbPath = join(resolvedRoot, dbName);
       let dbRealPath: string;
       try {
@@ -380,7 +409,9 @@ export async function discoverOpenCodeSessionArtifacts(
         if (!isInsideRoot(resolvedRoot, dbRealPath)) continue;
       } catch (error) {
         if (isMissingPathError(error)) continue;
-        throw error;
+        if (strict) throw error;
+        onRootPartial();
+        continue;
       }
       if (seenDbPaths.has(dbRealPath)) continue;
       seenDbPaths.add(dbRealPath);
@@ -572,13 +603,21 @@ export async function discoverOpenCodeSessionArtifacts(
             }
           }
         }
+      } catch (error) {
+        if (isMissingPathError(error)) continue;
+        if (strict) throw error;
+        onRootPartial();
       } finally {
         db?.close();
       }
     }
   }
 
-  return { artifacts, missingRoots };
+  return {
+    artifacts,
+    missingRoots,
+    ...(partialRootSet.size > 0 ? { partialRoots: [...partialRootSet] } : {}),
+  };
 }
 
 function formatV2ToolResultContent(state: Record<string, unknown>): {

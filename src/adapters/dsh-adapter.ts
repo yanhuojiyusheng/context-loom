@@ -45,8 +45,12 @@ export function createDshHistoryAdapter(options: DshAdapterOptions): AgentHistor
     sourceTag: 'dsh-history',
     roots,
 
-    async discover(): Promise<{ artifacts: AgentArtifact[]; missingRoots: string[] }> {
-      const { artifacts: rawArtifacts, missingRoots } = await discoverDshSessionArtifacts(roots);
+    async discover(options) {
+      const {
+        artifacts: rawArtifacts,
+        missingRoots,
+        partialRoots,
+      } = await discoverDshSessionArtifacts(roots, options);
       const artifacts: AgentArtifact[] = rawArtifacts.map((raw) => ({
         agent: 'dsh',
         sourceId: dshSourceIdForArtifact(raw),
@@ -65,7 +69,7 @@ export function createDshHistoryAdapter(options: DshAdapterOptions): AgentHistor
           ...(raw.version !== undefined ? { version: raw.version } : {}),
         },
       }));
-      return { artifacts, missingRoots };
+      return { artifacts, missingRoots, ...(partialRoots ? { partialRoots } : {}) };
     },
 
     async parse(artifact: AgentArtifact): Promise<CanonicalSession | null> {

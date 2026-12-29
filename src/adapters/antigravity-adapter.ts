@@ -121,10 +121,12 @@ export function createAntigravityHistoryAdapter(
       return resolveRoots();
     },
 
-    async discover(): Promise<{ artifacts: AgentArtifact[]; missingRoots: string[] }> {
-      const { artifacts: rawArtifacts, missingRoots } = await discoverAntigravitySessionArtifacts(
-        resolveRoots(),
-      );
+    async discover(options) {
+      const {
+        artifacts: rawArtifacts,
+        missingRoots,
+        partialRoots,
+      } = await discoverAntigravitySessionArtifacts(resolveRoots(), options);
       const artifacts: AgentArtifact[] = rawArtifacts.map((raw) => {
         const hookCwd = cwdLookup?.(raw.sessionId);
         const effectiveCwd = hookCwd ?? raw.workspacePath;
@@ -149,7 +151,7 @@ export function createAntigravityHistoryAdapter(
           },
         };
       });
-      return { artifacts, missingRoots };
+      return { artifacts, missingRoots, ...(partialRoots ? { partialRoots } : {}) };
     },
 
     async parse(artifact: AgentArtifact): Promise<CanonicalSession | null> {
