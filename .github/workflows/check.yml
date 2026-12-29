@@ -109,7 +109,9 @@ jobs:
 
   test-os:
     # Windows and macOS are first-class: sync and storage must not assume Linux/procfs.
-    name: Tests (${{ matrix.label }} ${{ matrix.slice }}/2)
+    # Windows is sliced 2 ways (cuts wall time from ~14m to ~6.5m); macOS Apple Silicon runs
+    # the full suite in ~4-5m on a single runner (ahead of Windows) while halving macOS queue pressure.
+    name: Tests (${{ matrix.label }})
     needs: detect
     if: needs.detect.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
@@ -119,17 +121,14 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            label: Windows
-            slice: 1
+            label: Windows 1/2
+            slice: 1/2
           - os: windows-latest
-            label: Windows
-            slice: 2
+            label: Windows 2/2
+            slice: 2/2
           - os: macos-latest
             label: macOS
-            slice: 1
-          - os: macos-latest
-            label: macOS
-            slice: 2
+            slice: 1/1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -142,7 +141,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - name: Run sliced test suite
-        run: node scripts/test.ts --slice ${{ matrix.slice }}/2
+        run: node scripts/test.ts --slice ${{ matrix.slice }}
         env:
           # Windows runner concurrency above 2 triggers NTFS/Defender contention under parallel SQLite tests.
           LOOM_TEST_CONCURRENCY: ${{ matrix.os == 'windows-latest' && '2' || '' }}
