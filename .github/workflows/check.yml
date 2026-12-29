@@ -149,7 +149,7 @@ jobs:
     name: Tests (macOS)
     needs: detect
     if: needs.detect.outputs.code == 'true'
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
