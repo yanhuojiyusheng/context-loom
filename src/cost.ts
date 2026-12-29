@@ -39,7 +39,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2:pi-recorded-cost-v1:deepseek-flash-date-v1:google-cache-read-v1:xiaomi-cache-write-v1:anthropic-cache-1h-v1:magpie-qualified-v1:google-streaming-window-v1:routing-group-price-v1`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2:pi-recorded-cost-v1:deepseek-flash-date-v1:google-cache-read-v1:xiaomi-cache-write-v1:anthropic-cache-1h-v1:magpie-qualified-v1:google-streaming-window-v1:routing-group-price-v1:effort-suffix-v1`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -344,14 +344,18 @@ export function splitQualifiedModel(raw: string): QualifiedModel {
   return { model: trimmed, rest: trimmed, googleResource: false };
 }
 
-function lookupCatalog(candidate: string): CatalogEntry | null {
+const REASONING_EFFORT_SUFFIX_RE = /-(?:minimal|low|medium|high|xhigh)$/i;
+
+function resolveCatalogCanonical(name: string): string {
+  if (DEEPSEEK_FLASH_PATTERN.test(name)) return 'deepseek/deepseek-flash';
+  if (name.startsWith('z-ai/')) return `zai/${name.slice(5)}`;
+  return GOOGLE_MODEL_ALIASES[name] ?? name;
+}
+
+function lookupCatalogExact(candidate: string): CatalogEntry | null {
   const name = candidate.trim().toLowerCase();
   if (!name) return null;
-  const canonical = DEEPSEEK_FLASH_PATTERN.test(name)
-    ? 'deepseek/deepseek-flash'
-    : name.startsWith('z-ai/')
-      ? `zai/${name.slice(5)}`
-      : (GOOGLE_MODEL_ALIASES[name] ?? name);
+  const canonical = resolveCatalogCanonical(name);
   // 精确限定名优先命中 byQualified，避免网关型动态条目在 byModel 中造成歧义。
   const qualified = canonical.includes('/') ? (catalogIndex.byQualified.get(canonical) ?? []) : [];
   const candidates =
@@ -376,6 +380,17 @@ function lookupCatalog(candidate: string): CatalogEntry | null {
   )
     return null;
   return result;
+}
+
+function lookupCatalog(candidate: string): CatalogEntry | null {
+  const exact = lookupCatalogExact(candidate);
+  if (exact) return exact;
+  const trimmed = candidate.trim();
+  if (REASONING_EFFORT_SUFFIX_RE.test(trimmed)) {
+    const base = trimmed.replace(REASONING_EFFORT_SUFFIX_RE, '');
+    if (base && !base.endsWith('/')) return lookupCatalogExact(base);
+  }
+  return null;
 }
 
 // 先按完整限定名精确匹配，再按 `<provider>/<model>` 拆出模型部分匹配原厂价格目录。

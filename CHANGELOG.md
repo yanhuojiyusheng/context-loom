@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Cost estimation now maps reasoning-effort model suffixes (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`) such as Antigravity's `gemini-4-neon-high` and `gemini-helium-xhigh` to their canonical catalog pricing (preserving Google time-windowed rates and cross-provider boundaries) and refreshes cached request costs automatically.
 - Context editing fallback previews for grouped/Pi-current drafts now keep preview item anchors aligned with the draft's logical baseline, so appending edits from the web editor no longer pins grouped drafts to latest-request or restores deleted reasoning and tool calls.
 - Antigravity hook metadata updates that only change the working directory no longer resurrect a session deleted to Trash with deferred native cleanup or clear its cleaned-history fence. Active sessions still pick up cwd updates, and real transcript changes remain protected from deletion.
 - Context editing now shares Responses tool-call alias resolution between grouped forwarding and latest-request fallback previews, so mixed composite, short, and parallel tool-call anchors normalize consistently without mutating the saved draft.

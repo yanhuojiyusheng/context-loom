@@ -797,3 +797,70 @@ test('dynamic catalog preserves Google time windows and never prices routing gro
     setDynamicPriceCatalog(null);
   }
 });
+
+test('reasoning effort suffixes map to base catalog pricing without cross-provider leaks', () => {
+  const cases: Array<[string, string]> = [
+    ['gemini-4-neon-high', 'google/gemini-4-neon'],
+    ['gemini-4-neon-xhigh', 'google/gemini-4-neon'],
+    ['gemini-4-neon-medium', 'google/gemini-4-neon'],
+    ['gemini-4-carbon-high', 'google/gemini-4-carbon'],
+    ['gemini-4-argon-low', 'google/gemini-4-argon'],
+    ['gemini-4-hydrogen-high', 'google/gemini-4-hydrogen'],
+    ['gemini-4-hydrogen-xhigh', 'google/gemini-4-hydrogen'],
+    ['gemini-helium-low', 'google/gemini-helium'],
+    ['gemini-helium-medium', 'google/gemini-helium'],
+    ['gemini-helium-high', 'google/gemini-helium'],
+    ['gemini-helium-xhigh', 'google/gemini-helium'],
+    ['google/gemini-4-neon-high', 'google/gemini-4-neon'],
+    ['google/models/gemini-4-neon-high', 'google/gemini-4-neon'],
+    ['magpie/google/gemini-4-neon-xhigh', 'google/gemini-4-neon'],
+    ['gemini-3-flash-high', 'google/gemini-3-flash-preview'],
+    ['gemini-3.1-pro-xhigh', 'google/gemini-3.1-pro-preview'],
+    ['claude-opus-5-5-high', 'anthropic/claude-opus-5-5'],
+  ];
+  for (const [alias, expected] of cases) {
+    assert.deepEqual(officialPrice(alias), officialPrice(expected), alias);
+  }
+
+  // Time-windowed Google rate changes still apply to effort-suffixed models.
+  const oneMillionInput = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 };
+  assert.equal(
+    makeCostSnapshot('gemini-4-carbon-high', '2026-12-01T07:59:59Z', oneMillionInput)?.amount,
+    2,
+  );
+  assert.equal(
+    makeCostSnapshot('gemini-4-carbon-high', '2026-12-01T08:00:00Z', oneMillionInput)?.amount,
+    4,
+  );
+
+  // Antigravity Gemini usage payloads (with or without cached_tokens) compute full cost.
+  const agyCost = snapshotCapturedReply(
+    'gemini-4-neon-high',
+    {
+      prompt_tokens: 100_000,
+      completion_tokens: 1_000,
+      total_tokens: 101_000,
+      prompt_tokens_details: { cached_tokens: 90_000 },
+      cached_tokens: 90_000,
+    },
+    '2026-12-28T10:00:00Z',
+    'google',
+  );
+  assert.ok(agyCost);
+  assert.equal(agyCost.provider, 'google');
+  assert.equal(agyCost.model, 'gemini-4-neon');
+  assert.ok(
+    Math.abs(agyCost.amount - (10_000 * 3 + 1_000 * 15 + 90_000 * 0.15) / 1_000_000) < 1e-12,
+  );
+
+  // Negative boundaries: cross-provider, unknown, highspeed, and routing groups remain unpriced.
+  for (const invalid of [
+    'openai/gemini-4-neon-high',
+    'magpie/openai/gemini-4-neon-high',
+    'unknown-model-high',
+    'zai/glm-5.2-highspeed',
+    'group/sol-high',
+  ]) {
+    assert.equal(officialPrice(invalid), null, invalid);
+  }
+});
