@@ -205,6 +205,23 @@ test('scoped workspace overview recomputes costs after same-session requests', a
       300_000,
       'workspace overview must recompute instead of serving stale cached totals',
     );
+
+    // A malformed cached total row must not crash workspace overview lookup.
+    await store.listSessionCostTotals();
+    {
+      using writer = new DatabaseSync(path);
+      writer.exec('PRAGMA busy_timeout = 5000');
+      writer
+        .prepare('UPDATE session_cost_totals SET summary = ? WHERE scope = ?')
+        .run('{corrupt-json', `session:${sessionId}`);
+      writer.prepare("DELETE FROM session_cost_totals WHERE scope = 'overview:snapshot'").run();
+    }
+    const recovered = await runRead(AbortSignal.timeout(5000), () =>
+      store.homeOverviewSnapshot(cwd),
+    );
+    assert.ok(recovered.totals);
+    assert.equal(recovered.totals.length, 1);
+    assert.equal(recovered.totals[0]?.totalTokens, 300_000);
   } finally {
     await store.close();
     await rm(dir, { recursive: true, force: true });

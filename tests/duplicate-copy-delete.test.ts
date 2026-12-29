@@ -1593,3 +1593,72 @@ test('archived dual-copy agent cost remains visible after kept copy reopens', ()
     assertArchivedCost('archived reopened after purge');
   });
 });
+
+test('stale agent trash key suppression preserves sibling captured archived costs on same session', () => {
+  fixture((store, base) => {
+    const sessionId = 'shared-captured-and-agent';
+    const key = `session:${sessionId}`;
+    const copy = seedCopy(store, base, sessionId, 'shared-agent-copy', {
+      identity: 'shared-agent-copy-orig',
+      cwd: base,
+    });
+    addRecord(store, 'agent-turn-1', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    drain(store);
+
+    // Simulate an independent earlier Loom captured-cost archive sharing the same session_id.
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const capturedKey = `captured:${sessionId}:extra`;
+    const extraSummary = {
+      amount: 0.42,
+      covered: 1,
+      count: 1,
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+      cachedTokens: 0,
+      pairedInputTokens: 100,
+      inputCount: 1,
+      outputCount: 1,
+      totalCount: 1,
+      cachedCount: 0,
+      modelUsage: [],
+      cwd: base,
+    };
+    db.prepare(
+      'INSERT INTO deleted_session_costs(key,session_id,source_id,summary,deleted_at,coverage) VALUES(?,?,?,?,?,NULL)',
+    ).run(capturedKey, sessionId, null, JSON.stringify(extraSummary), new Date().toISOString());
+
+    // Revive the agent source so session_trash key `session:${sessionId}` becomes stale.
+    assert.equal(
+      store.upsertAgentSource({
+        ...copy.input,
+        identity: 'shared-agent-copy-revived',
+        size: 160,
+        mtimeMs: 10,
+      }),
+      'ready',
+    );
+    drain(store);
+
+    const listTotals = store.listSessionCostTotals();
+    const overviewTotals = store.homeOverviewSnapshot(base).totals ?? [];
+    for (const [label, totals] of [
+      ['listSessionCostTotals', listTotals],
+      ['homeOverviewSnapshot(cwd)', overviewTotals],
+    ] as const) {
+      const sumAmount = totals.reduce((acc, item) => acc + item.amount, 0);
+      assert.ok(
+        sumAmount >= 0.42,
+        `${label} must keep sibling captured archived cost (got ${sumAmount}): ${JSON.stringify(totals)}`,
+      );
+      assert.equal(
+        totals.some((item) => Math.abs(item.amount - 0.42) < 1e-9),
+        true,
+        `${label} should include captured:${sessionId}:extra`,
+      );
+    }
+  });
+});

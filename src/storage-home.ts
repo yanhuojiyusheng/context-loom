@@ -3216,75 +3216,77 @@ export function getDeferredPurgeGuard(
     artifact?: DeferredPurgeArtifact | null;
   },
 ): DeferredPurgeGuard {
-  if (hasTable(ctx.db, 'agent_sources')) {
-    const active = ctx.db
-      .prepare(
-        "SELECT 1 FROM agent_sources WHERE agent = ? AND session_id = ? AND status <> 'cleaned' LIMIT 1",
-      )
-      .get(input.agent, input.sessionId);
-    if (active) return 'revived';
-  }
-
-  const toFence = (
-    identity: unknown,
-    size: unknown,
-    mtimeMs: unknown,
-  ): DeferredPurgeArtifact | undefined => {
-    if (identity == null || size == null || mtimeMs == null) return undefined;
-    const parsedIdentity = String(identity);
-    const parsedSize = Number(size);
-    const parsedMtimeMs = Number(mtimeMs);
-    if (!parsedIdentity || !Number.isFinite(parsedSize) || !Number.isFinite(parsedMtimeMs)) {
-      return undefined;
+  return ctx.readTransaction(() => {
+    if (hasTable(ctx.db, 'agent_sources')) {
+      const active = ctx.db
+        .prepare(
+          "SELECT 1 FROM agent_sources WHERE agent = ? AND session_id = ? AND status <> 'cleaned' LIMIT 1",
+        )
+        .get(input.agent, input.sessionId);
+      if (active) return 'revived';
     }
-    return { identity: parsedIdentity, size: parsedSize, mtimeMs: parsedMtimeMs };
-  };
 
-  let fence: DeferredPurgeArtifact | undefined;
-  if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
-    const row = ctx.db
-      .prepare(
-        'SELECT cleaned_identity, cleaned_size, cleaned_mtime_ms FROM agent_cleaned_sessions WHERE agent = ? AND session_id = ?',
-      )
-      .get(input.agent, input.sessionId) as
-      | {
-          cleaned_identity?: unknown;
-          cleaned_size?: unknown;
-          cleaned_mtime_ms?: unknown;
-        }
-      | undefined;
-    if (row) fence = toFence(row.cleaned_identity, row.cleaned_size, row.cleaned_mtime_ms);
-  }
-  if (!fence && hasTable(ctx.db, 'agent_sources')) {
-    const row = ctx.db
-      .prepare(
-        `SELECT identity, size, mtime_ms FROM agent_sources
+    const toFence = (
+      identity: unknown,
+      size: unknown,
+      mtimeMs: unknown,
+    ): DeferredPurgeArtifact | undefined => {
+      if (identity == null || size == null || mtimeMs == null) return undefined;
+      const parsedIdentity = String(identity);
+      const parsedSize = Number(size);
+      const parsedMtimeMs = Number(mtimeMs);
+      if (!parsedIdentity || !Number.isFinite(parsedSize) || !Number.isFinite(parsedMtimeMs)) {
+        return undefined;
+      }
+      return { identity: parsedIdentity, size: parsedSize, mtimeMs: parsedMtimeMs };
+    };
+
+    let fence: DeferredPurgeArtifact | undefined;
+    if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
+      const row = ctx.db
+        .prepare(
+          'SELECT cleaned_identity, cleaned_size, cleaned_mtime_ms FROM agent_cleaned_sessions WHERE agent = ? AND session_id = ?',
+        )
+        .get(input.agent, input.sessionId) as
+        | {
+            cleaned_identity?: unknown;
+            cleaned_size?: unknown;
+            cleaned_mtime_ms?: unknown;
+          }
+        | undefined;
+      if (row) fence = toFence(row.cleaned_identity, row.cleaned_size, row.cleaned_mtime_ms);
+    }
+    if (!fence && hasTable(ctx.db, 'agent_sources')) {
+      const row = ctx.db
+        .prepare(
+          `SELECT identity, size, mtime_ms FROM agent_sources
          WHERE agent = ? AND session_id = ? AND status = 'cleaned'
          ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id
          LIMIT 1`,
-      )
-      .get(input.agent, input.sessionId, input.sourceId ?? '') as
-      | { identity?: unknown; size?: unknown; mtime_ms?: unknown }
-      | undefined;
-    if (row) fence = toFence(row.identity, row.size, row.mtime_ms);
-  }
-  if (!fence) return 'missing-fence';
-  const artifact = input.artifact;
-  if (
-    !artifact?.identity ||
-    !Number.isFinite(artifact.size) ||
-    !Number.isFinite(artifact.mtimeMs)
-  ) {
-    return 'missing-artifact';
-  }
-  if (
-    !agentSourceIdentityMatches(input.agent, fence.identity, artifact.identity) ||
-    fence.size !== artifact.size ||
-    Math.abs(fence.mtimeMs - artifact.mtimeMs) >= 1
-  ) {
-    return 'fence-mismatch';
-  }
-  return 'proceed';
+        )
+        .get(input.agent, input.sessionId, input.sourceId ?? '') as
+        | { identity?: unknown; size?: unknown; mtime_ms?: unknown }
+        | undefined;
+      if (row) fence = toFence(row.identity, row.size, row.mtime_ms);
+    }
+    if (!fence) return 'missing-fence';
+    const artifact = input.artifact;
+    if (
+      !artifact?.identity ||
+      !Number.isFinite(artifact.size) ||
+      !Number.isFinite(artifact.mtimeMs)
+    ) {
+      return 'missing-artifact';
+    }
+    if (
+      !agentSourceIdentityMatches(input.agent, fence.identity, artifact.identity) ||
+      fence.size !== artifact.size ||
+      Math.abs(fence.mtimeMs - artifact.mtimeMs) >= 1
+    ) {
+      return 'fence-mismatch';
+    }
+    return 'proceed';
+  });
 }
 
 export function purgeExpiredTrash(
