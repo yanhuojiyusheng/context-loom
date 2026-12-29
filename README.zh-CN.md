@@ -12,12 +12,11 @@
 
 Status: **v0.2.0**
 
-<p align="center">
-<a href="https://www.npmjs.com/package/context-loom"><img src="https://img.shields.io/npm/v/context-loom.svg?style=flat-square" alt="npm version"></a>
-<a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >=24"></a>
-<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square" alt="License: MITNC-1.0"></a>
-<a href="https://github.com/yanhuojiyusheng/context-loom"><img src="https://img.shields.io/badge/GitHub-yanhuojiyusheng%2Fcontext--loom-181717?style=flat-square&logo=github" alt="GitHub"></a>
-</p>
+[![npm version](https://img.shields.io/npm/v/context-loom.svg?style=flat-square)](https://www.npmjs.com/package/context-loom)
+[![Node.js >=24](https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square)](https://github.com/yanhuojiyusheng/context-loom/blob/main/LICENSE)
+[![GitHub](https://img.shields.io/badge/GitHub-yanhuojiyusheng%2Fcontext--loom-181717?style=flat-square&logo=github)](https://github.com/yanhuojiyusheng/context-loom)
+[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/yanhuojiyusheng/context-loom)
 
 <p align="center">
 <a href="https://pi.dev/packages/context-loom" title="Pi 插件市场中的 Context Loom"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-pi.svg" width="28" height="28" alt="Pi"></a>&nbsp;&nbsp;&nbsp;&nbsp;
