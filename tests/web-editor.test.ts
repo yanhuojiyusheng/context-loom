@@ -873,6 +873,79 @@ test('设置页自动检测 Agent 安装状态并支持一键接入/断开与重
   assert.match(elements.get('toast-region')?.text() ?? '', /已重新检测本机 Agent/);
 });
 
+test('设置页服务与存储概览默认只展示统计数据，展开后显示路径与维护说明', async () => {
+  const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
+  setFetch((input) => {
+    if (input === '/api/agents') {
+      return Promise.resolve(ok({ detectedAt: '2026-12-29T00:00:00.000Z', agents: [] }));
+    }
+    return Promise.resolve(
+      ok({
+        ...settingsResponse(),
+        info: {
+          version: '0.2.0',
+          pid: 12345,
+          dataDir: '/tmp/.context-loom',
+          diagnosticLog: '/tmp/.context-loom/loom.log',
+          piRoots: ['/tmp/.pi/agent/sessions'],
+          dshRoots: [],
+          proxyBase: 'http://127.0.0.1:18900',
+          storage: {
+            databaseBytes: 10 * 1024 * 1024,
+            walBytes: 0,
+            logBytes: 4096,
+            backupBytes: 0,
+            backupCount: 0,
+            otherBytes: 0,
+            totalBytes: 10 * 1024 * 1024 + 4096,
+          },
+        },
+      }),
+    );
+  });
+
+  await settingsModule.openSettingsPage();
+  const page = elements.get('settings-page');
+  assert.ok(page);
+
+  const statsGrid = page.findById('settings-service-stats');
+  const detailsBody = page.findById('settings-service-details-body');
+  const detailsToggle = page.findById('setting-service-details-toggle');
+  assert.ok(statsGrid && detailsBody && detailsToggle);
+  assert.equal(statsGrid.hidden, false, '统计数据卡片应始终显示');
+  assert.match(statsGrid.text(), /v0\.2\.0/);
+  assert.match(statsGrid.text(), /PID 12345/);
+  assert.equal(detailsBody.hidden, true, '服务与存储概览下半部分默认应收起');
+  assert.equal(detailsToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(detailsToggle.getAttribute('aria-controls'), 'settings-service-details-body');
+  assert.equal(detailsToggle.text(), '展开详情');
+
+  // Preserve unsaved placeholder template draft across details toggle
+  const templateInput = page.findById('setting-placeholder-template');
+  assert.ok(templateInput);
+  templateInput.value = '保留草稿 {tokens}';
+  templateInput.fire('input');
+
+  detailsToggle.click();
+  const expandedBody = page.findById('settings-service-details-body');
+  const expandedToggle = page.findById('setting-service-details-toggle');
+  assert.ok(expandedBody && expandedToggle);
+  assert.equal(expandedBody.hidden, false);
+  assert.equal(expandedToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(expandedToggle.text(), '收起详情');
+  assert.match(expandedBody.text(), /\/tmp\/\.context-loom/);
+  assert.match(expandedBody.text(), /loom storage report/);
+  assert.equal(page.findById('setting-placeholder-template')?.value, '保留草稿 {tokens}');
+
+  // Re-opening Settings resets the details section back to collapsed
+  await settingsModule.openSettingsPage();
+  assert.equal(page.findById('settings-service-details-body')?.hidden, true);
+  assert.equal(
+    page.findById('setting-service-details-toggle')?.getAttribute('aria-expanded'),
+    'false',
+  );
+});
+
 test('勾选消息后点击仅看保留内容与打开行内编辑时点击应用均能触发重绘', async () => {
   const { editor, setFetch } = await loadEditor();
   let redraws = 0;

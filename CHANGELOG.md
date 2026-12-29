@@ -13,6 +13,7 @@
 
 ### Changed
 
+- Settings page now collapses **Agent Integrations** and the path/CLI details section of **Service & Storage** by default (showing the summary badges and storage metric tiles at a glance), with header toggles to expand them on demand.
 - New response payloads (`records.response` / `raw_response`) >= 8 KiB are now stored as whole zstd-compressed objects instead of 2–32 KiB CDC chunks (improving SSE stream compression by ~40% while avoiding per-chunk index bloat), `records.summary` no longer duplicates `usage` already stored in `records.response_usage` (transparently restored on read), and the redundant `records_session` prefix index is removed.
 
 ### Fixed

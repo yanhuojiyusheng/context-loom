@@ -42,6 +42,7 @@ let agentsError: string | null = null;
 let loadingSettings = false;
 let loadingAgents = false;
 let agentsSectionExpanded = false;
+let serviceDetailsExpanded = false;
 let savingSettings = false;
 let templateDraftValue: string | null = null;
 let proxyUpstreamDraft: string = PROXY_PRESETS[0].url;
@@ -72,6 +73,7 @@ export async function openSettingsPage(): Promise<void> {
   if (!page) return;
   settingsOpen = true;
   agentsSectionExpanded = false;
+  serviceDetailsExpanded = false;
   templateDraftValue = null;
   if (btn) btn.setAttribute('aria-pressed', 'true');
   const home = document.getElementById('home');
@@ -1349,6 +1351,7 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
   // Card 3: Service & Storage Overview
   if (info) {
     const serviceCard = node('section', undefined, 'settings-card');
+    serviceCard.id = 'settings-service-overview';
     const serviceHead = node('div', undefined, 'settings-card-head');
     const headLeft = node('div', undefined, 'settings-card-head-left');
     headLeft.append(
@@ -1359,6 +1362,7 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
         'settings-badge is-ok',
       ),
     );
+    const serviceHeadActions = node('div', undefined, 'settings-card-head-actions');
     const refreshBtn = node(
       'button',
       t('刷新状态', 'Refresh'),
@@ -1370,20 +1374,25 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
         showToast(t('已刷新服务与存储状态', 'Service & storage status refreshed'));
       });
     });
-    serviceHead.append(headLeft, refreshBtn);
-    serviceCard.append(
-      serviceHead,
-      node(
-        'p',
-        t(
-          '代理仅监听 127.0.0.1，转发时剥离认证密钥、绝不写入磁盘；Pi 与 DSH 历史同步默认只读、编辑仅在代理层生效（仅在首页删除会话时显式勾选才将本地会话文件移入 7 天回收站）。',
-          'Proxy binds strictly to 127.0.0.1 and strips auth headers before persistence. Pi and DSH history sync is read-only by default and context edits apply solely at the proxy layer (local session files are only moved into 7-day Trash when explicitly opted in during session deletion).',
-        ),
-        'settings-card-desc muted',
-      ),
-    );
+    const serviceDetailsToggle = node(
+      'button',
+      serviceDetailsExpanded ? t('收起详情', 'Hide Details') : t('展开详情', 'Details'),
+      'settings-copy-btn settings-collapse-btn',
+    ) as HTMLButtonElement;
+    serviceDetailsToggle.id = 'setting-service-details-toggle';
+    serviceDetailsToggle.type = 'button';
+    serviceDetailsToggle.setAttribute('aria-expanded', String(serviceDetailsExpanded));
+    serviceDetailsToggle.setAttribute('aria-controls', 'settings-service-details-body');
+    serviceDetailsToggle.addEventListener('click', () => {
+      serviceDetailsExpanded = !serviceDetailsExpanded;
+      renderSettingsPage(true);
+    });
+    serviceHeadActions.append(refreshBtn, serviceDetailsToggle);
+    serviceHead.append(headLeft, serviceHeadActions);
+    serviceCard.append(serviceHead);
 
     const statsGrid = node('div', undefined, 'settings-stats');
+    statsGrid.id = 'settings-service-stats';
     const versionText = info.version ? `v${info.version}` : '—';
     const pidText =
       typeof info.pid === 'number'
@@ -1434,6 +1443,20 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
       );
     }
     serviceCard.append(statsGrid);
+
+    const serviceDetailsBody = node('div', undefined, 'settings-service-details');
+    serviceDetailsBody.id = 'settings-service-details-body';
+    serviceDetailsBody.hidden = !serviceDetailsExpanded;
+    serviceDetailsBody.append(
+      node(
+        'p',
+        t(
+          '代理仅监听 127.0.0.1，转发时剥离认证密钥、绝不写入磁盘；Pi 与 DSH 历史同步默认只读、编辑仅在代理层生效（仅在首页删除会话时显式勾选才将本地会话文件移入 7 天回收站）。',
+          'Proxy binds strictly to 127.0.0.1 and strips auth headers before persistence. Pi and DSH history sync is read-only by default and context edits apply solely at the proxy layer (local session files are only moved into 7-day Trash when explicitly opted in during session deletion).',
+        ),
+        'settings-card-desc muted',
+      ),
+    );
 
     const kvList = node('div', undefined, 'settings-kv-list');
     kvList.append(
@@ -1495,9 +1518,8 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
         }
       }
     }
-    serviceCard.append(kvList);
-
-    serviceCard.append(
+    serviceDetailsBody.append(
+      kvList,
       node(
         'div',
         t(
@@ -1507,6 +1529,7 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
         'settings-cli-hint mono',
       ),
     );
+    serviceCard.append(serviceDetailsBody);
     container.append(serviceCard);
 
     // Card 4: Proxy URL Builder

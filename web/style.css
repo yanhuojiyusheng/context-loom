@@ -4584,12 +4584,14 @@ p.request-metadata {
   gap: 8px;
   flex-wrap: wrap;
 }
-.settings-agent-body {
+.settings-agent-body,
+.settings-service-details {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
-.settings-agent-body[hidden] {
+.settings-agent-body[hidden],
+.settings-service-details[hidden] {
   display: none;
 }
 .settings-collapse-btn::after {
