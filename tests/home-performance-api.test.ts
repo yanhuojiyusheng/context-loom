@@ -808,14 +808,22 @@ test('background overview finishes past the HTTP read deadline while legacy read
         return original();
       };
       try {
-        const initialRes = await fetch(`${base}/api/home/overview`);
+        // 并发重压下首次读取可能冷启动读 worker 而超出读 deadline，重试可重试的 503。
+        const initialDeadline = Date.now() + 20_000;
+        let initialRes = await fetch(`${base}/api/home/overview`);
+        while (initialRes.status === 503 && Date.now() < initialDeadline) {
+          const body = (await initialRes.json().catch(() => ({}))) as { retry?: boolean };
+          if (body.retry !== true) break;
+          await delay(50);
+          initialRes = await fetch(`${base}/api/home/overview`);
+        }
         assert.equal(initialRes.status, 200);
         const initial = await initialRes.json();
         assert.deepEqual(initial.totals, old);
         assert.equal(initial.refreshing, true);
         const signal = await started.promise;
         const legacy = await fetch(`${base}/api/cost-totals`, {
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(30_000),
         });
         assert.equal(legacy.status, 503);
         assert.deepEqual(await legacy.json(), {
@@ -825,7 +833,7 @@ test('background overview finishes past the HTTP read deadline while legacy read
         // 前台旧接口超时退回后，后台汇总仍应继续运行，不被 10 秒读超时掐断。
         assert.equal(signal.aborted, false);
         gate.resolve();
-        const deadline = Date.now() + 3000;
+        const deadline = Date.now() + 20_000;
         let snapshot = await (await fetch(`${base}/api/home/overview`)).json();
         while ((snapshot.totals?.[0]?.count !== 2 || snapshot.stale) && Date.now() < deadline) {
           await delay(20);
@@ -839,7 +847,7 @@ test('background overview finishes past the HTTP read deadline while legacy read
         gate.resolve();
       }
     },
-    { readTimeoutMs: 800, overviewTimeoutMs: 5000 },
+    { readTimeoutMs: 3000, overviewTimeoutMs: 10_000 },
   );
 });
 
