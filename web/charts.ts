@@ -1031,12 +1031,12 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
   const chartHint =
     effectiveSplit === 'provider'
       ? t(
-          '点击任意供应商可下钻查看其模型分布，再点击模型可联动筛选下方会话；按 UTC 日期统计，费用为估算值。',
-          'Click a provider to inspect its models, then click a model to filter sessions below. Grouped by UTC date; costs are estimates.',
+          '点击供应商可下钻模型，点击模型可筛选下方会话（按 UTC 日期统计）。',
+          'Click a provider to inspect its models, or click a model to filter sessions below (UTC dates).',
         )
       : t(
-          '点击任意模型可单独查看并联动筛选下方会话；按 UTC 日期统计，费用为估算值。',
-          'Click any model to isolate it and filter sessions below. Grouped by UTC date; costs are estimates.',
+          '点击模型可单独查看并筛选下方会话（按 UTC 日期统计）。',
+          'Click a model to isolate it and filter sessions below (UTC dates).',
         );
   panel.append(layout, node('p', chartHint, 'muted overview-hint'));
   restoreModelChartScroll();
@@ -1287,20 +1287,27 @@ export function renderOverview(
     );
     strip.append(providerCell);
 
-    const note = node(
-      'p',
-      t(
-        `当前页 ${capturedCount} 次请求；总量为各次请求累计，按官方价格快照估算（非实际账单）。${visibleHistoryCount ? '已合并 pi 历史上报用量，无法确认的重复记录可能重复计入。' : ''}${!homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
-        `${capturedCount} requests on this page; totals sum across requests and estimate cost from saved official pricing (not actual billing).${visibleHistoryCount ? ' Includes Pi history usage; unconfirmed duplicates may be double-counted.' : ''}${!homeCostTotals ? ' Summary not yet loaded.' : ''}`,
-      ),
-      'muted overview-hint',
+    strip.title = t(
+      '总量为各次请求累计（历史上下文会重复计入）；缓存命中率按有完整缓存数据的输入 token 加权；费用按官方价格快照估算，非实际账单。',
+      'Totals accumulate across requests (historical context counted each time); cache hit rate is weighted by input tokens with complete cache data; costs are estimated from saved official pricing (not actual billing).',
     );
-    note.title = t(
-      '历史上下文会重复计入；缓存命中率按有完整缓存数据的输入 token 加权；缺少价格、时段或用量的记录未计入对应总额。',
-      'Historical context is counted per request; cache hit rate is weighted by input tokens with complete cache data; records missing pricing, timestamps, or usage are excluded from corresponding totals.',
-    );
+    const homeNotes: string[] = [];
+    if (visibleHistoryCount) {
+      homeNotes.push(
+        t(
+          '已合并历史用量，无法确认的重复记录可能重复计入。',
+          'Includes synced history usage; unconfirmed duplicates may be double-counted.',
+        ),
+      );
+    }
+    if (!homeCostTotals) {
+      homeNotes.push(t('汇总数据尚未加载。', 'Summary not yet loaded.'));
+    }
 
-    section.append(strip, modelUsageChart(), note);
+    section.append(strip, modelUsageChart());
+    if (homeNotes.length) {
+      section.append(node('p', homeNotes.join(t(' ', ' ')), 'muted overview-hint'));
+    }
     if (legacyErrorNote)
       section.append(
         node('p', t('费用汇总读取失败。', 'Failed to load cost summary.'), 'muted overview-hint'),
@@ -1464,14 +1471,14 @@ export function renderOverview(
     const fallbackNote = node(
       'p',
       t(
-        `共 ${capturedCount} 条历史记录；当前用量来自 ${fullAgent} 本地数据库记录的会话与模型级累计统计（不含单轮用量明细）。输入包含缓存读取与写入，缓存命中率按累计输入 token 加权。`,
-        `${capturedCount} historical records; totals come from ${fullAgent} session- and model-level cumulative stats (no per-turn usage stored). Input includes cache reads/writes; cache hit rate is weighted by cumulative input tokens.`,
+        `共 ${capturedCount} 条历史记录 · 用量来自 ${fullAgent} 会话累计统计（无单轮明细）。`,
+        `${capturedCount} historical records · totals from ${fullAgent} cumulative session stats (no per-turn usage).`,
       ),
       'muted overview-hint',
     );
     fallbackNote.title = t(
-      '费用按当前已保存的官方价格快照估算（非实际账单）；缺少价格映射的模型未计入。',
-      'Costs are estimated from saved official pricing snapshots (not actual billing); models without pricing entries are excluded.',
+      '输入包含缓存读取与写入，缓存命中率按累计输入 token 加权；费用按官方价格快照估算（非实际账单），缺少价格映射的模型未计入。',
+      'Input includes cache reads/writes; cache hit rate is weighted by cumulative input tokens; costs are estimated from saved official pricing (not actual billing) and exclude unpriced models.',
     );
     section.append(grid, fallbackNote);
     return;
@@ -1519,14 +1526,14 @@ export function renderOverview(
   const overviewNote = node(
     'p',
     t(
-      `共 ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}`,
-      `${capturedCount} requests total; figures accumulate across requests with historical context counted each time. Cache hit rate is weighted by input tokens with complete cache data.${histories.length ? ' Merged with Pi history usage; unconfirmed duplicates may be double-counted, input includes cache reads/writes, and missing data is excluded.' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' History usage not yet loaded.' : ''}`,
+      `共 ${capturedCount} 次请求${histories.length ? ' · 已合并历史用量（无法确认的重复记录可能重复计入）' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' · 历史用量尚未加载' : ''}`,
+      `${capturedCount} requests${histories.length ? ' · merged with history usage (unconfirmed duplicates may be double-counted)' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' · history usage not yet loaded' : ''}`,
     ),
     'muted overview-hint',
   );
   overviewNote.title = t(
-    `费用按当前已保存的官方价格快照估算（非实际账单）；${histories.length ? '包含所选 Pi 分支与捕获记录，无法确认重复时可能重复计入；' : ''}缺少价格、时段或用量的记录未计入。`,
-    `Costs are estimated from saved official pricing snapshots (not actual billing); ${histories.length ? 'includes the selected Pi branch and captured requests (unconfirmed duplicates may be double-counted); ' : ''}records missing pricing, timestamps, or usage are excluded.`,
+    `总量为各次请求累计（历史上下文会重复计入）；缓存命中率按有完整缓存数据的输入 token 加权；费用按官方价格快照估算（非实际账单），${histories.length ? '输入包含缓存读取与写入，' : ''}缺少价格、时段或用量的记录未计入。`,
+    `Totals accumulate across requests (historical context counted each time); cache hit rate is weighted by input tokens with complete cache data; costs are estimated from saved official pricing (not actual billing), ${histories.length ? 'input includes cache reads/writes, ' : ''}and records missing pricing, timestamps, or usage are excluded.`,
   );
   section.append(grid, overviewNote);
 }

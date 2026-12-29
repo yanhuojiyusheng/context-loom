@@ -695,8 +695,8 @@ function render() {
           )
         : tokenState.profile.hidden === null
           ? t(
-              '这个后端还没标定：本机只量过 gpt-6.1-terra、deepseek-flash、deepseek-v4.1-flash、glm-5.3-flash。未标定的后端按 1:1 估算，残差里既有它自己的基线估算值，也有不同的分词口径。',
-              'This backend is not calibrated yet (locally calibrated: gpt-6.1-terra, deepseek-flash, deepseek-v4.1-flash, glm-5.3-flash). Uncalibrated backends use a 1:1 estimate, so the residual includes both baseline overhead and tokenizer differences.',
+              '该模型后端尚未单独标定，当前按 1:1 本地分词估算，差额包含服务端模板与分词差异。',
+              'This model backend is not individually calibrated yet; using a 1:1 local tokenizer estimate, so residuals include server template and tokenizer differences.',
             )
           : tokenState.profile.hidden > 0
             ? t(
@@ -1517,15 +1517,12 @@ el('pi-current').addEventListener('click', () => {
     el('token-map').replaceChildren(
       node(
         'p',
-        t(
-          '正在加载 Pi 当前上下文的 Token 分布…',
-          'Loading token breakdown for Pi current context…',
-        ),
+        t('正在加载当前上下文的 Token 分布…', 'Loading token breakdown for current context…'),
         'empty is-loading',
       ),
     );
     el('content').replaceChildren(
-      node('p', t('正在读取 Pi 当前上下文…', 'Reading Pi current context…'), 'empty is-loading'),
+      node('p', t('正在读取当前上下文…', 'Reading current context…'), 'empty is-loading'),
     );
   }
   renderChart();

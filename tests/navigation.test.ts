@@ -356,7 +356,8 @@ test('session overview aggregates reported usage with weighted cache coverage', 
   assert.match(overview, /总 token1,0302\/3 条记录有数据/u);
   assert.match(overview, /缓存命中 token902\/3 条记录有数据/u);
   assert.match(overview, /总缓存命中率9\.0%2\/3 条记录有数据/u);
-  assert.match(overview, /历史上下文会重复计入/u);
+  assert.match(overview, /共 3 次请求/u);
+  assert.match(el('session-overview').children.at(-1)?.title ?? '', /历史上下文会重复计入/u);
 });
 
 test('home lists linked sessions without loading request details', async () => {
