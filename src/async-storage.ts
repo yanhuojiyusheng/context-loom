@@ -646,8 +646,11 @@ export class AsyncStorage {
     worker.unref();
     return worker;
   }
-  homeOverviewSnapshot(cwd?: string): Promise<ReturnType<Storage['homeOverviewSnapshot']>> {
-    return this.scopedRead('homeOverviewSnapshot', cwd ? [cwd] : []);
+  homeOverviewSnapshot(
+    cwd?: string,
+    agent?: string,
+  ): Promise<ReturnType<Storage['homeOverviewSnapshot']>> {
+    return this.scopedRead('homeOverviewSnapshot', agent ? [cwd, agent] : cwd ? [cwd] : []);
   }
   sessionRecordPage(
     ...args: Parameters<Storage['sessionRecordPage']>

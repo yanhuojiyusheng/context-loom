@@ -813,6 +813,7 @@ export interface HomeCostTotal {
   covered: number;
   count: number;
   cwd?: string | null;
+  agent?: KnownAgentId | 'proxy';
   modelUsage?: ModelUsage[];
   inputTokens?: number;
   outputTokens?: number;

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { KnownAgentId } from './agent-registry.ts';
 import type { AuditInfo } from './audit-turns.ts';
 import { costCacheVersion, effectiveCostCacheVersion } from './cost.ts';
 import type { modelUsageByDay, sumSessionCosts, sumUsage } from './cost-summary.ts';
@@ -25,6 +26,8 @@ export type SessionCostTotal = ReturnType<typeof sumSessionCosts> &
     modelUsage: ReturnType<typeof modelUsageByDay>;
     /** Normalized workspace directory (`cwd`) for home workspace-scoped overview filtering. */
     cwd?: string | null;
+    /** Normalized agent kind (`pi`, `hermes`, ..., or `proxy`) for home agent-scoped overview filtering. */
+    agent?: KnownAgentId | 'proxy';
   };
 
 export type RequestBody = Record<string, unknown>;

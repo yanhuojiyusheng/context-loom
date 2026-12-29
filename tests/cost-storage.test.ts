@@ -738,6 +738,7 @@ test('session totals persist, deduplicate, refresh and respect hidden sources', 
     });
     const expected = [
       {
+        agent: 'pi',
         amount: 2,
         covered: 1,
         count: 1,

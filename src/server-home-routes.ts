@@ -2145,12 +2145,19 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 400, { error: 'Invalid cwd' });
         return true;
       }
-      if (cwd) {
-        // Query only sessions in this workspace via storage's pending-aware overview path.
-        const scoped = await storage.homeOverviewSnapshot(cwd);
+      const rawAgent = (params.get('agent') ?? '').trim();
+      if (!isHomeSessionAgentFilter(rawAgent)) {
+        json(res, 400, { error: 'Invalid agent' });
+        return true;
+      }
+      const agent: HomeSessionAgentFilter = rawAgent;
+      if (cwd || agent) {
+        // Query only sessions matching the selected workspace and/or agent via storage's pending-aware overview path.
+        const scoped = await storage.homeOverviewSnapshot(cwd || undefined, agent || undefined);
         await sendJson(res, 200, {
           ...scoped,
-          cwd,
+          ...(cwd ? { cwd } : {}),
+          ...(agent ? { agent } : {}),
           stale: scoped.stale,
           refreshing: false,
           error: null,

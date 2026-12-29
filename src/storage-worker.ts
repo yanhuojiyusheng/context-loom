@@ -136,7 +136,10 @@ port.on(
           result = storage.refreshHomeCache(args?.[0] as number);
           break;
         case 'homeOverviewSnapshot':
-          result = storage.homeOverviewSnapshot(args?.[0] as string | undefined);
+          result = storage.homeOverviewSnapshot(
+            args?.[0] as string | undefined,
+            args?.[1] as string | undefined,
+          );
           break;
         case 'sessionRecordPage':
           result = storage.sessionRecordPage(...(args as Parameters<Storage['sessionRecordPage']>));

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { isKnownAgentId, parseAgentId } from './agent-registry.ts';
 import { reconcileClonedHistorySteps } from './clone-usage.ts';
 import { snapshotPiReply } from './cost.ts';
 import {
@@ -9,7 +10,13 @@ import {
   reconcileSessionRecords,
   sumUsage,
 } from './cost-summary.ts';
-import { type HomeIndex, noWorkspaceFilter } from './home-index.ts';
+import {
+  type HomeIndex,
+  type HomeSessionAgentKind,
+  type HomeSessionRow,
+  homeRowAgent,
+  noWorkspaceFilter,
+} from './home-index.ts';
 import { extractPiEntryProvider, projectedPiMessage } from './pi-entry-projection.ts';
 import { agentSourceCostRecords, listAgentSources } from './storage-agents.ts';
 import type { ContentStore } from './storage-content.ts';
@@ -656,14 +663,298 @@ function normalizeOptionalCwd(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function withOptionalCwd(total: SessionCostTotal, cwd: string | null): SessionCostTotal {
-  const normalized = normalizeOptionalCwd(cwd);
-  if (normalized) return { ...total, cwd: normalized };
-  if (Object.hasOwn(total, 'cwd')) {
-    const { cwd: _dropped, ...rest } = total;
-    return rest;
+function normalizeOptionalAgent(value: unknown): HomeSessionAgentKind | null {
+  if (value === 'proxy') return 'proxy';
+  return isKnownAgentId(value) ? value : null;
+}
+
+function agentFromRecordSummaryFields(
+  client: unknown,
+  source: unknown,
+  piCapture: unknown,
+): HomeSessionAgentKind | null {
+  const parsedClient = parseAgentId(client);
+  if (parsedClient) return parsedClient;
+  if (typeof source === 'string') {
+    const trimmed = source.trim();
+    if (trimmed === 'pi-history' || trimmed === 'pi-offline') return 'pi';
+    if (trimmed.endsWith('-history')) {
+      const prefix = trimmed.slice(0, -'-history'.length);
+      const parsedSource = parseAgentId(prefix);
+      if (parsedSource) return parsedSource;
+    }
   }
-  return total;
+  if (typeof piCapture === 'string' && piCapture.trim()) return 'pi';
+  return null;
+}
+
+function withOptionalScopeMeta(
+  total: SessionCostTotal,
+  cwd: string | null,
+  agent?: HomeSessionAgentKind | null,
+): SessionCostTotal {
+  const normalizedCwd = normalizeOptionalCwd(cwd);
+  const normalizedAgent = normalizeOptionalAgent(agent) ?? normalizeOptionalAgent(total.agent);
+  const next: SessionCostTotal = normalizedCwd
+    ? { ...total, cwd: normalizedCwd }
+    : Object.hasOwn(total, 'cwd')
+      ? (() => {
+          const { cwd: _dropped, ...rest } = total;
+          return rest;
+        })()
+      : { ...total };
+  if (normalizedAgent) next.agent = normalizedAgent;
+  return next;
+}
+
+type ScopeAgentMap = {
+  resolve: (
+    scope: string | null | undefined,
+    sessionId?: string | null,
+    sourceId?: string | null,
+  ) => HomeSessionAgentKind;
+};
+
+function createLazyScopeAgentResolver(ctx: StorageCostContext): ScopeAgentMap {
+  const byKey = new Map<string, HomeSessionAgentKind | null>();
+  const bySource = new Map<string, HomeSessionAgentKind | null>();
+  const bySession = new Map<string, HomeSessionAgentKind | null>();
+
+  const hasHomeRows = hasStorageTable(ctx.db, 'home_session_rows');
+  const hasTrash = hasStorageTable(ctx.db, 'session_trash');
+  const hasPi = hasStorageTable(ctx.db, 'pi_sources');
+  const hasAgent = hasStorageTable(ctx.db, 'agent_sources');
+  const hasDsh = hasStorageTable(ctx.db, 'dsh_sources');
+  const hasRecords = hasStorageTable(ctx.db, 'records');
+
+  const homeByKey = hasHomeRows
+    ? ctx.db.prepare('SELECT summary FROM home_session_rows WHERE key = ? LIMIT 1')
+    : null;
+  const homeBySource = hasHomeRows
+    ? ctx.db.prepare('SELECT summary FROM home_session_rows WHERE source_id = ? LIMIT 1')
+    : null;
+  const homeBySession = hasHomeRows
+    ? ctx.db.prepare('SELECT summary FROM home_session_rows WHERE session_id = ? LIMIT 1')
+    : null;
+  const trashByKey = hasTrash
+    ? ctx.db.prepare('SELECT summary FROM session_trash WHERE key = ? LIMIT 1')
+    : null;
+  const trashBySource = hasTrash
+    ? ctx.db.prepare('SELECT summary FROM session_trash WHERE source_id = ? LIMIT 1')
+    : null;
+  const trashBySession = hasTrash
+    ? ctx.db.prepare('SELECT summary FROM session_trash WHERE session_id = ? LIMIT 1')
+    : null;
+  const agentBySource = hasAgent
+    ? ctx.db.prepare("SELECT agent FROM agent_sources WHERE id = ? AND status <> 'cleaned' LIMIT 1")
+    : null;
+  const agentBySession = hasAgent
+    ? ctx.db.prepare(
+        "SELECT agent FROM agent_sources WHERE session_id = ? AND status <> 'cleaned' ORDER BY id LIMIT 1",
+      )
+    : null;
+  const dshBySource = hasDsh
+    ? ctx.db.prepare("SELECT 1 FROM dsh_sources WHERE id = ? AND status <> 'cleaned' LIMIT 1")
+    : null;
+  const dshBySession = hasDsh
+    ? ctx.db.prepare(
+        "SELECT 1 FROM dsh_sources WHERE session_id = ? AND status <> 'cleaned' LIMIT 1",
+      )
+    : null;
+  const piBySource = hasPi
+    ? ctx.db.prepare("SELECT 1 FROM pi_sources WHERE id = ? AND status <> 'cleaned' LIMIT 1")
+    : null;
+  const piBySession = hasPi
+    ? ctx.db.prepare(
+        "SELECT 1 FROM pi_sources WHERE session_id = ? AND status <> 'cleaned' LIMIT 1",
+      )
+    : null;
+  const recordBySession = hasRecords
+    ? ctx.db.prepare(
+        `SELECT
+          json_extract(summary, '$.client') AS client,
+          json_extract(summary, '$.source') AS source,
+          json_extract(summary, '$.piCapture') AS pi_capture
+         FROM records
+         WHERE session_id = ?
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      )
+    : null;
+
+  const agentFromSummaryRow = (row: unknown): HomeSessionAgentKind | null => {
+    const raw = (row as { summary?: unknown } | undefined)?.summary;
+    if (typeof raw !== 'string' || !raw) return null;
+    try {
+      return homeRowAgent(JSON.parse(raw) as HomeSessionRow);
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveByKey = (publicKey: string): HomeSessionAgentKind | null => {
+    const cached = byKey.get(publicKey);
+    if (cached !== undefined) return cached;
+    const found =
+      agentFromSummaryRow(homeByKey?.get(publicKey)) ??
+      agentFromSummaryRow(homeByKey?.get(`trash:${publicKey}`)) ??
+      agentFromSummaryRow(trashByKey?.get(publicKey));
+    byKey.set(publicKey, found);
+    return found;
+  };
+
+  const resolveBySource = (sourceId: string): HomeSessionAgentKind | null => {
+    const cached = bySource.get(sourceId);
+    if (cached !== undefined) return cached;
+    const agentRow = agentBySource?.get(sourceId) as { agent?: unknown } | undefined;
+    const found =
+      agentFromSummaryRow(homeBySource?.get(sourceId)) ??
+      agentFromSummaryRow(trashBySource?.get(sourceId)) ??
+      parseAgentId(agentRow?.agent) ??
+      (dshBySource?.get(sourceId) ? 'dsh' : null) ??
+      (piBySource?.get(sourceId) ? 'pi' : null);
+    bySource.set(sourceId, found);
+    return found;
+  };
+
+  const resolveBySession = (sessionId: string): HomeSessionAgentKind | null => {
+    const cached = bySession.get(sessionId);
+    if (cached !== undefined) return cached;
+    const agentRow = agentBySession?.get(sessionId) as { agent?: unknown } | undefined;
+    const recRow = recordBySession?.get(sessionId) as
+      | { client?: unknown; source?: unknown; pi_capture?: unknown }
+      | undefined;
+    const found =
+      agentFromSummaryRow(homeBySession?.get(sessionId)) ??
+      agentFromSummaryRow(trashBySession?.get(sessionId)) ??
+      parseAgentId(agentRow?.agent) ??
+      (dshBySession?.get(sessionId) ? 'dsh' : null) ??
+      (piBySession?.get(sessionId) ? 'pi' : null) ??
+      (recRow
+        ? agentFromRecordSummaryFields(recRow.client, recRow.source, recRow.pi_capture)
+        : null);
+    bySession.set(sessionId, found);
+    return found;
+  };
+
+  return {
+    resolve(scope, sessionId, sourceId) {
+      if (scope) {
+        const publicKey = scope.startsWith('trash:') ? scope.slice('trash:'.length) : scope;
+        const fromKey = resolveByKey(publicKey);
+        if (fromKey) return fromKey;
+      }
+      if (sourceId) {
+        const fromSource = resolveBySource(sourceId);
+        if (fromSource) return fromSource;
+      }
+      if (sessionId) {
+        const fromSession = resolveBySession(sessionId);
+        if (fromSession) return fromSession;
+      }
+      return 'proxy';
+    },
+  };
+}
+
+function loadScopeAgentMap(ctx: StorageCostContext): ScopeAgentMap {
+  const byKey = new Map<string, HomeSessionAgentKind>();
+  const bySourceId = new Map<string, HomeSessionAgentKind>();
+  const bySessionId = new Map<string, HomeSessionAgentKind>();
+
+  const remember = (
+    key: string | null,
+    sessionId: string | null,
+    sourceId: string | null,
+    agent: HomeSessionAgentKind | null,
+    overwrite = false,
+  ) => {
+    if (!agent) return;
+    if (key && (overwrite || !byKey.has(key))) byKey.set(key, agent);
+    if (sourceId && (overwrite || !bySourceId.has(sourceId))) bySourceId.set(sourceId, agent);
+    if (sessionId && (overwrite || !bySessionId.has(sessionId))) bySessionId.set(sessionId, agent);
+  };
+
+  if (hasStorageTable(ctx.db, 'home_session_rows')) {
+    for (const row of ctx.db
+      .prepare('SELECT key, session_id, source_id, summary FROM home_session_rows')
+      .all()) {
+      const rawKey = String(row.key ?? '');
+      const publicKey = rawKey.startsWith('trash:') ? rawKey.slice('trash:'.length) : rawKey;
+      const sessionId = row.session_id != null ? String(row.session_id) : null;
+      const sourceId = row.source_id != null ? String(row.source_id) : null;
+      try {
+        const agent = homeRowAgent(JSON.parse(String(row.summary)) as HomeSessionRow);
+        remember(publicKey, sessionId, sourceId, agent);
+      } catch {
+        // Ignore malformed summary rows.
+      }
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'session_trash')) {
+    for (const row of ctx.db
+      .prepare('SELECT key, session_id, source_id, summary FROM session_trash')
+      .all()) {
+      const key = row.key != null ? String(row.key) : null;
+      const sessionId = row.session_id != null ? String(row.session_id) : null;
+      const sourceId = row.source_id != null ? String(row.source_id) : null;
+      try {
+        const agent = homeRowAgent(JSON.parse(String(row.summary)) as HomeSessionRow);
+        remember(key, sessionId, sourceId, agent);
+      } catch {
+        // Ignore malformed trash rows.
+      }
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'agent_sources')) {
+    for (const row of ctx.db
+      .prepare("SELECT id, session_id, agent FROM agent_sources WHERE status <> 'cleaned'")
+      .all()) {
+      const id = String(row.id);
+      remember(`source:${id}`, String(row.session_id), id, parseAgentId(row.agent) ?? null);
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'dsh_sources')) {
+    for (const row of ctx.db
+      .prepare("SELECT id, session_id FROM dsh_sources WHERE status <> 'cleaned'")
+      .all()) {
+      const id = String(row.id);
+      remember(`source:${id}`, String(row.session_id), id, 'dsh');
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'pi_sources')) {
+    for (const row of ctx.db
+      .prepare("SELECT id, session_id FROM pi_sources WHERE status <> 'cleaned'")
+      .all()) {
+      const id = String(row.id);
+      remember(`source:${id}`, String(row.session_id), id, 'pi');
+    }
+  }
+
+  const fallbackResolver = createLazyScopeAgentResolver(ctx);
+
+  return {
+    resolve(scope, sessionId, sourceId) {
+      if (scope) {
+        const publicKey = scope.startsWith('trash:') ? scope.slice('trash:'.length) : scope;
+        const fromKey = byKey.get(publicKey);
+        if (fromKey) return fromKey;
+      }
+      if (sourceId) {
+        const fromSource = bySourceId.get(sourceId);
+        if (fromSource) return fromSource;
+      }
+      if (sessionId) {
+        const fromSession = bySessionId.get(sessionId);
+        if (fromSession) return fromSession;
+      }
+      return fallbackResolver.resolve(scope, sessionId, sourceId);
+    },
+  };
 }
 
 type ScopeCwdMap = {
@@ -1028,6 +1319,21 @@ export function filterOverviewTotalsByCwd(
   return totals.filter((item) => normalizeOptionalCwd(item.cwd) === workspace);
 }
 
+export function filterOverviewTotalsByScope(
+  totals: SessionCostTotal[] | null,
+  cwd = '',
+  agent = '',
+): SessionCostTotal[] | null {
+  if (totals === null) return null;
+  const afterCwd = cwd.trim() ? filterOverviewTotalsByCwd(totals, cwd) : totals;
+  if (afterCwd === null) return null;
+  const normalizedAgent = normalizeOptionalAgent(agent.trim());
+  if (!normalizedAgent) return afterCwd;
+  return afterCwd.filter(
+    (item) => (normalizeOptionalAgent(item.agent) ?? 'proxy') === normalizedAgent,
+  );
+}
+
 function staleAgentArchivedCostKeys(ctx: StorageCostContext): Set<string> {
   if (!hasStorageTable(ctx.db, 'agent_sources') || !hasStorageTable(ctx.db, 'session_trash')) {
     return new Set();
@@ -1067,6 +1373,7 @@ function staleAgentArchivedCostKeys(ctx: StorageCostContext): Set<string> {
 function loadArchivedHistory(
   ctx: StorageCostContext,
   cwds?: ScopeCwdMap,
+  agents?: ScopeAgentMap,
 ): {
   coverage: Map<string, Set<string> | null>;
   totals: SessionCostTotal[];
@@ -1104,7 +1411,10 @@ function loadArchivedHistory(
       delete summary.rescanCosts;
       const existingCwd = normalizeOptionalCwd(summary.cwd);
       const resolvedCwd = existingCwd ?? (cwds ? cwds.resolve(key, sessionId, primary) : null);
-      totals.push(withOptionalCwd(summary, resolvedCwd));
+      const existingAgent = normalizeOptionalAgent(summary.agent);
+      const resolvedAgent =
+        existingAgent ?? (agents ? agents.resolve(key, sessionId, primary) : null);
+      totals.push(withOptionalScopeMeta(summary, resolvedCwd, resolvedAgent));
     } catch {
       /* Ignore malformed rows. */
     }
@@ -1390,33 +1700,54 @@ function isCloneWorkspace(ctx: StorageCostContext, workspace: string): boolean {
 }
 
 /**
- * Fast indexed workspace overview lookup using `home_session_rows (home_rows_cwd)` plus matching
- * `deleted_session_costs`; clone workspaces reuse the scoped read-only clone group calculation.
+ * Fast indexed workspace/agent overview lookup using `home_session_rows` plus matching
+ * `deleted_session_costs`; clone scopes reuse the scoped read-only clone group calculation.
  * Returns in milliseconds even when the full-database `overview:snapshot` is stale or pre-upgrade.
  */
-function homeWorkspaceOverview(
+function homeScopedOverview(
   ctx: StorageCostContext,
   workspace: string,
+  agentFilter: HomeSessionAgentKind | null,
 ): { totals: SessionCostTotal[]; stale: boolean } {
+  const hasWorkspace = workspace.length > 0;
   const isNoWorkspace = workspace === noWorkspaceFilter;
   const totals: SessionCostTotal[] = [];
   const seenKeys = new Set<string>();
   const sources = sessionCostSources(ctx);
-  const cloneSources = cloneParticipantSources(sources);
+  const cloneSources = !agentFilter || agentFilter === 'pi' ? cloneParticipantSources(sources) : [];
   const cloneIds = new Set(cloneSources.map((source) => String(source.id)));
   const cwds = createLazyScopeCwdResolver(ctx);
+  const agents = createLazyScopeAgentResolver(ctx);
   const dirtyCwds = loadDirtyLiveSessionCwds(ctx, cwds);
   const scopedTotals = (): SessionCostTotal[] => {
-    const iterator = sessionCostTotalsSteps(ctx, false, workspace);
+    const iterator = sessionCostTotalsSteps(
+      ctx,
+      false,
+      hasWorkspace ? workspace : undefined,
+      agentFilter ?? undefined,
+    );
     for (;;) {
       const step = iterator.next();
       if (step.done) return step.value;
     }
   };
-  const pendingStale = (): boolean => workspaceHasPendingSessions(ctx, workspace, dirtyCwds);
+  const pendingStale = (): boolean => {
+    if (hasWorkspace) return workspaceHasPendingSessions(ctx, workspace, dirtyCwds);
+    if (!dirtyCwds?.size || !agentFilter) return false;
+    for (const sessionId of dirtyCwds.keys()) {
+      if (agents.resolve(`session:${sessionId}`, sessionId) === agentFilter) return true;
+    }
+    return false;
+  };
   for (const source of cloneSources) {
     const sourceId = String(source.id);
     const sessionId = String(source.sessionId);
+    if (!hasWorkspace) {
+      return {
+        totals: scopedTotals(),
+        stale: hasAnyIndexedRows(ctx) ? pendingStale() : false,
+      };
+    }
     for (const scope of [`session:${sessionId}`, `source:${sourceId}`]) {
       const cwd = cwds.resolve(scope, sessionId, sourceId);
       if (isNoWorkspace ? cwd === null : cwd === workspace)
@@ -1426,7 +1757,11 @@ function homeWorkspaceOverview(
         };
     }
   }
-  const { coverage: archivedHistory, totals: archivedTotals } = loadArchivedHistory(ctx, cwds);
+  const { coverage: archivedHistory, totals: archivedTotals } = loadArchivedHistory(
+    ctx,
+    cwds,
+    agents,
+  );
   if (hasStorageTable(ctx.db, 'home_session_rows')) {
     const hasCostTotals = hasStorageTable(ctx.db, 'session_cost_totals');
     const selectCols = hasCostTotals
@@ -1435,6 +1770,7 @@ function homeWorkspaceOverview(
           h.session_id,
           h.source_id,
           h.cwd,
+          h.summary AS home_summary,
           COALESCE(json_extract(h.summary, '$.loomDeleted'), 0) AS is_trashed,
           c.fingerprint AS cached_fingerprint,
           c.summary AS cached_summary
@@ -1445,19 +1781,23 @@ function homeWorkspaceOverview(
           h.session_id,
           h.source_id,
           h.cwd,
+          h.summary AS home_summary,
           COALESCE(json_extract(h.summary, '$.loomDeleted'), 0) AS is_trashed,
           NULL AS cached_fingerprint,
           NULL AS cached_summary
         FROM home_session_rows h`;
     const rows = (
-      isNoWorkspace
-        ? ctx.db.prepare(`${selectCols} WHERE h.cwd IS NULL`).all()
-        : ctx.db.prepare(`${selectCols} WHERE h.cwd = ?`).all(workspace)
+      !hasWorkspace
+        ? ctx.db.prepare(selectCols).all()
+        : isNoWorkspace
+          ? ctx.db.prepare(`${selectCols} WHERE h.cwd IS NULL`).all()
+          : ctx.db.prepare(`${selectCols} WHERE h.cwd = ?`).all(workspace)
     ) as Array<{
       key?: unknown;
       session_id?: unknown;
       source_id?: unknown;
       cwd?: unknown;
+      home_summary?: unknown;
       is_trashed?: unknown;
       cached_fingerprint?: unknown;
       cached_summary?: unknown;
@@ -1469,15 +1809,31 @@ function homeWorkspaceOverview(
       const sessionId = row.session_id != null ? String(row.session_id) : '';
       const sourceId =
         row.source_id != null && String(row.source_id) ? String(row.source_id) : null;
+      const isTrashed = Number(row.is_trashed ?? 0) === 1 || rawKey.startsWith('trash:');
+      if (isTrashed) continue;
+      let rowAgent: HomeSessionAgentKind = 'proxy';
+      if (typeof row.home_summary === 'string' && row.home_summary) {
+        try {
+          rowAgent = homeRowAgent(JSON.parse(row.home_summary) as HomeSessionRow);
+        } catch {
+          rowAgent = agents.resolve(publicKey, sessionId, sourceId);
+        }
+      } else {
+        rowAgent = agents.resolve(publicKey, sessionId, sourceId);
+      }
+      if (agentFilter && rowAgent !== agentFilter) continue;
       if (sourceId && cloneIds.has(sourceId))
         return {
           totals: scopedTotals(),
           stale: hasAnyIndexedRows(ctx) ? pendingStale() : false,
         };
       const rowCwd = normalizeOptionalCwd(row.cwd);
-      const isTrashed = Number(row.is_trashed ?? 0) === 1 || rawKey.startsWith('trash:');
-      if (isTrashed) continue;
-      if (sessionId && dirtyCwds?.has(sessionId) && (dirtyCwds.get(sessionId) ?? null) !== rowCwd)
+      if (
+        hasWorkspace &&
+        sessionId &&
+        dirtyCwds?.has(sessionId) &&
+        (dirtyCwds.get(sessionId) ?? null) !== rowCwd
+      )
         continue;
       if (!publicKey || seenKeys.has(publicKey)) continue;
       seenKeys.add(publicKey);
@@ -1497,19 +1853,27 @@ function homeWorkspaceOverview(
           archivedHistory,
           preloadedCache,
           false,
+          agents,
         );
         if (sourceId && archivedHistory.has(sourceId) && total.count === 0 && total.amount === 0) {
           continue;
         }
-        totals.push(withOptionalCwd(total, rowCwd));
+        totals.push(withOptionalScopeMeta(total, rowCwd, rowAgent));
       }
     }
   }
 
   for (const summary of archivedTotals) {
-    const cwd = normalizeOptionalCwd(summary.cwd);
-    const matches = isNoWorkspace ? cwd === null : cwd === workspace;
-    if (matches) totals.push(summary);
+    if (hasWorkspace) {
+      const cwd = normalizeOptionalCwd(summary.cwd);
+      const matchesCwd = isNoWorkspace ? cwd === null : cwd === workspace;
+      if (!matchesCwd) continue;
+    }
+    if (agentFilter) {
+      const summaryAgent = normalizeOptionalAgent(summary.agent) ?? 'proxy';
+      if (summaryAgent !== agentFilter) continue;
+    }
+    totals.push(summary);
   }
 
   return { totals, stale: pendingStale() };
@@ -1658,59 +2022,81 @@ export interface HomeOverviewSnapshot {
   generatedAt: string | null;
   stale: boolean;
   hasCwd?: boolean;
+  hasAgent?: boolean;
 }
 
-export function homeOverviewSnapshot(ctx: StorageCostContext, cwd?: string): HomeOverviewSnapshot {
+export function homeOverviewSnapshot(
+  ctx: StorageCostContext,
+  cwd?: string,
+  agent?: string,
+): HomeOverviewSnapshot {
   const revision = ctx.home().revision();
   const row = ctx.db
     .prepare(
       "SELECT summary,revision,fingerprint FROM session_cost_totals WHERE scope='overview:snapshot'",
     )
     .get();
-  let metadata: { generatedAt?: string; revision?: string; hasCwd?: boolean } = {};
+  let metadata: { generatedAt?: string; revision?: string; hasCwd?: boolean; hasAgent?: boolean } =
+    {};
   try {
     metadata = JSON.parse(String(row?.revision ?? '{}'));
   } catch {
     /* Older snapshots have no timestamp. */
   }
   const hasCwd = metadata.hasCwd === true;
+  const hasAgent = metadata.hasAgent === true;
   const stale =
     !row || row.fingerprint !== getSessionTotalsVersion() || metadata.revision !== revision;
   const workspace = typeof cwd === 'string' ? cwd.trim() : '';
-  if (workspace) {
-    const fullTotals = !stale && hasCwd ? lastSessionCostTotals(ctx) : null;
+  const agentFilter = typeof agent === 'string' ? normalizeOptionalAgent(agent.trim()) : null;
+  if (workspace || agentFilter) {
+    const canUseFullSnapshot = !stale && (!workspace || hasCwd) && (!agentFilter || hasAgent);
+    const fullTotals = canUseFullSnapshot ? lastSessionCostTotals(ctx) : null;
     let pending = false;
     // A fresh full snapshot must still defer to pending dirty sessions even before the first
     // home_session_rows index is written; clone workspaces keep their own early fast path.
     if (fullTotals !== null && hasDirtyHomeCacheRows(ctx)) {
       const dirtyCwds = loadDirtyLiveSessionCwds(ctx, createLazyScopeCwdResolver(ctx));
-      pending = workspaceHasPendingSessions(ctx, workspace, dirtyCwds);
-      if (pending && !hasAnyIndexedRows(ctx) && isCloneWorkspace(ctx, workspace)) pending = false;
+      if (workspace) {
+        pending = workspaceHasPendingSessions(ctx, workspace, dirtyCwds);
+        if (pending && !hasAnyIndexedRows(ctx) && isCloneWorkspace(ctx, workspace)) pending = false;
+      } else if (agentFilter && dirtyCwds?.size) {
+        const agents = createLazyScopeAgentResolver(ctx);
+        for (const sessionId of dirtyCwds.keys()) {
+          if (agents.resolve(`session:${sessionId}`, sessionId) === agentFilter) {
+            pending = true;
+            break;
+          }
+        }
+      }
     }
     if (fullTotals !== null && !pending) {
       return {
-        totals: filterOverviewTotalsByCwd(fullTotals, workspace),
+        totals: filterOverviewTotalsByScope(fullTotals, workspace, agentFilter ?? ''),
         generatedAt: metadata.generatedAt ?? null,
         stale: false,
         hasCwd: true,
+        hasAgent: true,
       };
     }
     // Before the first home index exists, keep the full snapshot's scoped totals (cost-storage
     // fresh overview contract) while still reporting pending dirty sessions as stale.
     if (fullTotals !== null && !hasAnyIndexedRows(ctx)) {
       return {
-        totals: filterOverviewTotalsByCwd(fullTotals, workspace),
+        totals: filterOverviewTotalsByScope(fullTotals, workspace, agentFilter ?? ''),
         generatedAt: metadata.generatedAt ?? null,
         stale: true,
         hasCwd: true,
+        hasAgent: true,
       };
     }
-    const overview = homeWorkspaceOverview(ctx, workspace);
+    const overview = homeScopedOverview(ctx, workspace, agentFilter);
     return {
       totals: overview.totals,
       generatedAt: new Date().toISOString(),
       stale: overview.stale,
       hasCwd: true,
+      hasAgent: true,
     };
   }
   return {
@@ -1718,6 +2104,7 @@ export function homeOverviewSnapshot(ctx: StorageCostContext, cwd?: string): Hom
     generatedAt: metadata.generatedAt ?? null,
     stale,
     hasCwd,
+    hasAgent,
   };
 }
 
@@ -1732,7 +2119,12 @@ function saveOverviewSnapshot(
     .run(
       getSessionTotalsVersion(),
       JSON.stringify(totals),
-      JSON.stringify({ generatedAt: new Date().toISOString(), revision, hasCwd: true }),
+      JSON.stringify({
+        generatedAt: new Date().toISOString(),
+        revision,
+        hasCwd: true,
+        hasAgent: true,
+      }),
     );
 }
 
@@ -1846,7 +2238,8 @@ export function snapshotSessionCostTotal(
   isConflictRow: boolean,
 ): SessionCostTotal {
   const cwds = loadScopeCwdMap(ctx);
-  const { coverage: archivedHistory } = loadArchivedHistory(ctx, cwds);
+  const agents = loadScopeAgentMap(ctx);
+  const { coverage: archivedHistory } = loadArchivedHistory(ctx, cwds, agents);
   return sessionCostTotalForScope(
     ctx,
     key,
@@ -1855,6 +2248,9 @@ export function snapshotSessionCostTotal(
     isConflictRow,
     cwds,
     archivedHistory,
+    undefined,
+    true,
+    agents,
   );
 }
 
@@ -1868,8 +2264,10 @@ function sessionCostTotalForScope(
   archivedHistory: Map<string, Set<string> | null>,
   preloadedCache?: { fingerprint: unknown; summary: unknown } | null,
   allowEmptyAgentFallback = true,
+  agents?: ScopeAgentMap,
 ): SessionCostTotal {
   const resolvedCwd = cwds.resolve(key, sessionId, sourceId);
+  const resolvedAgent = agents ? agents.resolve(key, sessionId, sourceId) : null;
   if (!isConflictRow) {
     let revision: string | undefined;
     try {
@@ -1920,9 +2318,10 @@ function sessionCostTotalForScope(
               cachedTotal.amount === 0
             )
           ) {
-            return withOptionalCwd(
+            return withOptionalScopeMeta(
               cachedTotal,
               normalizeOptionalCwd(cachedTotal.cwd) ?? resolvedCwd,
+              normalizeOptionalAgent(cachedTotal.agent) ?? resolvedAgent,
             );
           }
         } catch {
@@ -1964,7 +2363,21 @@ function sessionCostTotalForScope(
   const fallbackActualCwd =
     actual.map((record) => normalizeOptionalCwd((record as { cwd?: unknown }).cwd)).find(Boolean) ??
     null;
-  return withOptionalCwd(result, resolvedCwd ?? fallbackActualCwd);
+  const fallbackActualAgent =
+    actual
+      .map((record) =>
+        agentFromRecordSummaryFields(
+          (record as { client?: unknown }).client,
+          (record as { source?: unknown }).source,
+          (record as { piCapture?: unknown }).piCapture,
+        ),
+      )
+      .find(Boolean) ?? null;
+  return withOptionalScopeMeta(
+    result,
+    resolvedCwd ?? fallbackActualCwd,
+    resolvedAgent ?? fallbackActualAgent ?? (sourceId ? 'pi' : 'proxy'),
+  );
 }
 
 export function mergeSessionCostTotals(
@@ -1986,6 +2399,7 @@ export function mergeSessionCostTotals(
     }
   }
   const mergedCwd = normalizeOptionalCwd(left.cwd) ?? normalizeOptionalCwd(right.cwd);
+  const mergedAgent = normalizeOptionalAgent(left.agent) ?? normalizeOptionalAgent(right.agent);
   return {
     amount: left.amount + right.amount,
     covered: left.covered + right.covered,
@@ -2006,6 +2420,7 @@ export function mergeSessionCostTotals(
         a.model.localeCompare(b.model),
     ),
     ...(mergedCwd !== null ? { cwd: mergedCwd } : {}),
+    ...(mergedAgent !== null ? { agent: mergedAgent } : {}),
   };
 }
 
@@ -2038,10 +2453,12 @@ export function snapshotSessionRecordsCostTotal(
   const fallbackActualCwd =
     actual.map((record) => normalizeOptionalCwd((record as { cwd?: unknown }).cwd)).find(Boolean) ??
     null;
-  return withOptionalCwd(
+  const agents = createLazyScopeAgentResolver(ctx);
+  const scopeKey = sourceId ? `source:${sourceId}` : `session:${sessionId}`;
+  return withOptionalScopeMeta(
     summarizeCostRecords(reconcileSessionRecords(history, actual)),
-    cwds.resolve(sourceId ? `source:${sourceId}` : `session:${sessionId}`, sessionId, sourceId) ??
-      fallbackActualCwd,
+    cwds.resolve(scopeKey, sessionId, sourceId) ?? fallbackActualCwd,
+    agents.resolve(scopeKey, sessionId, sourceId),
   );
 }
 
@@ -2049,8 +2466,10 @@ function* sessionCostTotalsSteps(
   ctx: StorageCostContext,
   preparedOnly = false,
   workspace?: string,
+  agent?: HomeSessionAgentKind,
 ): Generator<void, SessionCostTotal[], void> {
   const scopedWorkspace = workspace;
+  const scopedAgent = agent;
   const isNoWorkspace = scopedWorkspace === noWorkspaceFilter;
   const startRevision = ctx.getOverviewRevision();
   const sources = sessionCostSources(ctx);
@@ -2074,7 +2493,8 @@ function* sessionCostTotalsSteps(
   // Captures without a session have no per-session index to resume from, and current databases
   // no longer produce them; keep the original materialization only for those legacy rows.
   const cwds = loadScopeCwdMap(ctx);
-  const archivedState = loadArchivedHistory(ctx, cwds);
+  const agents = loadScopeAgentMap(ctx);
+  const archivedState = loadArchivedHistory(ctx, cwds, agents);
   const archivedHistory = archivedState.coverage;
   const deletedCostTotals = archivedState.totals;
   const coverageFingerprint = (sourceId: string | undefined): string =>
@@ -2196,7 +2616,6 @@ function* sessionCostTotalsSteps(
   const cloneScopes: typeof scopes = [];
   const regularScopes: typeof scopes = [];
   const scopeRelevant = (item: (typeof scopes)[number]): boolean => {
-    if (scopedWorkspace === undefined) return true;
     const source = item.source;
     const sessionId =
       item.session ??
@@ -2206,6 +2625,11 @@ function* sessionCostTotalsSteps(
           ? item.scope.slice('session:'.length)
           : null);
     const sourceId = source ? String(source.id) : null;
+    if (scopedAgent !== undefined) {
+      const resolvedAgent = source ? 'pi' : agents.resolve(item.scope, sessionId, sourceId);
+      if (resolvedAgent !== scopedAgent) return false;
+    }
+    if (scopedWorkspace === undefined) return true;
     const cwd = cwds.resolve(item.scope, sessionId, sourceId);
     if (cwd === null) {
       if (isNoWorkspace) return true;
@@ -2214,11 +2638,14 @@ function* sessionCostTotalsSteps(
     return isNoWorkspace ? false : cwd === scopedWorkspace;
   };
   for (const item of scopes) {
-    if (item.source && cloneIds.has(String(item.source.id))) cloneScopes.push(item);
-    else if (scopeRelevant(item)) regularScopes.push(item);
+    if (item.source && cloneIds.has(String(item.source.id))) {
+      if (scopedAgent === undefined || scopedAgent === 'pi') cloneScopes.push(item);
+    } else if (scopeRelevant(item)) {
+      regularScopes.push(item);
+    }
   }
   const totals: SessionCostTotal[] = [];
-  if (cloneSources.length) {
+  if (cloneSources.length && (scopedAgent === undefined || scopedAgent === 'pi')) {
     const groupFingerprint = cloneGroupFingerprint(ctx, sources, cloneSources, archivedHistory);
     const cached = readCache.get('clones:group');
     const cachedTotals =
@@ -2237,7 +2664,7 @@ function* sessionCostTotalsSteps(
               scopeItem.source ? String(scopeItem.source.id) : null,
             )
           : normalizeOptionalCwd(entry.cwd);
-        totals.push(withOptionalCwd(entry, resolved));
+        totals.push(withOptionalScopeMeta(entry, resolved, 'pi'));
       }
       yield;
     } else {
@@ -2358,18 +2785,19 @@ function* sessionCostTotalsSteps(
           return true;
         });
         cloneTotals.push(
-          withOptionalCwd(
+          withOptionalScopeMeta(
             summarizeCostRecords(unique),
             cwds.resolve(
               item.scope,
               item.session ?? (source ? String(source.sessionId) : null),
               source ? String(source.id) : null,
             ),
+            'pi',
           ),
         );
         yield;
       }
-      if (scopedWorkspace === undefined)
+      if (scopedWorkspace === undefined && scopedAgent === undefined)
         writeCache.run('clones:group', groupFingerprint, JSON.stringify(cloneTotals), '');
       totals.push(...cloneTotals);
     }
@@ -2385,6 +2813,7 @@ function* sessionCostTotalsSteps(
           : null);
     const scopeSourceId = source ? String(source.id) : null;
     const scopeCwd = cwds.resolve(scope, scopeSessionId, scopeSourceId);
+    const scopeAgent = source ? 'pi' : agents.resolve(scope, scopeSessionId, scopeSourceId);
     let records = item.captures;
     let fingerprint: string | undefined;
     if (records === undefined) {
@@ -2416,7 +2845,7 @@ function* sessionCostTotalsSteps(
             cachedTotal.amount === 0
           )
         )
-          totals.push(withOptionalCwd(cachedTotal, scopeCwd));
+          totals.push(withOptionalScopeMeta(cachedTotal, scopeCwd, scopeAgent));
         yield;
         continue;
       }
@@ -2452,7 +2881,7 @@ function* sessionCostTotalsSteps(
           cachedTotal.amount === 0
         )
       )
-        totals.push(withOptionalCwd(cachedTotal, scopeCwd));
+        totals.push(withOptionalScopeMeta(cachedTotal, scopeCwd, scopeAgent));
       yield;
       continue;
     }
@@ -2472,7 +2901,21 @@ function* sessionCostTotalsSteps(
       actual
         .map((record) => normalizeOptionalCwd((record as { cwd?: unknown }).cwd))
         .find(Boolean) ?? null;
-    const total: SessionCostTotal = withOptionalCwd(computedTotal, scopeCwd ?? fallbackActualCwd);
+    const fallbackActualAgent =
+      actual
+        .map((record) =>
+          agentFromRecordSummaryFields(
+            (record as { client?: unknown }).client,
+            (record as { source?: unknown }).source,
+            (record as { piCapture?: unknown }).piCapture,
+          ),
+        )
+        .find(Boolean) ?? null;
+    const total: SessionCostTotal = withOptionalScopeMeta(
+      computedTotal,
+      scopeCwd ?? fallbackActualCwd,
+      scopeAgent === 'proxy' && fallbackActualAgent ? fallbackActualAgent : scopeAgent,
+    );
     // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
     // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
     const requests = records.length;
@@ -2487,7 +2930,7 @@ function* sessionCostTotalsSteps(
       requests,
       requests === 0 ? '' : updated,
     ].join(':');
-    if (scopedWorkspace === undefined)
+    if (scopedWorkspace === undefined && scopedAgent === undefined)
       writeCache.run(scope, fingerprint, JSON.stringify(total), revision);
     if (source && archivedHistory.has(String(source.id)) && total.count === 0 && total.amount === 0)
       continue;
@@ -2499,12 +2942,20 @@ function* sessionCostTotalsSteps(
   // from the resulting snapshot.
   const finalDeletedTotals =
     ctx.getOverviewRevision() !== startRevision
-      ? loadArchivedHistory(ctx, loadScopeCwdMap(ctx)).totals
+      ? loadArchivedHistory(ctx, loadScopeCwdMap(ctx), loadScopeAgentMap(ctx)).totals
       : deletedCostTotals;
   if (finalDeletedTotals.length) totals.push(...finalDeletedTotals);
-  if (scopedWorkspace === undefined) return totals;
+  if (scopedWorkspace === undefined && scopedAgent === undefined) return totals;
   return totals.filter((total) => {
-    const cwd = normalizeOptionalCwd(total.cwd);
-    return isNoWorkspace ? cwd === null : cwd === scopedWorkspace;
+    if (scopedWorkspace !== undefined) {
+      const cwd = normalizeOptionalCwd(total.cwd);
+      const matchesCwd = isNoWorkspace ? cwd === null : cwd === scopedWorkspace;
+      if (!matchesCwd) return false;
+    }
+    if (scopedAgent !== undefined) {
+      const totalAgent = normalizeOptionalAgent(total.agent) ?? 'proxy';
+      if (totalAgent !== scopedAgent) return false;
+    }
+    return true;
   });
 }

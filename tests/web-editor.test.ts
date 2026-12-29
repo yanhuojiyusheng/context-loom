@@ -1885,3 +1885,57 @@ test('会话详情页的会话总览标题右侧展示完整工作目录路径',
   charts.renderOverview([], [], false);
   assert.equal(overview.findById('session-overview-cwd'), undefined);
 });
+
+test('首页总览标题随 Agent 筛选与工作目录筛选同步变化', async () => {
+  const source = await loadWebAppSource(new URL('../web/charts.ts', import.meta.url));
+  const elements = new Map<string, FakeElement>();
+  const documentStub = {
+    getElementById(id: string) {
+      let element = elements.get(id);
+      if (!element) {
+        element = new FakeElement();
+        elements.set(id, element);
+      }
+      return element;
+    },
+    createElement: () => new FakeElement(),
+    createElementNS: () => new FakeElement(),
+    visibilityState: 'visible',
+  };
+  const sandbox: Record<string, unknown> = {
+    AbortSignal,
+    AbortController,
+    URLSearchParams,
+    document: documentStub,
+    fetch: async () => ok({}),
+  };
+  runWebApp(`${source}\nglobalThis.__charts = __exports;`, sandbox);
+  const charts = sandbox.__charts as typeof import('../web/charts.ts');
+  const homeOverview = documentStub.getElementById('home-overview') as FakeElement & {
+    clientWidth?: number;
+  };
+  homeOverview.clientWidth = 1000;
+
+  let state = {
+    totals: [],
+    error: false,
+    stale: false,
+    generatedAt: null as string | null,
+    visibleHistoryCount: 0,
+    workspace: '',
+    workspaceLabel: '',
+    agent: 'hermes',
+    agentLabel: 'Hermes',
+  };
+  charts.chartEnv.getHomeCostState = () => state;
+  charts.renderOverview([], [], true);
+  assert.equal(homeOverview.children[0]?.children[0]?.text(), 'Agent 总览 · Hermes');
+
+  state = {
+    ...state,
+    workspace: '/work/alpha',
+    workspaceLabel: '/work/alpha',
+  };
+  charts.renderOverview([], [], true);
+  assert.equal(homeOverview.children[0]?.children[0]?.text(), '筛选总览 · Hermes · /work/alpha');
+});

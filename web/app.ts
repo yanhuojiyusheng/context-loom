@@ -50,6 +50,8 @@ import {
   tokenOrUnknown,
 } from './format.js';
 import {
+  activeHomeAgent,
+  activeHomeAgentLabel,
   activeHomeWorkspace,
   activeHomeWorkspaceLabel,
   homeEnv,
@@ -837,6 +839,8 @@ chartEnv.getHomeCostState = () => {
     visibleHistoryCount: homeVisibleHistoryCount(),
     workspace: activeHomeWorkspace(),
     workspaceLabel: activeHomeWorkspaceLabel(),
+    agent: activeHomeAgent(),
+    agentLabel: activeHomeAgentLabel(),
   };
 };
 chartEnv.onSyncHomeModelFilter = syncHomeModelFilter;

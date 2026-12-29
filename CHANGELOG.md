@@ -8,6 +8,7 @@
 
 ### Added
 
+- Selecting an **Agent** filter on the Home page now updates the overview cards and daily model/provider breakdown charts to match that Agent (and combines seamlessly with the workspace directory filter via `/api/home/overview?agent=...&cwd=...`).
 - Session Detail now displays the full workspace path (`cwd`) next to the **Session Overview** heading so long directories abbreviated on the Home table can be read and copied verbatim.
 - Automatic background lossless storage compaction on server startup (low-priority online slices; opt out with `LOOM_AUTO_COMPACT=0`): upgraded databases automatically recompress legacy chunked responses into whole-object zstd blobs (with SHA-256 + round-trip verification), deduplicate `records.summary.usage`, drop the redundant `records_session` index, and run `PRAGMA incremental_vacuum` when enabled. Fresh databases enable `PRAGMA auto_vacuum = INCREMENTAL` automatically, and Settings → Storage surfaces reclaimable freelist space on legacy databases.
 - `loom compact [--confirm]` (and `loom storage compact [--confirm]`): offline SQLite compaction that finishes any remaining lossless recompression, switches legacy databases to `PRAGMA auto_vacuum = INCREMENTAL`, and runs `VACUUM` to return freed space to the OS.

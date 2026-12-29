@@ -1324,8 +1324,8 @@ export class Storage {
     return lastSessionCostTotalsImpl(this.costContext());
   }
 
-  homeOverviewSnapshot(cwd?: string) {
-    return homeOverviewSnapshotImpl(this.costContext(), cwd);
+  homeOverviewSnapshot(cwd?: string, agent?: string) {
+    return homeOverviewSnapshotImpl(this.costContext(), cwd, agent);
   }
 
   listPreparedSessionCostTotals(): SessionCostTotal[] | null {

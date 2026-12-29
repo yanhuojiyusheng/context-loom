@@ -34,6 +34,8 @@ export interface HomeCostChartState {
   visibleHistoryCount: number;
   workspace?: string;
   workspaceLabel?: string;
+  agent?: string;
+  agentLabel?: string;
 }
 
 export interface SessionChartContext {
@@ -1064,6 +1066,8 @@ export function renderOverview(
       visibleHistoryCount,
       workspace: homeWorkspace = '',
       workspaceLabel: homeWorkspaceLabel = '',
+      agent: homeAgent = '',
+      agentLabel: homeAgentLabel = '',
     } = chartEnv.getHomeCostState();
     const signature = JSON.stringify([
       locale(),
@@ -1075,6 +1079,8 @@ export function renderOverview(
       legacyErrorNote,
       homeWorkspace,
       homeWorkspaceLabel,
+      homeAgent,
+      homeAgentLabel,
       homeCostTotals ? homeCostTotals.length : -1,
       section.clientWidth,
       typeof window !== 'undefined' && window.innerWidth > 900,
@@ -1089,15 +1095,23 @@ export function renderOverview(
     homeOverviewRenderedTotals = homeCostTotals;
     captureModelChartScroll();
     const head = node('div', undefined, 'overview-head');
-    const heading = node(
-      'h2',
-      homeWorkspace
+    const resolvedWorkspaceLabel = homeWorkspaceLabel || homeWorkspace;
+    const resolvedAgentLabel = homeAgentLabel || homeAgent;
+    const headingText =
+      homeWorkspace && homeAgent
         ? t(
-            `工作目录总览 · ${homeWorkspaceLabel || homeWorkspace}`,
-            `Workspace Overview · ${homeWorkspaceLabel || homeWorkspace}`,
+            `筛选总览 · ${resolvedAgentLabel} · ${resolvedWorkspaceLabel}`,
+            `Filtered Overview · ${resolvedAgentLabel} · ${resolvedWorkspaceLabel}`,
           )
-        : t('所有会话总览', 'All Sessions Overview'),
-    );
+        : homeWorkspace
+          ? t(
+              `工作目录总览 · ${resolvedWorkspaceLabel}`,
+              `Workspace Overview · ${resolvedWorkspaceLabel}`,
+            )
+          : homeAgent
+            ? t(`Agent 总览 · ${resolvedAgentLabel}`, `Agent Overview · ${resolvedAgentLabel}`)
+            : t('所有会话总览', 'All Sessions Overview');
+    const heading = node('h2', headingText);
     if (homeWorkspace) {
       heading.title =
         homeWorkspace === '__none__'
