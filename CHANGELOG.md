@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- Antigravity transcript reconstruction now emits `CHECKPOINT` compaction summaries as `user` turns (instead of `system` prompts) and preserves any unanswered `USER_INPUT` immediately preceding a checkpoint, preventing post-compaction assistant/tool messages from rendering ungrouped ahead of Round 1.
 - Background Home index warming now yields cleanly before approaching the read deadline on large databases (avoiding mid-batch worker aborts), and transient background `ReadDeadlineError` retries in Home index/overview refresh recover silently unless 3 consecutive timeouts occur.
 - Session Detail now displays session-level token, cache-hit, and estimated cost totals plus per-model cache-hit and token breakdown bar charts for synced agent history sessions that lack per-turn usage (such as Hermes `state.db`), and omits usage-less `hermes-history` points from trend line charts (with a one-line notice) so resumed live Hermes sessions plot cleanly without a long row of unknown markers.
 - Hermes SQLite history sync now deduplicates repeated `message_uid` rows, assigns per-turn models from `session_model_usage` time windows (and `display_metadata.error_surface.model` for failed turns) instead of labeling every turn with the final `sessions.model`, and estimates partial session costs per model while keeping virtual routing groups (`group/*`) unpriced.

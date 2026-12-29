@@ -702,6 +702,7 @@ export function reconstructAntigravitySession(
   let hasTurnUsage = false;
   let userTurnCounter = 0;
   let stepInTurn = 0;
+  let pendingUserMessage: Record<string, unknown> | null = null;
 
   const pushMessage = (msg: Record<string, unknown>) => {
     historyWireMessages.push(msg);
@@ -723,7 +724,9 @@ export function reconstructAntigravitySession(
         if (title) firstUser = title;
       }
       if (displayText) {
-        pushMessage({ role: 'user', content: displayText });
+        const userMessage: Record<string, unknown> = { role: 'user', content: displayText };
+        pushMessage(userMessage);
+        pendingUserMessage = userMessage;
       }
       continue;
     }
@@ -731,7 +734,14 @@ export function reconstructAntigravitySession(
     if (entry.type === 'SYSTEM_MESSAGE') {
       const content = entry.content?.trim();
       if (content) {
-        pushMessage({ role: 'system', content: truncateToolOutput(content) });
+        // Antigravity SYSTEM_MESSAGE entries are runtime notifications (e.g., background task
+        // completions), not static system prompts. If one starts a context window with no prior
+        // user turn, emit it as a user turn so following replies group into Round 1 instead of
+        // spilling ungrouped above Round 1.
+        pushMessage({
+          role: historyWireMessages.length === 0 ? 'user' : 'system',
+          content: truncateToolOutput(content),
+        });
       }
       continue;
     }
@@ -831,16 +841,26 @@ export function reconstructAntigravitySession(
         });
       }
 
-      // Reset context window after compaction checkpoint, keeping only the summary.
+      // Reset context window after compaction checkpoint. Emit the compaction summary as a user
+      // turn (matching Antigravity's wire format and Pi's compactionSummary mapping) rather than a
+      // system prompt, and preserve any unanswered USER_INPUT that immediately preceded compaction.
+      // This prevents post-checkpoint assistant/tool messages from rendering ungrouped before
+      // Round 1 in the conversation view.
       historyWireMessages.length = 0;
       historyMessageHashes.length = 0;
       if (checkpointText) {
-        pushMessage({ role: 'system', content: checkpointText });
+        pushMessage({ role: 'user', content: checkpointText });
+      }
+      if (pendingUserMessage) {
+        pushMessage(pendingUserMessage);
+      } else if (!checkpointText) {
+        pushMessage({ role: 'user', content: '[Context compacted]' });
       }
       continue;
     }
 
     if (entry.type === 'ERROR_MESSAGE') {
+      pendingUserMessage = null;
       const seq = turns.length + 1;
       const model = entry.model ?? lastModel;
       const provider = inferAntigravityProvider(model);
@@ -893,6 +913,7 @@ export function reconstructAntigravitySession(
 
     if (entry.type !== 'PLANNER_RESPONSE') continue;
 
+    pendingUserMessage = null;
     stepInTurn++;
     const seq = turns.length + 1;
     const model: string | null = entry.model ?? lastModel;

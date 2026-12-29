@@ -401,7 +401,8 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
     assert.equal(reconstructed.inputTokens, 16000 + 15500 + 9000);
     assert.equal(reconstructed.cacheReadTokens, 12000 + 15000 + 8000);
     assert.equal(reconstructed.outputTokens, 180 + 250 + 90);
-    // Post-compaction turn only carries the compaction summary as its context prefix!
+    // Post-compaction turn carries the compaction summary as a user turn so replies group into
+    // Round 1 instead of rendering ungrouped before Round 1.
     const lastTurn = reconstructed.turns[2];
     assert(lastTurn);
     const lastMessages = (lastTurn.request.messages ?? []) as Array<{
@@ -409,7 +410,7 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
       content?: string;
     }>;
     assert.equal(lastMessages.length, 1);
-    assert.equal(lastMessages[0]?.role, 'system');
+    assert.equal(lastMessages[0]?.role, 'user');
     assert.match(String(lastMessages[0]?.content ?? ''), /Resuming from a compaction/);
 
     // 4. End-to-end server sync + hook.mjs real-time notification + cwd enrichment.
@@ -1495,4 +1496,159 @@ test('cwd metadata updates and legacy identity matching stay Antigravity-only', 
     await storage.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('Antigravity CHECKPOINT preserves immediately preceding unanswered USER_INPUT and avoids leading ungrouped turns', () => {
+  const reconstructed = reconstructAntigravitySession(
+    {
+      sessionId: 'ag-checkpoint-order',
+      surface: 'cli',
+      cwd: '/tmp/work',
+      sessionName: null,
+      parentSession: null,
+      subagentRole: null,
+      truncated: false,
+      warnings: [],
+      entries: [
+        {
+          stepIndex: 0,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          createdAtMs: 1_750_000_000_000,
+          model: null,
+          content: '<USER_REQUEST>\nOlder question\n</USER_REQUEST>',
+          thinking: null,
+          toolCalls: [],
+          mediaCount: 0,
+          inputTokens: null,
+          cacheReadTokens: null,
+          outputTokens: null,
+          exitCode: null,
+          error: null,
+          errorCode: null,
+        },
+        {
+          stepIndex: 1,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          createdAtMs: 1_750_000_001_000,
+          model: 'gemini-4-neon-high',
+          content: 'Older answer',
+          thinking: null,
+          toolCalls: [],
+          mediaCount: 0,
+          inputTokens: 100,
+          cacheReadTokens: 0,
+          outputTokens: 20,
+          exitCode: null,
+          error: null,
+          errorCode: null,
+        },
+        {
+          stepIndex: 2,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          createdAtMs: 1_750_000_002_000,
+          model: null,
+          content: '<USER_REQUEST>\nCollapse the lower half\n</USER_REQUEST>',
+          thinking: null,
+          toolCalls: [],
+          mediaCount: 0,
+          inputTokens: null,
+          cacheReadTokens: null,
+          outputTokens: null,
+          exitCode: null,
+          error: null,
+          errorCode: null,
+        },
+        {
+          stepIndex: 3,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          createdAtMs: 1_750_000_003_000,
+          model: null,
+          content: '# Resuming from a compaction\nSummary of prior work.',
+          thinking: null,
+          toolCalls: [],
+          mediaCount: 0,
+          inputTokens: 50,
+          cacheReadTokens: 100,
+          outputTokens: 30,
+          exitCode: null,
+          error: null,
+          errorCode: null,
+        },
+        {
+          stepIndex: 4,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          createdAtMs: 1_750_000_004_000,
+          model: 'gemini-4-neon-high',
+          content: '',
+          thinking: 'Reading file first.',
+          toolCalls: [{ name: 'read_file', args: { Path: '/tmp/work/a.ts' } }],
+          mediaCount: 0,
+          inputTokens: 200,
+          cacheReadTokens: 100,
+          outputTokens: 40,
+          exitCode: null,
+          error: null,
+          errorCode: null,
+        },
+        {
+          stepIndex: 5,
+          type: 'GENERIC',
+          source: 'MODEL',
+          status: 'DONE',
+          createdAtMs: 1_750_000_005_000,
+          model: null,
+          content: 'file contents',
+          thinking: null,
+          toolCalls: [],
+          mediaCount: 0,
+          inputTokens: null,
+          cacheReadTokens: null,
+          outputTokens: null,
+          exitCode: 0,
+          error: null,
+          errorCode: null,
+        },
+        {
+          stepIndex: 6,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          createdAtMs: 1_750_000_006_000,
+          model: 'gemini-4-neon-high',
+          content: 'Collapsed the lower half.',
+          thinking: null,
+          toolCalls: [],
+          mediaCount: 0,
+          inputTokens: 250,
+          cacheReadTokens: 200,
+          outputTokens: 50,
+          exitCode: null,
+          error: null,
+          errorCode: null,
+        },
+      ],
+    },
+    'antigravity_cp_order',
+  );
+
+  // Final turn after compaction must start with role: 'user' (no fake system prompt, no ungrouped leading replies)
+  const finalTurn = reconstructed.turns.at(-1);
+  assert(finalTurn);
+  const messages = (finalTurn.request.messages ?? []) as Array<{ role?: string; content?: string }>;
+  assert.equal(messages[0]?.role, 'user');
+  assert.match(String(messages[0]?.content ?? ''), /Resuming from a compaction/);
+  assert.equal(messages[1]?.role, 'user');
+  assert.equal(messages[1]?.content, 'Collapse the lower half');
+  assert.equal(messages[2]?.role, 'assistant');
+  assert.equal(messages[3]?.role, 'tool');
 });
