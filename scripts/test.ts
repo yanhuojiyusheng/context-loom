@@ -311,12 +311,24 @@ async function main(): Promise<void> {
   const ordered = orderFilesLongestFirst(files, timings);
   const workers = Math.min(options.concurrency, ordered.length);
   const startedAt = performance.now();
+  const controller = new AbortController();
+  let interruptedSignal: NodeJS.Signals | undefined;
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (interruptedSignal) {
+      process.exit(signal === 'SIGINT' ? 130 : 143);
+    }
+    interruptedSignal = signal;
+    controller.abort();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 
   const stream = run({
     files: ordered,
     concurrency: workers,
     isolation: 'process',
     coverage: options.coverage,
+    signal: controller.signal,
     execArgv: ['--disable-warning=ExperimentalWarning'],
     ...(options.patterns.length ? { testNamePatterns: options.patterns } : {}),
   });
@@ -335,14 +347,23 @@ async function main(): Promise<void> {
       if (!event.success) failed = true;
     });
     const formatted = stream.compose(spec);
-    for await (const chunk of formatted) {
-      process.stdout.write(chunk);
+    try {
+      for await (const chunk of formatted) {
+        process.stdout.write(chunk);
+      }
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
     }
-    if (fileDurations.size > 0 && !options.patterns.length) {
+    if (fileDurations.size > 0 && !options.patterns.length && !interruptedSignal) {
       for (const [file, ms] of fileDurations) timings[file] = Math.round(ms);
       saveTimings(timings);
     }
-    if (failed) process.exitCode = 1;
+    if (interruptedSignal) {
+      process.exitCode = interruptedSignal === 'SIGINT' ? 130 : 143;
+    } else if (failed) {
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -493,11 +514,13 @@ async function main(): Promise<void> {
       }
     }
   } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
     clearInterval(heartbeat);
     clearProgressLine();
   }
 
-  if (fileDurations.size > 0 && !options.patterns.length) {
+  if (fileDurations.size > 0 && !options.patterns.length && !interruptedSignal) {
     for (const [file, ms] of fileDurations) timings[file] = Math.round(ms);
     saveTimings(timings);
   }
@@ -535,7 +558,11 @@ async function main(): Promise<void> {
       ? `FAIL ${failedCount} failed, ${passed} passed (${skipped} skipped) in ${elapsed} [${ordered.length} files, ${workers} workers]\n`
       : `PASS ${passed} passed (${skipped} skipped) in ${elapsed} [${ordered.length} files, ${workers} workers]\n`;
   process.stdout.write(summary);
-  if (failedCount > 0 || !summarySuccess) process.exitCode = 1;
+  if (interruptedSignal) {
+    process.exitCode = interruptedSignal === 'SIGINT' ? 130 : 143;
+  } else if (failedCount > 0 || !summarySuccess) {
+    process.exitCode = 1;
+  }
 }
 
 await main();

@@ -1,6 +1,7 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
@@ -546,9 +547,18 @@ describe('DshSync and storage-dsh', () => {
         if (hasFlock) {
           const lockPath = join(dshRoot, '--workspace-proj--', 'dsh-e2e-1', 'session.lock');
           await writeFile(lockPath, '');
-          const holder = spawn('flock', ['-x', lockPath, 'sh', '-c', 'echo LOCKED; sleep 5'], {
-            stdio: ['ignore', 'pipe', 'ignore'],
-          });
+          const holder = spawn(
+            'flock',
+            [
+              '-x',
+              lockPath,
+              process.execPath,
+              '-e',
+              "console.log('LOCKED'); process.stdin.resume();",
+            ],
+            { stdio: ['pipe', 'pipe', 'ignore'] },
+          );
+          const holderExited = once(holder, 'exit').catch(() => undefined);
           try {
             await new Promise<void>((resolveReady, rejectReady) => {
               holder.stdout.on('data', (chunk: Buffer) => {
@@ -570,7 +580,13 @@ describe('DshSync and storage-dsh', () => {
             assert.deepEqual(blockedBody.activeBlocked, ['dsh-e2e-1']);
             assert.equal(existsSync(dshFile1), true);
           } finally {
-            holder.kill('SIGTERM');
+            holder.stdin.end();
+            const killFallback = setTimeout(() => {
+              if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+            }, 2000);
+            killFallback.unref();
+            await holderExited;
+            clearTimeout(killFallback);
           }
         }
       }

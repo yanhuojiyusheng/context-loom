@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import {
   lstat,
@@ -206,10 +207,18 @@ describe('dsh-trash', () => {
           .then(() => true)
           .catch(() => false);
         if (hasFlock) {
-          const { spawn } = await import('node:child_process');
-          const holder = spawn('flock', ['-x', lockPath, 'sh', '-c', 'echo LOCKED; sleep 5'], {
-            stdio: ['ignore', 'pipe', 'ignore'],
-          });
+          const holder = spawn(
+            'flock',
+            [
+              '-x',
+              lockPath,
+              process.execPath,
+              '-e',
+              "console.log('LOCKED'); process.stdin.resume();",
+            ],
+            { stdio: ['pipe', 'pipe', 'ignore'] },
+          );
+          const holderExited = once(holder, 'exit').catch(() => undefined);
           try {
             await new Promise<void>((resolveReady, rejectReady) => {
               holder.stdout.on('data', (chunk: Buffer) => {
@@ -220,7 +229,13 @@ describe('dsh-trash', () => {
             });
             assert.equal(await isDshSessionLocked(dir), true);
           } finally {
-            holder.kill('SIGTERM');
+            holder.stdin.end();
+            const killFallback = setTimeout(() => {
+              if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+            }, 2000);
+            killFallback.unref();
+            await holderExited;
+            clearTimeout(killFallback);
           }
         }
       }

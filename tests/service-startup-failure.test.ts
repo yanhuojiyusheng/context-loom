@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { shortLine } from '../src/diagnostic-view.ts';
 import { ensureService, findService, stopService } from '../src/service.ts';
+import { processAlive } from '../src/service-startup.ts';
 
 test('a failed Loom startup reports its cause instead of an incompatible listener', async () => {
   const cause = 'Database schema version 10 requires an explicit offline migration to version 12';
@@ -244,8 +245,15 @@ test('a starting service whose observed process exits is reported as child_exite
 test('a child that never becomes ready is reported as a timeout with its launch evidence', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-ready-timeout-'));
   const cliPath = join(dir, 'slow.mjs');
-  // Stays alive past the readiness deadline without ever binding the port.
-  await writeFile(cliPath, 'setTimeout(() => process.exit(0), 30000);\n');
+  // Stays alive past the readiness deadline without ever binding the port, exiting as soon as
+  // the fixture file is removed or it receives a termination signal.
+  await writeFile(
+    cliPath,
+    `import { existsSync } from 'node:fs';
+setInterval(() => { if (!existsSync(${JSON.stringify(cliPath)})) process.exit(0); }, 50).unref();
+setTimeout(() => process.exit(0), 30000);
+`,
+  );
   const server = createServer((_req, res) => {
     res.destroy();
     server.close();
@@ -254,6 +262,7 @@ test('a child that never becomes ready is reported as a timeout with its launch 
   const address = server.address();
   assert(address && typeof address !== 'string');
   const started = performance.now();
+  let childPid: number | undefined;
   try {
     await assert.rejects(
       ensureService({
@@ -268,6 +277,7 @@ test('a child that never becomes ready is reported as a timeout with its launch 
     const lines = (await readFile(join(dir, 'startup.jsonl'), 'utf8')).trim().split('\n');
     assert.equal(lines.length, 1, `one event per attempt: ${lines.length}`);
     const log = JSON.parse(lines[0] ?? '{}');
+    childPid = typeof log.childPid === 'number' ? log.childPid : undefined;
     assert.equal(log.event, 'startup_failed');
     assert.equal(log.stage, 'ready_timeout');
     assert.equal(log.reason, 'ready_timeout');
@@ -281,7 +291,25 @@ test('a child that never becomes ready is reported as a timeout with its launch 
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    // The spawned stand-in is detached; it exits on its own timer, so nothing else to clean up.
+    await rm(cliPath, { force: true }).catch(() => undefined);
+    if (childPid && Number.isSafeInteger(childPid) && childPid > 0) {
+      try {
+        process.kill(childPid, 'SIGTERM');
+      } catch {
+        /* already exited */
+      }
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && processAlive(childPid)) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (processAlive(childPid)) {
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          /* already exited */
+        }
+      }
+    }
     await rm(dir, { recursive: true, force: true });
   }
 });

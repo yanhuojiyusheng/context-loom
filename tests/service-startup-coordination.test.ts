@@ -164,6 +164,7 @@ setTimeout(()=>{ready=true;},1000);
   const moduleUrl = pathToFileURL(join(import.meta.dirname, '..', 'src', 'service.ts')).href;
   const script = `import {ensureService} from ${JSON.stringify(moduleUrl)}; console.log(JSON.stringify(await ensureService(${JSON.stringify({ baseUrl, dataDir: dir, cliPath })})));`;
   await close(reservation);
+  let fixturePid: number | undefined;
   try {
     const results = await Promise.all(
       Array.from(
@@ -190,6 +191,7 @@ setTimeout(()=>{ready=true;},1000);
       ),
     );
     assert.equal(new Set(results).size, 1);
+    fixturePid = results[0];
     const started = (await readFile(launches, 'utf8')).trim().split('\n');
     assert.equal(
       started.length,
@@ -201,6 +203,13 @@ setTimeout(()=>{ready=true;},1000);
     await rm(dir, { recursive: true, force: true });
     assert.equal(expectNoPortShutdown.mock.callCount(), 0);
     assert.equal(expectNoSignal.mock.callCount(), 0);
+    expectNoSignal.mock.restore();
+    if (fixturePid && Number.isSafeInteger(fixturePid) && fixturePid > 0) {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && processAlive(fixturePid)) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
   }
 });
 

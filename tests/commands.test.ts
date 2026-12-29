@@ -1174,21 +1174,25 @@ test('logs folds repeated live warnings and prints the window count once', async
   const dataDir = join(dir, 'data');
   await mkdir(dataDir);
   const recording = join(dataDir, 'recording.jsonl');
+  let child: ReturnType<typeof spawn> | undefined;
+  let closed: Promise<unknown> | undefined;
   try {
     await writeFile(recording, diagnosticLines(1));
     // A separate reader keeps collecting: the shared helper stops reading as soon as `until` matches.
-    const child = spawn(process.execPath, [CLI, 'logs'], {
+    child = spawn(process.execPath, [CLI, 'logs'], {
       env: { ...process.env, HOME: dir, USERPROFILE: dir, LOOM_DATA_DIR: dataDir },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const closed = once(child, 'close');
+    closed = once(child, 'close');
     let output = '';
     let stderr = '';
-    child.stderr.on('data', (chunk) => {
+    child.stderr?.on('data', (chunk) => {
       stderr += chunk;
     });
+    const stdout = child.stdout;
+    assert.ok(stdout);
     const reader = (async () => {
-      for await (const chunk of child.stdout) {
+      for await (const chunk of stdout) {
         output += chunk;
         if (/6 more records within 30s/u.test(output)) break;
       }
@@ -1216,6 +1220,8 @@ test('logs folds repeated live warnings and prints the window count once', async
     // History line plus the one live line; the summary carries the remaining six.
     assert.equal(output.match(/Write queue reached item limit/gu)?.length, 3, output);
   } finally {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    await closed?.catch(() => undefined);
     await rm(dir, { recursive: true, force: true });
   }
 });

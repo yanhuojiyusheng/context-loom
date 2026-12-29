@@ -39,6 +39,7 @@ async function startReady(dir: string): Promise<{ child: ChildProcess; port: num
   for (let attempt = 0; attempt < 5; attempt++) {
     const port = await freePort();
     const child = start(port, dir);
+    const exited = once(child, 'exit').catch(() => undefined);
     let output = '';
     const collect = (chunk: Buffer) => {
       output += chunk.toString();
@@ -61,7 +62,8 @@ async function startReady(dir: string): Promise<{ child: ChildProcess; port: num
       child.once('exit', (code) => settle({ ok: false, reason: 'exit', code }));
     });
     if (outcome.ok) return { child, port };
-    child.kill('SIGKILL');
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
     // A port stolen between listen() checks is the only retryable failure.
     if (outcome.reason === 'exit' && output.includes('EADDRINUSE')) continue;
     throw new Error(
