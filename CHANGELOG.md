@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
 ### New Features
 
 - **Google Antigravity integration (CLI / App 2.0 / IDE)**: Context Loom now supports read-only local transcript sync (`transcript_full.jsonl` / `transcript.jsonl`) across `~/.gemini/antigravity-cli/brain`, `~/.gemini/antigravity/brain`, and `~/.gemini/antigravity-ide/brain`, deferred 7-day Trash cleanup for Antigravity CLI sessions via `agy conversations clean --yes <id>`, plus a zero-dependency native Antigravity lifecycle-hook plugin (`extensions/antigravity/` registering fail-open `SessionStart`, `PostInvocation`, and `Stop` hooks) installable in one click via **Settings → Agent Integrations**. Reconstructs per-turn tokens and `cache_read_tokens`, thinking blocks, tool calls and results, `CHECKPOINT` compaction boundaries, and `.system_generated/subagents/*.json` parent/child lineage.

@@ -10,7 +10,7 @@
 
 用 Context Loom 查看 Pi、DeepSeek Harness（DSH）、Hermes Agent、OpenCode、Codex CLI、OpenClaw 和 Google Antigravity 发给模型的请求，追踪 Token 消耗和缓存命中率，裁剪冗长的工具输出。
 
-Status: **v0.2.0**
+Status: **v0.2.1**
 
 [![npm version](https://img.shields.io/npm/v/context-loom.svg?style=flat-square)](https://www.npmjs.com/package/context-loom)
 [![Node.js >=24](https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
