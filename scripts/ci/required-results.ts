@@ -13,7 +13,7 @@ export interface GateEvaluation {
 }
 
 const ALWAYS_REQUIRED_JOBS = ['detect', 'guards'] as const;
-const CODE_LANE_JOBS = ['test-linux', 'test-os', 'test-arm'] as const;
+const CODE_LANE_JOBS = ['test-linux', 'test-os', 'test-macos', 'test-arm'] as const;
 
 /**
  * Evaluate the aggregate CI gate from GitHub Actions `toJSON(needs)`.

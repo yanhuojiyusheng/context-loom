@@ -138,6 +138,7 @@ test('required-results enforces strict code jobs when codeLane=true and allows s
     guards: { result: 'success' },
     'test-linux': { result: 'success' },
     'test-os': { result: 'success' },
+    'test-macos': { result: 'success' },
     'test-arm': { result: 'success' },
   };
   assert.equal(evaluateRequiredResults(allGreen, true).ok, true);
@@ -147,6 +148,7 @@ test('required-results enforces strict code jobs when codeLane=true and allows s
     guards: { result: 'success' },
     'test-linux': { result: 'skipped' },
     'test-os': { result: 'skipped' },
+    'test-macos': { result: 'skipped' },
     'test-arm': { result: 'skipped' },
   };
   assert.equal(evaluateRequiredResults(docsSkipped, false).ok, true);
@@ -255,7 +257,7 @@ test('GitHub Actions workflows follow SHA pinning, minimal permissions, timeouts
     'check.yml must only cancel pull_request runs, never pushes to main',
   );
   const checkJobs = parseTopLevelJobs(checkYaml);
-  for (const jobId of ['guards', 'test-linux', 'test-os', 'test-arm', 'coverage']) {
+  for (const jobId of ['guards', 'test-linux', 'test-os', 'test-macos', 'test-arm', 'coverage']) {
     const body = checkJobs.get(jobId);
     assert.ok(body, `check.yml missing expected job "${jobId}"`);
     assert.match(
@@ -266,7 +268,7 @@ test('GitHub Actions workflows follow SHA pinning, minimal permissions, timeouts
   }
   const gateBody = checkJobs.get('all-checks-pass');
   assert.ok(gateBody, 'check.yml must define all-checks-pass gate job');
-  for (const required of ['detect', 'guards', 'test-linux', 'test-os', 'test-arm']) {
+  for (const required of ['detect', 'guards', 'test-linux', 'test-os', 'test-macos', 'test-arm']) {
     assert.match(
       gateBody,
       new RegExp(`^\\s+-\\s+${required}\\s*$`, 'm'),

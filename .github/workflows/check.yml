@@ -108,9 +108,8 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   test-os:
-    # Windows and macOS are first-class: sync and storage must not assume Linux/procfs.
-    # Windows is sliced 2 ways (cuts wall time from ~14m to ~6.5m); macOS Apple Silicon runs
-    # the full suite in ~4-5m on a single runner (ahead of Windows) while halving macOS queue pressure.
+    # Windows is first-class: sync and storage must not assume POSIX/procfs.
+    # Sliced 2 ways to cut wall time from ~14m to ~6.5m.
     name: Tests (${{ matrix.label }})
     needs: detect
     if: needs.detect.outputs.code == 'true'
@@ -126,9 +125,6 @@ jobs:
           - os: windows-latest
             label: Windows 2/2
             slice: 2/2
-          - os: macos-latest
-            label: macOS
-            slice: 1/1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -144,7 +140,29 @@ jobs:
         run: node scripts/test.ts --slice ${{ matrix.slice }}
         env:
           # Windows runner concurrency above 2 triggers NTFS/Defender contention under parallel SQLite tests.
-          LOOM_TEST_CONCURRENCY: ${{ matrix.os == 'windows-latest' && '2' || '' }}
+          LOOM_TEST_CONCURRENCY: "2"
+      - name: Check clean worktree
+        uses: ./.github/actions/check-clean-worktree
+
+  test-macos:
+    # Standalone macOS job so queue retries never re-run Windows slices.
+    name: Tests (macOS)
+    needs: detect
+    if: needs.detect.outputs.code == 'true'
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test
       - name: Check clean worktree
         uses: ./.github/actions/check-clean-worktree
 
@@ -200,6 +218,7 @@ jobs:
       - guards
       - test-linux
       - test-os
+      - test-macos
       - test-arm
     runs-on: ubuntu-latest
     timeout-minutes: 5
