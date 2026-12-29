@@ -1059,6 +1059,7 @@ test('cost totals API reads persistent per-session totals', async () => {
     });
     const expected = [
       {
+        agent: 'pi',
         amount: 2,
         covered: 1,
         count: 1,
