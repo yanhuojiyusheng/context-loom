@@ -11,7 +11,7 @@ import {
 } from './cost-summary.ts';
 import { type HomeIndex, noWorkspaceFilter } from './home-index.ts';
 import { extractPiEntryProvider, projectedPiMessage } from './pi-entry-projection.ts';
-import { agentSourceCostRecord, listAgentSources } from './storage-agents.ts';
+import { agentSourceCostRecords, listAgentSources } from './storage-agents.ts';
 import type { ContentStore } from './storage-content.ts';
 import { capturedTrashRecordIds } from './storage-requests.ts';
 import {
@@ -1834,8 +1834,8 @@ function agentFallbackCostTotal(
   const agentSources = listAgentSources(ctx.db, { sessionIds: [sessionId] });
   const primary = agentSources.find((item) => item.status === 'available') ?? agentSources[0];
   if (!primary) return base;
-  const fallback = agentSourceCostRecord(primary);
-  return fallback ? summarizeCostRecords([fallback]) : base;
+  const fallbacks = agentSourceCostRecords(primary);
+  return fallbacks.length > 0 ? summarizeCostRecords(fallbacks) : base;
 }
 
 export function snapshotSessionCostTotal(

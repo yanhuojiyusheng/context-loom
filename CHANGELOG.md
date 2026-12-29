@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Hermes SQLite history sync now deduplicates repeated `message_uid` rows, assigns per-turn models from `session_model_usage` time windows (and `display_metadata.error_surface.model` for failed turns) instead of labeling every turn with the final `sessions.model`, and estimates partial session costs per model while keeping virtual routing groups (`group/*`) unpriced.
 - Cost estimation now maps reasoning-effort model suffixes (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`) such as Antigravity's `gemini-4-neon-high` and `gemini-helium-xhigh` to their canonical catalog pricing (preserving Google time-windowed rates and cross-provider boundaries) and refreshes cached request costs automatically.
 - Context editing fallback previews for grouped/Pi-current drafts now keep preview item anchors aligned with the draft's logical baseline, so appending edits from the web editor no longer pins grouped drafts to latest-request or restores deleted reasoning and tool calls.
 - Antigravity hook metadata updates that only change the working directory no longer resurrect a session deleted to Trash with deferred native cleanup or clear its cleaned-history fence. Active sessions still pick up cwd updates, and real transcript changes remain protected from deletion.

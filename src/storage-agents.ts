@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { AgentArtifactKind, CanonicalTurn } from './agent-history.ts';
+import type { AgentArtifactKind, AgentSourceModelUsage, CanonicalTurn } from './agent-history.ts';
 import { type KnownAgentId, parseAgentId } from './agent-registry.ts';
 import { snapshotCapturedReply } from './cost.ts';
 import type { CostRecord } from './cost-summary.ts';
@@ -37,6 +37,7 @@ export interface AgentSourceRow {
   totalTokens: number | null;
   truncated: boolean;
   warnings: string[];
+  modelUsage?: AgentSourceModelUsage[] | null;
 }
 
 export interface AgentSyncFailure {
@@ -83,6 +84,7 @@ export interface UpsertAgentSourceInput {
   totalTokens: number | null;
   truncated: boolean;
   warnings: string[];
+  modelUsage?: AgentSourceModelUsage[] | null;
 }
 
 export function agentSourceIdentityMatches(
@@ -102,6 +104,13 @@ function hasTable(db: DatabaseSync, name: string): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
 }
 
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  return db
+    .prepare(`PRAGMA table_info(${table})`)
+    .all()
+    .some((row) => row.name === column);
+}
+
 function parseWarnings(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw) return [];
   try {
@@ -109,6 +118,43 @@ function parseWarnings(raw: unknown): string[] {
     return Array.isArray(parsed) ? parsed.map((item) => String(item)) : [];
   } catch {
     return [];
+  }
+}
+
+function parseModelUsage(raw: unknown): AgentSourceModelUsage[] | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const out: AgentSourceModelUsage[] = [];
+    for (const item of parsed) {
+      const entry = object(item);
+      const model = typeof entry.model === 'string' ? entry.model.trim() : '';
+      if (!model) continue;
+      const num = (value: unknown) =>
+        typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
+      const calls =
+        typeof entry.calls === 'number' && Number.isFinite(entry.calls) && entry.calls >= 0
+          ? Math.trunc(entry.calls)
+          : undefined;
+      out.push({
+        model,
+        ...(typeof entry.provider === 'string' && entry.provider.trim()
+          ? { provider: entry.provider.trim() }
+          : {}),
+        inputTokens: num(entry.inputTokens),
+        outputTokens: num(entry.outputTokens),
+        cacheReadTokens: num(entry.cacheReadTokens),
+        cacheWriteTokens: num(entry.cacheWriteTokens),
+        ...(calls !== undefined ? { calls } : {}),
+        ...(typeof entry.updatedAt === 'string' && entry.updatedAt.trim()
+          ? { updatedAt: entry.updatedAt.trim() }
+          : {}),
+      });
+    }
+    return out;
+  } catch {
+    return null;
   }
 }
 
@@ -147,6 +193,7 @@ function mapAgentSourceRow(row: Record<string, unknown>): AgentSourceRow {
     totalTokens: row.total_tokens == null ? null : Number(row.total_tokens),
     truncated: Number(row.truncated ?? 0) === 1,
     warnings: parseWarnings(row.warnings),
+    modelUsage: parseModelUsage(row.model_usage),
   };
 }
 
@@ -337,72 +384,148 @@ export function upsertAgentSource(
       }
     }
 
-    ctx.db
-      .prepare(
-        `INSERT INTO agent_sources (
-          id, agent, session_id, path, dir, root, backend, artifact_kind, identity, size, mtime_ms,
-          status, cwd, session_name, first_user, origin, parent_session, last_model, last_provider,
-          updated_at, replies, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-          total_tokens, truncated, warnings
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          agent=excluded.agent,
-          session_id=excluded.session_id,
-          path=excluded.path,
-          dir=excluded.dir,
-          root=excluded.root,
-          backend=excluded.backend,
-          artifact_kind=excluded.artifact_kind,
-          identity=excluded.identity,
-          size=excluded.size,
-          mtime_ms=excluded.mtime_ms,
-          status='available',
-          cwd=excluded.cwd,
-          session_name=excluded.session_name,
-          first_user=excluded.first_user,
-          origin=excluded.origin,
-          parent_session=excluded.parent_session,
-          last_model=excluded.last_model,
-          last_provider=excluded.last_provider,
-          updated_at=excluded.updated_at,
-          replies=excluded.replies,
-          input_tokens=excluded.input_tokens,
-          output_tokens=excluded.output_tokens,
-          cache_read_tokens=excluded.cache_read_tokens,
-          cache_write_tokens=excluded.cache_write_tokens,
-          total_tokens=excluded.total_tokens,
-          truncated=excluded.truncated,
-          warnings=excluded.warnings`,
-      )
-      .run(
-        input.id,
-        input.agent,
-        input.sessionId,
-        input.path,
-        input.dir,
-        input.root,
-        input.backend,
-        input.artifactKind,
-        input.identity,
-        input.size,
-        input.mtimeMs,
-        input.cwd,
-        input.sessionName,
-        input.firstUser,
-        input.origin,
-        input.parentSession,
-        input.lastModel,
-        input.lastProvider,
-        input.updatedAt,
-        input.replies,
-        input.inputTokens,
-        input.outputTokens,
-        input.cacheReadTokens,
-        input.cacheWriteTokens,
-        input.totalTokens,
-        input.truncated ? 1 : 0,
-        JSON.stringify(input.warnings),
-      );
+    const hasModelUsageColumn = hasColumn(ctx.db, 'agent_sources', 'model_usage');
+    const serializedModelUsage =
+      input.modelUsage === undefined || input.modelUsage === null
+        ? null
+        : JSON.stringify(input.modelUsage);
+    if (hasModelUsageColumn) {
+      ctx.db
+        .prepare(
+          `INSERT INTO agent_sources (
+            id, agent, session_id, path, dir, root, backend, artifact_kind, identity, size, mtime_ms,
+            status, cwd, session_name, first_user, origin, parent_session, last_model, last_provider,
+            updated_at, replies, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            total_tokens, truncated, warnings, model_usage
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            agent=excluded.agent,
+            session_id=excluded.session_id,
+            path=excluded.path,
+            dir=excluded.dir,
+            root=excluded.root,
+            backend=excluded.backend,
+            artifact_kind=excluded.artifact_kind,
+            identity=excluded.identity,
+            size=excluded.size,
+            mtime_ms=excluded.mtime_ms,
+            status='available',
+            cwd=excluded.cwd,
+            session_name=excluded.session_name,
+            first_user=excluded.first_user,
+            origin=excluded.origin,
+            parent_session=excluded.parent_session,
+            last_model=excluded.last_model,
+            last_provider=excluded.last_provider,
+            updated_at=excluded.updated_at,
+            replies=excluded.replies,
+            input_tokens=excluded.input_tokens,
+            output_tokens=excluded.output_tokens,
+            cache_read_tokens=excluded.cache_read_tokens,
+            cache_write_tokens=excluded.cache_write_tokens,
+            total_tokens=excluded.total_tokens,
+            truncated=excluded.truncated,
+            warnings=excluded.warnings,
+            model_usage=excluded.model_usage`,
+        )
+        .run(
+          input.id,
+          input.agent,
+          input.sessionId,
+          input.path,
+          input.dir,
+          input.root,
+          input.backend,
+          input.artifactKind,
+          input.identity,
+          input.size,
+          input.mtimeMs,
+          input.cwd,
+          input.sessionName,
+          input.firstUser,
+          input.origin,
+          input.parentSession,
+          input.lastModel,
+          input.lastProvider,
+          input.updatedAt,
+          input.replies,
+          input.inputTokens,
+          input.outputTokens,
+          input.cacheReadTokens,
+          input.cacheWriteTokens,
+          input.totalTokens,
+          input.truncated ? 1 : 0,
+          JSON.stringify(input.warnings),
+          serializedModelUsage,
+        );
+    } else {
+      ctx.db
+        .prepare(
+          `INSERT INTO agent_sources (
+            id, agent, session_id, path, dir, root, backend, artifact_kind, identity, size, mtime_ms,
+            status, cwd, session_name, first_user, origin, parent_session, last_model, last_provider,
+            updated_at, replies, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            total_tokens, truncated, warnings
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            agent=excluded.agent,
+            session_id=excluded.session_id,
+            path=excluded.path,
+            dir=excluded.dir,
+            root=excluded.root,
+            backend=excluded.backend,
+            artifact_kind=excluded.artifact_kind,
+            identity=excluded.identity,
+            size=excluded.size,
+            mtime_ms=excluded.mtime_ms,
+            status='available',
+            cwd=excluded.cwd,
+            session_name=excluded.session_name,
+            first_user=excluded.first_user,
+            origin=excluded.origin,
+            parent_session=excluded.parent_session,
+            last_model=excluded.last_model,
+            last_provider=excluded.last_provider,
+            updated_at=excluded.updated_at,
+            replies=excluded.replies,
+            input_tokens=excluded.input_tokens,
+            output_tokens=excluded.output_tokens,
+            cache_read_tokens=excluded.cache_read_tokens,
+            cache_write_tokens=excluded.cache_write_tokens,
+            total_tokens=excluded.total_tokens,
+            truncated=excluded.truncated,
+            warnings=excluded.warnings`,
+        )
+        .run(
+          input.id,
+          input.agent,
+          input.sessionId,
+          input.path,
+          input.dir,
+          input.root,
+          input.backend,
+          input.artifactKind,
+          input.identity,
+          input.size,
+          input.mtimeMs,
+          input.cwd,
+          input.sessionName,
+          input.firstUser,
+          input.origin,
+          input.parentSession,
+          input.lastModel,
+          input.lastProvider,
+          input.updatedAt,
+          input.replies,
+          input.inputTokens,
+          input.outputTokens,
+          input.cacheReadTokens,
+          input.cacheWriteTokens,
+          input.totalTokens,
+          input.truncated ? 1 : 0,
+          JSON.stringify(input.warnings),
+        );
+    }
   });
   return outcome;
 }
@@ -425,54 +548,109 @@ function usageSignature(usageValue: unknown): string | null {
   return `${prompt}:${output}:${cached}`;
 }
 
-/**
- * Build a session-level fallback `CostRecord` from an `agent_sources` row when a synced session
- * has session-level token totals (e.g., Hermes `state.db`) but no per-turn usage on its records.
- */
-export function agentSourceCostRecord(source: AgentSourceRow): CostRecord | null {
-  if (source.status === 'cleaned') return null;
-  const hasInput = source.inputTokens !== null;
-  const hasOutput = source.outputTokens !== null;
-  const hasCacheRead = source.cacheReadTokens !== null;
-  const hasCacheWrite = source.cacheWriteTokens !== null;
-  const input = source.inputTokens ?? 0;
-  const output = source.outputTokens ?? 0;
-  const cacheRead = source.cacheReadTokens ?? 0;
-  const cacheWrite = source.cacheWriteTokens ?? 0;
+function buildAgentCostRecord(input: {
+  model: string | null;
+  provider: string | null;
+  timestamp: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  hasInput: boolean;
+  hasOutput: boolean;
+  hasCacheRead: boolean;
+  hasCacheWrite: boolean;
+  fallbackTotalTokens?: number | null;
+}): CostRecord | null {
   const promptTokens =
-    hasInput || hasCacheRead || hasCacheWrite ? input + cacheRead + cacheWrite : null;
-  if (promptTokens === null && !hasOutput) return null;
-  if ((promptTokens ?? 0) === 0 && output === 0 && (source.totalTokens ?? 0) === 0) return null;
+    input.hasInput || input.hasCacheRead || input.hasCacheWrite
+      ? input.input + input.cacheRead + input.cacheWrite
+      : null;
+  if (promptTokens === null && !input.hasOutput) return null;
+  if ((promptTokens ?? 0) === 0 && input.output === 0 && (input.fallbackTotalTokens ?? 0) === 0) {
+    return null;
+  }
   const usage: Record<string, unknown> = {
     ...(promptTokens !== null ? { prompt_tokens: promptTokens } : {}),
-    ...(hasOutput ? { completion_tokens: output } : {}),
-    ...(promptTokens !== null && hasOutput
-      ? { total_tokens: promptTokens + output }
-      : source.totalTokens !== null
-        ? { total_tokens: source.totalTokens }
+    ...(input.hasOutput ? { completion_tokens: input.output } : {}),
+    ...(promptTokens !== null && input.hasOutput
+      ? { total_tokens: promptTokens + input.output }
+      : input.fallbackTotalTokens != null
+        ? { total_tokens: input.fallbackTotalTokens }
         : {}),
-    ...(hasCacheRead || hasCacheWrite
+    ...(input.hasCacheRead || input.hasCacheWrite
       ? {
           prompt_tokens_details: {
-            ...(hasCacheRead ? { cached_tokens: cacheRead } : {}),
-            ...(hasCacheWrite ? { cache_write_tokens: cacheWrite } : {}),
+            ...(input.hasCacheRead ? { cached_tokens: input.cacheRead } : {}),
+            ...(input.hasCacheWrite ? { cache_write_tokens: input.cacheWrite } : {}),
           },
         }
       : {}),
-    ...(hasCacheRead ? { cached_tokens: cacheRead } : {}),
-    ...(hasCacheWrite ? { cache_write_tokens: cacheWrite } : {}),
+    ...(input.hasCacheRead ? { cached_tokens: input.cacheRead } : {}),
+    ...(input.hasCacheWrite ? { cache_write_tokens: input.cacheWrite } : {}),
   };
-  const timestamp = source.updatedAt ?? new Date(0).toISOString();
-  const cost = snapshotCapturedReply(source.lastModel, usage, timestamp, source.lastProvider);
+  const cost = snapshotCapturedReply(input.model, usage, input.timestamp, input.provider);
   return {
-    model: source.lastModel,
-    responseModel: source.lastModel,
-    provider: source.lastProvider,
-    createdAt: timestamp,
+    model: input.model,
+    responseModel: input.model,
+    provider: input.provider,
+    createdAt: input.timestamp,
     complete: true,
     usage,
     cost,
   };
+}
+
+/**
+ * Build session-level fallback `CostRecord`s from an `agent_sources` row when a synced session
+ * has session-level or per-model token totals (e.g., Hermes `state.db`) but no per-turn usage.
+ */
+export function agentSourceCostRecords(source: AgentSourceRow): CostRecord[] {
+  if (source.status === 'cleaned') return [];
+  const defaultTimestamp = source.updatedAt ?? new Date(0).toISOString();
+  if (source.modelUsage && source.modelUsage.length > 0) {
+    const records: CostRecord[] = [];
+    for (const entry of source.modelUsage) {
+      const record = buildAgentCostRecord({
+        model: entry.model,
+        provider: entry.provider ?? source.lastProvider,
+        timestamp: entry.updatedAt ?? defaultTimestamp,
+        input: entry.inputTokens,
+        output: entry.outputTokens,
+        cacheRead: entry.cacheReadTokens,
+        cacheWrite: entry.cacheWriteTokens,
+        hasInput: true,
+        hasOutput: true,
+        hasCacheRead: true,
+        hasCacheWrite: true,
+      });
+      if (record) records.push(record);
+    }
+    if (records.length > 0) return records;
+  }
+  const single = agentSourceCostRecord(source);
+  return single ? [single] : [];
+}
+
+/**
+ * Build a single session-level fallback `CostRecord` from an `agent_sources` row.
+ */
+export function agentSourceCostRecord(source: AgentSourceRow): CostRecord | null {
+  if (source.status === 'cleaned') return null;
+  return buildAgentCostRecord({
+    model: source.lastModel,
+    provider: source.lastProvider,
+    timestamp: source.updatedAt ?? new Date(0).toISOString(),
+    input: source.inputTokens ?? 0,
+    output: source.outputTokens ?? 0,
+    cacheRead: source.cacheReadTokens ?? 0,
+    cacheWrite: source.cacheWriteTokens ?? 0,
+    hasInput: source.inputTokens !== null,
+    hasOutput: source.outputTokens !== null,
+    hasCacheRead: source.cacheReadTokens !== null,
+    hasCacheWrite: source.cacheWriteTokens !== null,
+    fallbackTotalTokens: source.totalTokens,
+  });
 }
 
 function matchesCapturedAgentTurn(

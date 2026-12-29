@@ -886,3 +886,221 @@ test('Hermes live SDK capture deduplicates against slow SQLite history turns and
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Hermes history deduplicates message_uid, maps per-window models, and computes multi-model partial costs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-hermes-multimodel-'));
+  const hermesHome = join(dir, 'hermes-home');
+  await mkdir(hermesHome, { recursive: true });
+  const dbPath = join(hermesHome, HERMES_STATE_DB_FILENAME);
+  const sid = 'hermes-multi-1';
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        model TEXT,
+        model_config TEXT,
+        system_prompt TEXT,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        last_activity_at REAL,
+        message_count INTEGER DEFAULT 0,
+        api_call_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0,
+        cache_write_tokens INTEGER DEFAULT 0,
+        reasoning_tokens INTEGER DEFAULT 0,
+        cwd TEXT,
+        billing_provider TEXT,
+        title TEXT,
+        hidden INTEGER DEFAULT 0
+      );
+      CREATE TABLE session_model_usage (
+        session_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        billing_provider TEXT,
+        task TEXT DEFAULT '',
+        api_call_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0,
+        cache_write_tokens INTEGER DEFAULT 0,
+        reasoning_tokens INTEGER DEFAULT 0,
+        first_seen REAL,
+        last_seen REAL
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT,
+        tool_call_id TEXT,
+        tool_calls TEXT,
+        tool_name TEXT,
+        timestamp REAL NOT NULL,
+        finish_reason TEXT,
+        reasoning TEXT,
+        reasoning_content TEXT,
+        reasoning_details TEXT,
+        _compressed_summary INTEGER DEFAULT 0,
+        active INTEGER DEFAULT 1,
+        compacted INTEGER DEFAULT 0,
+        display_order INTEGER,
+        message_uid TEXT,
+        display_metadata TEXT
+      );
+    `);
+
+    const t0 = Date.parse('2026-11-02T01:00:00Z') / 1000;
+    db.prepare(
+      `INSERT INTO sessions (
+        id, source, model, started_at, last_activity_at, message_count, api_call_count,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cwd, billing_provider, title
+      ) VALUES (?, 'cli', 'group/sol', ?, ?, 8, 4, 250000, 10000, 1000000, 0, ?, 'custom', 'Multi-model Hermes')`,
+    ).run(sid, t0, t0 + 1000, dir);
+
+    const insertUsage = db.prepare(
+      `INSERT INTO session_model_usage (
+        session_id, model, billing_provider, task, api_call_count,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, first_seen, last_seen
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    );
+    // Primary model windows: early deepseek, wide group/sol wrapping a nested gpt-6.1-terra window,
+    // plus a side-task approval row that must not steal primary turn attribution.
+    insertUsage.run(
+      sid,
+      'deepseek/deepseek-flash',
+      'custom',
+      '',
+      1,
+      100000,
+      5000,
+      500000,
+      t0,
+      t0 + 50,
+    );
+    insertUsage.run(sid, 'group/sol', 'custom', '', 2, 100000, 3000, 400000, t0 + 100, t0 + 1000);
+    insertUsage.run(
+      sid,
+      'codex/gpt-6.1-terra',
+      'custom',
+      '',
+      1,
+      50000,
+      2000,
+      100000,
+      t0 + 400,
+      t0 + 500,
+    );
+    insertUsage.run(
+      sid,
+      'approval-side-model',
+      'custom',
+      'approval',
+      1,
+      1000,
+      100,
+      0,
+      t0 + 100,
+      t0 + 1000,
+    );
+
+    const insertMsg = db.prepare(
+      `INSERT INTO messages (
+        session_id, role, content, timestamp, finish_reason, active, compacted, display_order, message_uid, display_metadata
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    // Turn 1 (early deepseek window) + duplicate compacted row sharing message_uid.
+    insertMsg.run(sid, 'user', 'Step 1', t0 + 5, null, 0, 1, 1, 'uid-u1', null);
+    insertMsg.run(sid, 'assistant', 'Answer 1', t0 + 10, 'stop', 0, 1, 2, 'uid-a1', null);
+    insertMsg.run(sid, 'assistant', 'Answer 1', t0 + 10, 'stop', 0, 1, 2, 'uid-a1', null);
+    // Turn 2 (broad group/sol window)
+    insertMsg.run(sid, 'user', 'Step 2', t0 + 200, null, 1, 0, 3, 'uid-u2', null);
+    insertMsg.run(sid, 'assistant', 'Answer 2', t0 + 210, 'stop', 1, 0, 4, 'uid-a2', null);
+    // Turn 3 (nested codex/gpt-6.1-terra window inside group/sol)
+    insertMsg.run(sid, 'user', 'Step 3', t0 + 420, null, 1, 0, 5, 'uid-u3', null);
+    insertMsg.run(sid, 'assistant', 'Answer 3', t0 + 450, 'stop', 1, 0, 6, 'uid-a3', null);
+    // Turn 4 (failed turn carrying explicit display_metadata.error_surface.model)
+    insertMsg.run(sid, 'user', 'Step 4', t0 + 800, null, 1, 0, 7, 'uid-u4', null);
+    insertMsg.run(
+      sid,
+      'assistant',
+      'Failed turn',
+      t0 + 810,
+      'interrupted',
+      1,
+      0,
+      8,
+      'uid-a4',
+      JSON.stringify({ error_surface: { model: 'group/aster' } }),
+    );
+  } finally {
+    db.close();
+  }
+
+  const parsed = readHermesSqliteSession(dbPath, sid);
+  assert.ok(parsed);
+  const reconstructed = reconstructHermesSession(parsed, 'hermes_multi_src');
+  // Duplicate uid-a1 collapsed -> 4 turns instead of 5.
+  assert.equal(reconstructed.replies, 4);
+  assert.deepEqual(
+    reconstructed.turns.map((turn) => turn.summary.responseModel),
+    ['deepseek/deepseek-flash', 'group/sol', 'codex/gpt-6.1-terra', 'group/aster'],
+  );
+  assert.equal(reconstructed.modelUsage.length, 3);
+
+  // End-to-end sync verifies Home row multi-model display + partial fallback cost (priced models
+  // contribute cost while group/sol remains uncovered) and legacy NULL model_usage auto-upgrade.
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const loom = createLoomServer({
+    storage,
+    dataDir: dir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [hermesHome],
+  });
+  try {
+    await storage.waitUntilReady();
+    const loomBase = await listen(loom);
+    const syncRes = await fetch(`${loomBase}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'hermes' }),
+    });
+    assert.equal(syncRes.status, 200);
+
+    const homeRow = await waitFor(async () => {
+      const res = await fetch(`${loomBase}/api/home/sessions?format=summary&agent=hermes`);
+      const body = (await res.json()) as {
+        rows: Array<{
+          sessionId: string;
+          usedModels?: Array<{ model: string }>;
+          cost?: { amount: number; covered: number; count: number };
+        }>;
+      };
+      return body.rows.find((row) => row.sessionId === sid);
+    }, 'multi-model Hermes row on Home');
+
+    const modelNames = (homeRow.usedModels ?? []).map((entry) => entry.model);
+    assert.ok(modelNames.includes('deepseek-flash'), JSON.stringify(modelNames));
+    assert.ok(modelNames.includes('gpt-6.1-terra'), JSON.stringify(modelNames));
+    assert.ok(modelNames.includes('group/sol'), JSON.stringify(modelNames));
+    assert.ok(modelNames.includes('group/aster'), JSON.stringify(modelNames));
+    assert.equal(homeRow.cost?.count, 3);
+    assert.equal(homeRow.cost?.covered, 2);
+    assert.ok((homeRow.cost?.amount ?? 0) > 0);
+
+    const overview = await storage.homeOverviewSnapshot(dir);
+    assert.ok(overview.totals && overview.totals.length === 1);
+    assert.equal(overview.totals[0]?.count, 3);
+    assert.equal(overview.totals[0]?.covered, 2);
+    assert.ok((overview.totals[0]?.amount ?? 0) > 0);
+  } finally {
+    await close(loom);
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

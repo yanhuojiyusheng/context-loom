@@ -38,7 +38,7 @@ import {
 } from './session-title.ts';
 import {
   type AgentSourceRow,
-  agentSourceCostRecord,
+  agentSourceCostRecords,
   agentSourceIdentityMatches,
   listAgentSources,
 } from './storage-agents.ts';
@@ -3646,6 +3646,14 @@ export function buildHomeRows(
           }
         }
       }
+      if (agentSource?.modelUsage?.length) {
+        for (const entry of agentSource.modelUsage) {
+          recordUsedModel({
+            ...(entry.provider ? { provider: entry.provider } : {}),
+            model: entry.model,
+          });
+        }
+      }
       if (!usedModelMap.size && model) recordUsedModel({ model });
       const usedModels = [...usedModelMap.values()].sort(
         (a, b) => a.model.localeCompare(b.model) || a.provider.localeCompare(b.provider),
@@ -3660,8 +3668,8 @@ export function buildHomeRows(
         if (!source) {
           const recordCosts = sumSessionCosts([], actual);
           if (usage.totalCount === 0 && agentSource) {
-            const fallback = agentSourceCostRecord(agentSource);
-            if (fallback) return sumSessionCosts([], [fallback]);
+            const fallbacks = agentSourceCostRecords(agentSource);
+            if (fallbacks.length > 0) return sumSessionCosts([], fallbacks);
           }
           return recordCosts;
         }

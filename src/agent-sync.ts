@@ -369,8 +369,12 @@ class SingleAgentSyncRunner {
           if (knownSessionId && knownSessionId !== options.sessionId) continue;
         }
 
+        const needsHermesUpgrade =
+          artifact.agent === 'hermes' &&
+          (existing?.modelUsage === undefined || existing?.modelUsage === null);
         if (
           !options.force &&
+          !needsHermesUpgrade &&
           existing &&
           existing.status === 'available' &&
           existing.path === artifact.path &&
@@ -467,6 +471,7 @@ class SingleAgentSyncRunner {
             cacheReadTokens: session.cacheReadTokens,
             cacheWriteTokens: session.cacheWriteTokens,
             totalTokens: session.totalTokens,
+            ...(session.modelUsage !== undefined ? { modelUsage: session.modelUsage } : {}),
             truncated: session.truncated,
             warnings: session.warnings,
           };

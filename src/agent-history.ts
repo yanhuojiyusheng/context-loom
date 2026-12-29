@@ -69,6 +69,17 @@ export interface CanonicalTurn {
   };
 }
 
+export interface AgentSourceModelUsage {
+  model: string;
+  provider?: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  calls?: number;
+  updatedAt?: string | null;
+}
+
 export interface CanonicalSession {
   agent: KnownAgentId;
   sourceId: string;
@@ -95,6 +106,7 @@ export interface CanonicalSession {
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;
   totalTokens: number | null;
+  modelUsage?: AgentSourceModelUsage[] | null;
   turns: CanonicalTurn[];
   truncated: boolean;
   warnings: string[];

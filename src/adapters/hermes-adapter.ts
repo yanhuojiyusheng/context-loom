@@ -147,6 +147,7 @@ export function createHermesHistoryAdapter(options: HermesAdapterOptions): Agent
         cacheReadTokens: reconstructed.cacheReadTokens,
         cacheWriteTokens: reconstructed.cacheWriteTokens,
         totalTokens: reconstructed.totalTokens,
+        modelUsage: reconstructed.modelUsage,
         turns: reconstructed.turns,
         truncated: reconstructed.truncated,
         warnings: reconstructed.warnings,

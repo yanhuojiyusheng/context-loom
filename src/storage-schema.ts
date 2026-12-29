@@ -212,7 +212,8 @@ export function createStorageSchema(db: DatabaseSync): void {
     cache_write_tokens INTEGER,
     total_tokens INTEGER,
     truncated INTEGER NOT NULL DEFAULT 0,
-    warnings TEXT NOT NULL DEFAULT '[]'
+    warnings TEXT NOT NULL DEFAULT '[]',
+    model_usage TEXT
   );
   CREATE INDEX IF NOT EXISTS agent_sources_agent_session ON agent_sources(agent, session_id, id);
   CREATE INDEX IF NOT EXISTS agent_sources_session ON agent_sources(session_id, id);
@@ -306,5 +307,12 @@ export function createStorageSchema(db: DatabaseSync): void {
       .some((column) => column.name === 'provider')
   )
     db.exec('ALTER TABLE pi_entries ADD COLUMN provider TEXT');
+  if (
+    !db
+      .prepare('PRAGMA table_info(agent_sources)')
+      .all()
+      .some((column) => column.name === 'model_usage')
+  )
+    db.exec('ALTER TABLE agent_sources ADD COLUMN model_usage TEXT');
   db.exec(`PRAGMA user_version = ${storageSchemaVersion}`);
 }
