@@ -13,9 +13,12 @@ import {
 } from './agent-integrations.ts';
 import type { AsyncStorage } from './async-storage.ts';
 import {
+  type ContextEditPlan,
   type ContextPreset,
+  createResponsesToolCallAliasResolver,
   type LoomSettings,
   previewContextEdit,
+  type ResponsesToolCallAliasResolver,
   type SessionContextEditState,
   usesGroupedResponsesDraft,
 } from './context-edit.ts';
@@ -179,42 +182,43 @@ function decodeSessionSegment(raw: string): string | undefined {
   }
 }
 
-function compositeCallIdMap(plan: SessionContextEditState['draft']): Map<string, string> {
-  const aliases = new Map<string, string>();
-  for (const op of plan.ops) {
-    if (op.anchor.kind !== 'tool_call' && op.anchor.kind !== 'tool_result') continue;
-    const callId = op.anchor.callId;
-    const separator = callId.indexOf('|');
-    if (separator <= 0) continue;
-    const shortId = callId.slice(0, separator);
-    if (!aliases.has(shortId)) aliases.set(shortId, callId);
-  }
-  return aliases;
-}
-
 function withProjectedCallIds(
   message: Record<string, unknown>,
-  aliases: Map<string, string>,
+  aliases: ResponsesToolCallAliasResolver,
 ): Record<string, unknown> {
   let changed = false;
   const next = { ...message };
   if (Array.isArray(message.tool_calls)) {
     next.tool_calls = message.tool_calls.map((value) => {
       const call = object(value);
-      const id = typeof call.id === 'string' ? aliases.get(call.id) : undefined;
-      if (!id) return value;
+      const id = typeof call.id === 'string' ? aliases.resolveCallId(call.id) : undefined;
+      if (!id || id === call.id) return value;
       changed = true;
       return { ...call, id };
     });
   }
   if (typeof message.tool_call_id === 'string') {
-    const id = aliases.get(message.tool_call_id);
-    if (id) {
+    const id = aliases.resolveCallId(message.tool_call_id);
+    if (id !== message.tool_call_id) {
       next.tool_call_id = id;
       changed = true;
     }
   }
   return changed ? next : message;
+}
+
+function normalizePreviewDraftCallIds(
+  plan: SessionContextEditState['draft'],
+  aliases: ResponsesToolCallAliasResolver,
+): ContextEditPlan {
+  const cloned = structuredClone(plan);
+  for (const op of cloned.ops) {
+    const anchor = op.anchor;
+    if (anchor.kind === 'tool_call' || anchor.kind === 'tool_result') {
+      anchor.callId = aliases.resolveCallId(anchor.callId);
+    }
+  }
+  return cloned;
 }
 
 /**
@@ -224,9 +228,8 @@ function withProjectedCallIds(
  */
 function projectLatestBaselineForGroupedPreview(
   messages: readonly Record<string, unknown>[],
-  plan: SessionContextEditState['draft'],
+  aliases: ResponsesToolCallAliasResolver,
 ): Record<string, unknown>[] {
-  const aliases = compositeCallIdMap(plan);
   const mergeable = (message: Record<string, unknown>) =>
     message.role === 'assistant' && !isResponsesUnknownInputMessage(message);
   const projected: Record<string, unknown>[] = [];
@@ -327,6 +330,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     baselineTools?: unknown[];
     modelCandidates: string[];
     messages: Record<string, unknown>[];
+    rawInput?: unknown;
   }> => {
     const latestPage = await storage.sessionRecordPage(sessionId, 1);
     const latest = latestPage.records[0];
@@ -372,8 +376,9 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         messages: [],
       };
     }
-    const protocol = isOpenAiResponsesRequestPayload(detail.request) ? 'openai-responses' : 'other';
-    const normalized = requestContext(object(detail.request));
+    const request = object(detail.request);
+    const protocol = isOpenAiResponsesRequestPayload(request) ? 'openai-responses' : 'other';
+    const normalized = requestContext(request);
     const reqMessages = Array.isArray(normalized.messages)
       ? normalized.messages.map((m) => object(m))
       : [];
@@ -399,6 +404,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       ...(Array.isArray(normalized.tools) ? { baselineTools: normalized.tools } : {}),
       modelCandidates,
       messages: [...reqMessages, ...respMessages],
+      ...(protocol === 'openai-responses' ? { rawInput: request.input } : {}),
     };
   };
 
@@ -413,14 +419,17 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       storage.listContextPresets(),
       loadBaseline(sessionId, preferredSource, signal),
     ]);
+    let previewDraft = state.draft;
     if (
       baseline.baselineSource === 'latest-request' &&
       baseline.protocol === 'openai-responses' &&
       usesGroupedResponsesDraft(state.draft)
     ) {
-      baseline.messages = projectLatestBaselineForGroupedPreview(baseline.messages, state.draft);
+      const aliases = createResponsesToolCallAliasResolver(state.draft, baseline.rawInput);
+      baseline.messages = projectLatestBaselineForGroupedPreview(baseline.messages, aliases);
+      previewDraft = normalizePreviewDraftCallIds(state.draft, aliases);
     }
-    const preview = previewContextEdit(baseline.messages, state.draft, {
+    const preview = previewContextEdit(baseline.messages, previewDraft, {
       settings,
       presets,
       baselineSource: baseline.baselineSource,

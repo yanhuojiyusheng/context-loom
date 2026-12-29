@@ -2642,6 +2642,83 @@ export function usesGroupedResponsesDraft(plan: ContextEditPlan): boolean {
   return shouldUseGroupedResponsesRewrite(plan, resolveEditBaselineSource(plan));
 }
 
+export type ResponsesToolCallAliasResolver = {
+  resolveCallId(callId: string): string;
+  aliasIds(callId: string, preferred?: string): string[];
+};
+
+function responsesAliasRawItems(rawInput: unknown): readonly unknown[] {
+  if (Array.isArray(rawInput)) return rawInput;
+  if (typeof rawInput !== 'object' || rawInput === null) return [];
+  const input = object(rawInput).input;
+  return Array.isArray(input) ? input : [];
+}
+
+/**
+ * Resolve Responses function-call aliases exactly as grouped forwarding does. Plan composite
+ * anchors and raw function_call item ids both contribute short/long aliases.
+ */
+export function createResponsesToolCallAliasResolver(
+  plan: Pick<ContextEditPlan, 'ops'>,
+  rawInput: unknown,
+): ResponsesToolCallAliasResolver {
+  const compositeByShort = new Map<string, string>();
+  const shortByComposite = new Map<string, string>();
+  const candidateIdsByShort = new Map<string, Set<string>>();
+  const registerComposite = (shortId: string, cid: string) => {
+    if (!shortId || !cid) return;
+    let candidates = candidateIdsByShort.get(shortId);
+    if (!candidates) {
+      candidates = new Set();
+      candidateIdsByShort.set(shortId, candidates);
+    }
+    candidates.add(cid);
+    shortByComposite.set(cid, shortId);
+    if (!compositeByShort.has(shortId)) compositeByShort.set(shortId, cid);
+  };
+  for (const op of plan.ops) {
+    if (op.anchor.kind !== 'tool_call' && op.anchor.kind !== 'tool_result') continue;
+    const callId = op.anchor.callId;
+    const separator = callId.indexOf('|');
+    if (separator <= 0) continue;
+    registerComposite(callId.slice(0, separator), callId);
+  }
+  for (const raw of responsesAliasRawItems(rawInput)) {
+    const item = object(raw);
+    if (item.type !== 'function_call') continue;
+    if (typeof item.call_id !== 'string' || item.call_id.length === 0) continue;
+    const shortId = item.call_id;
+    const cid =
+      typeof item.id === 'string' && item.id.length > 0 && !shortId.includes('|')
+        ? `${shortId}|${item.id}`
+        : shortId;
+    registerComposite(shortId, cid);
+  }
+  const resolveCallId = (callId: string): string => {
+    const composite = compositeByShort.get(callId);
+    if (composite) return composite;
+    const separator = callId.indexOf('|');
+    if (separator > 0) {
+      const canonical = compositeByShort.get(callId.slice(0, separator));
+      if (canonical) return canonical;
+    }
+    return callId;
+  };
+  const aliasIds = (callId: string, preferred?: string): string[] => {
+    if (!callId) return [];
+    const canonical = resolveCallId(callId);
+    const shortId = shortByComposite.get(canonical) ?? callId;
+    return Array.from(
+      new Set(
+        [preferred ?? canonical, shortId, ...(candidateIdsByShort.get(shortId) ?? [])].filter(
+          Boolean,
+        ),
+      ),
+    );
+  };
+  return { resolveCallId, aliasIds };
+}
+
 function rewriteOpenAiResponsesGrouped(
   payload: Record<string, unknown>,
   rawItems: readonly Record<string, unknown>[],
@@ -2698,54 +2775,19 @@ function rewriteOpenAiResponsesGrouped(
     }
   }
 
-  const compositeByShort = new Map<string, string>();
-  const shortByComposite = new Map<string, string>();
-  const candidateIdsByShort = new Map<string, Set<string>>();
+  const { resolveCallId, aliasIds } = createResponsesToolCallAliasResolver(plan, payload);
   const toolNameByCallKey = new Map<string, string>();
-  const registerComposite = (shortId: string, cid: string) => {
-    if (!shortId || !cid) return;
-    let candidates = candidateIdsByShort.get(shortId);
-    if (!candidates) {
-      candidates = new Set();
-      candidateIdsByShort.set(shortId, candidates);
-    }
-    candidates.add(cid);
-    shortByComposite.set(cid, shortId);
-    if (!compositeByShort.has(shortId)) compositeByShort.set(shortId, cid);
-  };
-  for (const op of plan.ops) {
-    if (op.anchor.kind !== 'tool_call' && op.anchor.kind !== 'tool_result') continue;
-    const callId = op.anchor.callId;
-    const separator = callId.indexOf('|');
-    if (separator <= 0) continue;
-    registerComposite(callId.slice(0, separator), callId);
-  }
   for (const item of items) {
     if (
       item.type === 'function_call' &&
       typeof item.call_id === 'string' &&
-      item.call_id.length > 0
+      item.call_id.length > 0 &&
+      typeof item.name === 'string' &&
+      item.name.length > 0
     ) {
-      const shortId = item.call_id;
-      const cid =
-        typeof item.id === 'string' && item.id.length > 0 && !shortId.includes('|')
-          ? `${shortId}|${item.id}`
-          : shortId;
-      registerComposite(shortId, cid);
-      if (typeof item.name === 'string' && item.name.length > 0) {
-        toolNameByCallKey.set(cid, item.name);
-        toolNameByCallKey.set(shortId, item.name);
-        for (const candidate of candidateIdsByShort.get(shortId) ?? []) {
-          toolNameByCallKey.set(candidate, item.name);
-        }
-      }
+      for (const id of aliasIds(item.call_id)) toolNameByCallKey.set(id, item.name);
     }
   }
-  const resolveComposite = (callId: string) => compositeByShort.get(callId) ?? callId;
-  const callAliasIds = (shortId: string, preferred: string): string[] =>
-    Array.from(
-      new Set([preferred, shortId, ...(candidateIdsByShort.get(shortId) ?? [])].filter(Boolean)),
-    );
 
   const seen = new Map<string, number>();
   const groups: ResponsesRewriteGroup[] = [];
@@ -2776,7 +2818,7 @@ function rewriteOpenAiResponsesGrouped(
         } else if (cur.type === 'function_call') {
           const shortId = typeof cur.call_id === 'string' ? cur.call_id : '';
           calls.push({
-            cid: resolveComposite(shortId),
+            cid: resolveCallId(shortId),
             shortId,
             index: idx,
             ...(typeof cur.name === 'string' && cur.name ? { name: cur.name } : {}),
@@ -2804,11 +2846,8 @@ function rewriteOpenAiResponsesGrouped(
       const anchor = canonicalMessageAnchor(synth, false, seen, toolNameByCallKey);
       const aliasKeys = new Set<string>([anchorKey(anchor)]);
       if (anchor.kind === 'tool_call') {
-        const shortId = shortByComposite.get(anchor.callId);
-        if (shortId) {
-          for (const id of callAliasIds(shortId, anchor.callId)) {
-            aliasKeys.add(`tool_call:${id}`);
-          }
+        for (const id of aliasIds(anchor.callId)) {
+          aliasKeys.add(`tool_call:${id}`);
         }
       }
       groups.push({
@@ -2836,7 +2875,7 @@ function rewriteOpenAiResponsesGrouped(
       item.call_id.length > 0
     ) {
       const shortCid = item.call_id;
-      const cid = resolveComposite(shortCid);
+      const cid = resolveCallId(shortCid);
       const toolName = toolNameByCallKey.get(cid) ?? toolNameByCallKey.get(shortCid);
       const anchor: ContextAnchor = {
         kind: 'tool_result',
@@ -2844,7 +2883,7 @@ function rewriteOpenAiResponsesGrouped(
         ...(toolName ? { toolName } : {}),
       };
       const aliasKeys = new Set<string>([anchorKey(anchor)]);
-      for (const id of callAliasIds(shortCid, cid)) aliasKeys.add(`tool_result:${id}`);
+      for (const id of aliasIds(shortCid, cid)) aliasKeys.add(`tool_result:${id}`);
       groups.push({
         kind: 'tool_result',
         indexes: [cursor],
@@ -3147,7 +3186,7 @@ function rewriteOpenAiResponsesGrouped(
       for (const call of g.calls) {
         if (g.deleted) break;
         if (g.deletedCalls.has(call.cid)) continue;
-        const ids = callAliasIds(call.shortId, call.cid);
+        const ids = aliasIds(call.shortId, call.cid);
         const keys: string[] = [];
         for (const id of ids) keys.push(`tool_call:${id}:block`);
         for (const id of ids) {

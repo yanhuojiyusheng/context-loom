@@ -636,6 +636,18 @@ const groupedAssistant = (text: string) => ({
   role: 'assistant',
   content: [{ type: 'output_text', text }],
 });
+const toolCallItem = (callId: string, itemId?: string) => ({
+  type: 'function_call',
+  ...(itemId ? { id: itemId } : {}),
+  call_id: callId,
+  name: 'bash',
+  arguments: '{}',
+});
+const toolOutputItem = (callId: string) => ({
+  type: 'function_call_output',
+  call_id: callId,
+  output: `out-${callId}`,
+});
 
 function piCurrentMarkerOp(): ContextEditPlan['ops'][number] {
   return {
@@ -738,7 +750,7 @@ async function startGroupedFallbackHarness() {
     });
     assert.equal(res.status, 200);
     return (await res.json()) as {
-      state?: { draft?: { baselineSource?: string } };
+      state?: { draft?: { baselineSource?: string; ops?: ContextEditPlan['ops'] } };
       preview: {
         baselineSource: string;
         changedCount: number;
@@ -754,6 +766,8 @@ async function startGroupedFallbackHarness() {
     const res = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
     assert.equal(res.status, 200);
     return (await res.json()) as {
+      state?: { draft?: { baselineSource?: string; ops?: ContextEditPlan['ops'] } };
+      baselineMessages?: Array<Record<string, unknown>>;
       preview: {
         baselineSource: string;
         changedCount: number;
@@ -1054,6 +1068,242 @@ test('persisted legacy composite draft keeps grouped fallback preview/forwarding
       assert.equal(contextEdit.earliestChangedIndex, preview.earliestChangedIndex, testCase.id);
       assert.equal(record.forwardedSame, !contextEdit.changed, testCase.id);
       assert.deepEqual(harness.receivedBodies.at(-1)?.input, testCase.sent, testCase.id);
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test('latest fallback normalizes mixed composite/short tool anchors without mutating saved draft', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const payload = {
+    model: 'test-model',
+    stream: false,
+    instructions: 'sys',
+    input: [groupedUser('u1'), toolCallItem('call_1', 'fc_1'), toolOutputItem('call_1')],
+  };
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'keep-long', op: 'keep', anchor: { kind: 'tool_call', callId: 'call_1|fc_1' } },
+      { id: 'delete-short', op: 'delete', anchor: { kind: 'tool_result', callId: 'call_1' } },
+    ],
+  };
+  try {
+    const sessionId = 'session-mixed-short-composite';
+    await harness.send(sessionId, payload);
+    const put = await harness.putPlan(sessionId, plan);
+    assert.equal(put.preview.baselineSource, 'latest-request');
+    assert.equal(put.preview.unmatchedOps, 0);
+    assert.equal(put.preview.deletedCount, 2);
+    const storedCallIds = (ops?: ContextEditPlan['ops']) =>
+      ops?.map((op) =>
+        op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result'
+          ? op.anchor.callId
+          : undefined,
+      );
+    assert.deepEqual(storedCallIds(put.state?.draft?.ops), ['call_1|fc_1', 'call_1']);
+    const get = await harness.getPreview(sessionId);
+    assert.deepEqual(storedCallIds(get.state?.draft?.ops), ['call_1|fc_1', 'call_1']);
+    const preview = get.preview;
+    assert.equal(preview.unmatchedOps, 0);
+    assert.equal(preview.deletedCount, 2);
+    const record = await harness.send(sessionId, payload);
+    const contextEdit = record.contextEdit as {
+      changed: boolean;
+      matchedOps: number;
+      unmatchedOps: number;
+      deletedCount: number;
+      modifiedCount: number;
+      strippedReasoningCount: number;
+      earliestChangedIndex: number | null;
+    };
+    assert.equal(contextEdit.changed, true);
+    assert.equal(contextEdit.matchedOps, 2);
+    assert.equal(contextEdit.unmatchedOps, preview.unmatchedOps);
+    assert.equal(contextEdit.deletedCount, preview.deletedCount);
+    assert.equal(contextEdit.modifiedCount, preview.modifiedCount);
+    assert.equal(contextEdit.strippedReasoningCount, preview.strippedReasoningCount);
+    assert.equal(contextEdit.earliestChangedIndex, preview.earliestChangedIndex);
+    assert.equal(record.forwardedSame, false);
+    assert.deepEqual(harness.receivedBodies.at(-1)?.input, [payload.input[0]]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('latest fallback matches grouped alias rules for shared-short and parallel tool calls', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const cases = [
+    {
+      id: 'same-short-two-function-calls',
+      input: [
+        groupedUser('u1'),
+        toolCallItem('call_1', 'fc_1'),
+        toolCallItem('call_1', 'fc_2'),
+        groupedUser('u2'),
+      ],
+      ops: [
+        {
+          id: 'keep-first',
+          op: 'keep' as const,
+          anchor: { kind: 'tool_call' as const, callId: 'call_1|fc_1' },
+        },
+        {
+          id: 'delete-second',
+          op: 'delete' as const,
+          anchor: { kind: 'tool_call' as const, callId: 'call_1|fc_2' },
+        },
+      ],
+      deleted: 1,
+      sent: [groupedUser('u1'), groupedUser('u2')],
+    },
+    {
+      id: 'same-short-two-composite-candidates',
+      input: [groupedUser('u1'), toolCallItem('call_1', 'fc_1'), toolOutputItem('call_1')],
+      ops: [
+        {
+          id: 'keep-first',
+          op: 'keep' as const,
+          anchor: { kind: 'tool_call' as const, callId: 'call_1|fc_1' },
+        },
+        {
+          id: 'delete-second-result',
+          op: 'delete' as const,
+          anchor: { kind: 'tool_result' as const, callId: 'call_1|fc_2' },
+        },
+      ],
+      deleted: 2,
+      sent: [groupedUser('u1')],
+    },
+    {
+      id: 'parallel-calls-no-crosstalk',
+      input: [
+        groupedUser('u1'),
+        toolCallItem('call_1', 'fc_1'),
+        toolOutputItem('call_1'),
+        toolCallItem('call_2', 'fc_2'),
+        toolOutputItem('call_2'),
+      ],
+      ops: [
+        {
+          id: 'keep-first',
+          op: 'keep' as const,
+          anchor: { kind: 'tool_call' as const, callId: 'call_1|fc_1' },
+        },
+        {
+          id: 'delete-second-result',
+          op: 'delete' as const,
+          anchor: { kind: 'tool_result' as const, callId: 'call_2' },
+        },
+      ],
+      deleted: 2,
+      sent: [groupedUser('u1'), toolCallItem('call_1', 'fc_1'), toolOutputItem('call_1')],
+    },
+  ];
+  try {
+    for (const testCase of cases) {
+      const payload = {
+        model: 'test-model',
+        stream: false,
+        instructions: 'sys',
+        input: testCase.input,
+      };
+      const sessionId = `session-alias-${testCase.id}`;
+      await harness.send(sessionId, payload);
+      const put = await harness.putPlan(sessionId, { presetIds: [], ops: testCase.ops });
+      assert.equal(put.preview.baselineSource, 'latest-request', testCase.id);
+      assert.equal(put.preview.unmatchedOps, 0, testCase.id);
+      assert.equal(put.preview.deletedCount, testCase.deleted, testCase.id);
+      const preview = (await harness.getPreview(sessionId)).preview;
+      const record = await harness.send(sessionId, payload);
+      const contextEdit = record.contextEdit as {
+        matchedOps: number;
+        unmatchedOps: number;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        earliestChangedIndex: number | null;
+      };
+      assert.equal(contextEdit.matchedOps, testCase.ops.length, testCase.id);
+      assert.equal(contextEdit.unmatchedOps, preview.unmatchedOps, testCase.id);
+      assert.equal(contextEdit.deletedCount, preview.deletedCount, testCase.id);
+      assert.equal(contextEdit.modifiedCount, preview.modifiedCount, testCase.id);
+      assert.equal(contextEdit.strippedReasoningCount, preview.strippedReasoningCount, testCase.id);
+      assert.equal(contextEdit.earliestChangedIndex, preview.earliestChangedIndex, testCase.id);
+      assert.deepEqual(harness.receivedBodies.at(-1)?.input, testCase.sent, testCase.id);
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test('latest fallback normalizes short-only tool anchors against raw function call ids', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const cases = [
+    { id: 'with-long-item-id', itemId: 'fc_1', canonical: 'call_1|fc_1' },
+    { id: 'without-long-item-id', itemId: undefined, canonical: 'call_1' },
+  ];
+  try {
+    for (const testCase of cases) {
+      const payload = {
+        model: 'test-model',
+        stream: false,
+        instructions: 'sys',
+        input: [
+          groupedUser('u1'),
+          toolCallItem('call_1', testCase.itemId),
+          toolOutputItem('call_1'),
+        ],
+      };
+      const sessionId = `session-short-${testCase.id}`;
+      await harness.send(sessionId, payload);
+      const put = await harness.putPlan(sessionId, {
+        presetIds: [],
+        ops: [
+          {
+            id: 'delete-short-result',
+            op: 'delete',
+            anchor: { kind: 'tool_result', callId: 'call_1', baseline: 'pi-current' },
+          },
+        ],
+      });
+      assert.equal(put.preview.baselineSource, 'latest-request', testCase.id);
+      assert.equal(put.preview.unmatchedOps, 0, testCase.id);
+      assert.equal(put.preview.deletedCount, 2, testCase.id);
+      assert.deepEqual(
+        put.state?.draft?.ops?.map((op) =>
+          op.anchor.kind === 'tool_result' ? op.anchor.callId : undefined,
+        ),
+        ['call_1'],
+        testCase.id,
+      );
+      const get = await harness.getPreview(sessionId);
+      const baselineMessages = get.baselineMessages ?? [];
+      const toolResultMessage = baselineMessages.find((message) => message.role === 'tool');
+      assert.equal(toolResultMessage?.tool_call_id, testCase.canonical, testCase.id);
+      const assistantToolMessage = baselineMessages.find((message) =>
+        Array.isArray(message.tool_calls),
+      );
+      const toolCalls = assistantToolMessage?.tool_calls as Array<{ id?: string }> | undefined;
+      assert.equal(toolCalls?.[0]?.id, testCase.canonical, testCase.id);
+      const preview = get.preview;
+      const record = await harness.send(sessionId, payload);
+      const contextEdit = record.contextEdit as {
+        matchedOps: number;
+        unmatchedOps: number;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        earliestChangedIndex: number | null;
+      };
+      assert.equal(contextEdit.matchedOps, 1, testCase.id);
+      assert.equal(contextEdit.unmatchedOps, preview.unmatchedOps, testCase.id);
+      assert.equal(contextEdit.deletedCount, preview.deletedCount, testCase.id);
+      assert.equal(contextEdit.modifiedCount, preview.modifiedCount, testCase.id);
+      assert.equal(contextEdit.strippedReasoningCount, preview.strippedReasoningCount, testCase.id);
+      assert.equal(contextEdit.earliestChangedIndex, preview.earliestChangedIndex, testCase.id);
+      assert.deepEqual(harness.receivedBodies.at(-1)?.input, [groupedUser('u1')], testCase.id);
     }
   } finally {
     await harness.close();
