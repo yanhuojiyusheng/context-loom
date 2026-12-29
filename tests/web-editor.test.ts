@@ -1822,3 +1822,66 @@ test('首页同步进度横幅在 Pi 或任意 Agent 同步时实时展示进度
   assert.equal(refreshes, 1);
   assert.equal(costRefreshes, 1);
 });
+
+test('会话详情页的会话总览标题右侧展示完整工作目录路径', async () => {
+  const source = await loadWebAppSource(new URL('../web/charts.ts', import.meta.url));
+  const elements = new Map<string, FakeElement>();
+  const documentStub = {
+    getElementById(id: string) {
+      let element = elements.get(id);
+      if (!element) {
+        element = new FakeElement();
+        elements.set(id, element);
+      }
+      return element;
+    },
+    createElement: () => new FakeElement(),
+    createElementNS: () => new FakeElement(),
+    visibilityState: 'visible',
+  };
+  const sandbox: Record<string, unknown> = {
+    AbortSignal,
+    AbortController,
+    URLSearchParams,
+    document: documentStub,
+    fetch: async () => ok({}),
+  };
+  runWebApp(`${source}\nglobalThis.__charts = __exports;`, sandbox);
+  const charts = sandbox.__charts as typeof import('../web/charts.ts');
+
+  const fullPath = '/home/wxy/project/myproject/ordon-very-long-workspace-path';
+  charts.chartEnv.getSessionContext = () => ({
+    sessionId: 'sess-1',
+    selected: null,
+    records: [],
+    piSource: undefined,
+    piChart: undefined,
+    agentUsage: null,
+    cwd: fullPath,
+    editing: false,
+  });
+
+  charts.renderOverview([], [], false);
+  const overview = elements.get('session-overview');
+  assert.ok(overview);
+  const head = overview.children[0];
+  assert.ok(head);
+  assert.equal(head.children[0]?.text(), '会话总览');
+  const cwdEl = overview.findById('session-overview-cwd');
+  assert.ok(cwdEl);
+  assert.equal(cwdEl.text(), fullPath);
+
+  // Without cwd, no path badge is rendered
+  charts.chartEnv.getSessionContext = () => ({
+    sessionId: 'sess-2',
+    selected: null,
+    records: [],
+    piSource: undefined,
+    piChart: undefined,
+    agentUsage: null,
+    cwd: null,
+    editing: false,
+  });
+  charts.renderOverview([], [], false);
+  assert.equal(overview.findById('session-overview-cwd'), undefined);
+});

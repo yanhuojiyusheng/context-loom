@@ -1868,6 +1868,25 @@ button:disabled:hover {
   margin: 0;
   font-size: var(--text-xs);
 }
+.session-overview-head {
+  justify-content: flex-start;
+  align-items: center;
+  gap: 8px 12px;
+}
+.session-overview-cwd {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  word-break: break-all;
+  user-select: all;
+}
 .overview-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

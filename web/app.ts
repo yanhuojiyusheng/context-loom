@@ -129,6 +129,7 @@ let sessionRevision: string | undefined;
 let sessionMetadataComplete = false;
 let sessionAgentUsage: AgentSessionUsageSummary | null = null;
 let sessionAgentUsageKey = '';
+let sessionCwd: string | null = null;
 const sessionId = new URLSearchParams(location.search).get('session');
 const sourceId = new URLSearchParams(location.search).get('source');
 let waitingForLatest = false;
@@ -847,6 +848,7 @@ chartEnv.getSessionContext = () => ({
   piSource: currentPiSource(),
   piChart: piState.chart,
   agentUsage: sessionAgentUsage,
+  cwd: sessionCwd,
   editing: mode === 'pi-current',
 });
 chartEnv.onSelectRequest = (id, updateChart) => {
@@ -1208,12 +1210,16 @@ async function loadRemainingSessionMetadata(revision: string, seq: number) {
       records: Summary[];
       revision: string;
       limited: boolean;
+      cwd?: string | null;
       agentUsage?: AgentSessionUsageSummary | null;
     }>(`/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=0`);
     if (seq !== listSequence || sessionRevision !== revision) return;
     clearOperationError('list');
     sessionRevision = result.revision;
     sessionMetadataComplete = !result.limited;
+    if (result.cwd !== undefined) {
+      sessionCwd = typeof result.cwd === 'string' && result.cwd.trim() ? result.cwd.trim() : null;
+    }
     if (result.agentUsage !== undefined) {
       sessionAgentUsage = result.agentUsage;
       sessionAgentUsageKey = JSON.stringify(result.agentUsage);
@@ -1387,6 +1393,7 @@ async function refresh() {
           limited: boolean;
           unchanged: boolean;
           firstUser?: string | null;
+          cwd?: string | null;
           agentUsage?: AgentSessionUsageSummary | null;
         }
     >(
@@ -1401,7 +1408,19 @@ async function refresh() {
         applySessionTitle(records);
       }
     }
-    if (!Array.isArray(response) && response.unchanged) return;
+    let cwdChanged = false;
+    if (!Array.isArray(response) && response.cwd !== undefined) {
+      const nextCwd =
+        typeof response.cwd === 'string' && response.cwd.trim() ? response.cwd.trim() : null;
+      if (nextCwd !== sessionCwd) {
+        sessionCwd = nextCwd;
+        cwdChanged = true;
+      }
+    }
+    if (!Array.isArray(response) && response.unchanged) {
+      if (cwdChanged) renderChart();
+      return;
+    }
     let agentUsageChanged = false;
     if (!Array.isArray(response) && response.agentUsage !== undefined) {
       const nextAgentUsageKey = JSON.stringify(response.agentUsage);
@@ -1417,7 +1436,7 @@ async function refresh() {
       sessionMetadataComplete = !response.limited;
     } else sessionMetadataComplete = true;
     if (JSON.stringify(next) === listKey) {
-      if (agentUsageChanged) renderChart();
+      if (agentUsageChanged || cwdChanged) renderChart();
       if (!Array.isArray(response) && response.limited)
         void loadRemainingSessionMetadata(response.revision, seq);
       return;

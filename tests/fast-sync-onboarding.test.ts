@@ -360,6 +360,8 @@ test('AgentSyncManager syncs newest sessions first, reports total progress, and 
       finalPage.rows.map((row) => row.sessionId),
       ['sess-new', 'sess-old'],
     );
+    const detailPage = await storage.sessionRecordPage('sess-new');
+    assert.equal(detailPage.cwd, '/tmp/workspace');
   } finally {
     await storage.close();
     rmSync(dir, { recursive: true, force: true });

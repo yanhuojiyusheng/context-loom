@@ -3422,7 +3422,36 @@ export function sessionRecordPage(
           ? (cached[0] ?? {})
           : {};
     const firstUser = home.conflict === true ? null : titlePreview(home.firstUser);
+    const nonblankText = (value: unknown): string | null =>
+      typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+    const primaryAgentSource = hasTable(ctx.db, 'agent_sources')
+      ? (() => {
+          const agentSources = listAgentSources(ctx.db, { sessionIds: [session] });
+          return agentSources.find((item) => item.status === 'available') ?? agentSources[0];
+        })()
+      : undefined;
     const unchanged = since === revision;
+    const records = unchanged ? [] : ctx.list([session], false, limit || undefined, true);
+    let cwd =
+      (home.conflict === true
+        ? null
+        : (nonblankText(home.cwd) ?? nonblankText(object(home.source).cwd))) ??
+      nonblankText(primaryAgentSource?.cwd) ??
+      records.map((row) => nonblankText(row.summary.cwd)).find((v) => v !== null) ??
+      null;
+    if (!cwd) {
+      const piCwdRow = ctx.db
+        .prepare(
+          `SELECT NULLIF(TRIM(json_extract(g.checkpoint, '$.header.cwd')), '') AS cwd
+           FROM pi_sources s
+           JOIN pi_generations g ON g.source_id = s.id AND g.generation = s.active_generation
+           WHERE s.session_id = ? AND s.status <> 'cleaned'
+           ORDER BY s.id ASC
+           LIMIT 1`,
+        )
+        .get(session) as { cwd?: unknown } | undefined;
+      cwd = nonblankText(piCwdRow?.cwd);
+    }
     const prioritizeHistory =
       since === undefined &&
       Boolean(
@@ -3436,22 +3465,19 @@ export function sessionRecordPage(
       );
     const agentUsage = unchanged
       ? undefined
-      : (() => {
-          if (!hasTable(ctx.db, 'agent_sources')) return null;
-          const agentSources = listAgentSources(ctx.db, { sessionIds: [session] });
-          const primary =
-            agentSources.find((item) => item.status === 'available') ?? agentSources[0];
-          return primary ? agentSourceSessionSummary(primary) : null;
-        })();
+      : primaryAgentSource
+        ? agentSourceSessionSummary(primaryAgentSource)
+        : null;
     return {
       firstUser,
+      cwd,
       ...(agentUsage !== undefined ? { agentUsage } : {}),
       prioritizeHistory,
       revision,
       total,
       unchanged,
       limited: limit > 0 && total > limit,
-      records: unchanged ? [] : ctx.list([session], false, limit || undefined, true),
+      records,
     };
   });
 }

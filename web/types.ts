@@ -21,6 +21,7 @@ export interface Summary {
   responseModel?: string | null;
   complete: boolean;
   client?: KnownAgentId;
+  cwd?: string | null;
   purpose?: string;
   origin?: 'subagent' | 'side' | 'rewind';
   parentSession?: string | null;

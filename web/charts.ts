@@ -43,6 +43,7 @@ export interface SessionChartContext {
   piSource: PiSource | undefined;
   piChart: { sourceId: string; items: Summary[] } | undefined;
   agentUsage: AgentSessionUsageSummary | null;
+  cwd?: string | null;
   editing: boolean;
 }
 
@@ -1317,8 +1318,26 @@ export function renderOverview(
     return;
   }
 
-  const { piSource: selectedSource, piChart, agentUsage } = chartEnv.getSessionContext();
-  section.replaceChildren(node('h2', t('会话总览', 'Session Overview')));
+  const {
+    piSource: selectedSource,
+    piChart,
+    agentUsage,
+    cwd: sessionCwd,
+  } = chartEnv.getSessionContext();
+  const actualCwd =
+    (typeof selectedSource?.cwd === 'string' && selectedSource.cwd.trim()) ||
+    (typeof sessionCwd === 'string' && sessionCwd.trim()) ||
+    items.map((item) => (typeof item.cwd === 'string' ? item.cwd.trim() : '')).find(Boolean) ||
+    '';
+  const sessionHead = node('div', undefined, 'overview-head session-overview-head');
+  sessionHead.append(node('h2', t('会话总览', 'Session Overview')));
+  if (actualCwd) {
+    const cwdBadge = node('span', actualCwd, 'session-overview-cwd mono');
+    cwdBadge.id = 'session-overview-cwd';
+    cwdBadge.title = actualCwd;
+    sessionHead.append(cwdBadge);
+  }
+  section.replaceChildren(sessionHead);
   const grid = node('div', undefined, 'overview-grid');
   const metric = (label: string, value: string, count: number, coverageText?: string) => {
     const card = node('div', undefined, 'overview-metric');
