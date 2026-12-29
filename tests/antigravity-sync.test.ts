@@ -1243,10 +1243,11 @@ test('Antigravity cwd metadata updates do not revive trashed sessions and purge 
     await sync();
     await waitFor(async () => {
       const state = readState(activeLegacyId);
-      return state.source?.identity === activeCanonical && state.source?.cwd === legacyCwdNew
-        ? true
-        : undefined;
-    }, 'active legacy Antigravity identity upgrade');
+      if (state.source?.identity !== activeCanonical || state.source?.cwd !== legacyCwdNew)
+        return undefined;
+      const row = await homeRow(activeLegacyId);
+      return row?.cwd === legacyCwdNew ? true : undefined;
+    }, 'active legacy Antigravity identity and home row update');
     const upgradedLegacy = readState(activeLegacyId);
     assert.equal(upgradedLegacy.source?.status, 'available');
     assert.equal(upgradedLegacy.source?.identity, activeCanonical);
