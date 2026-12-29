@@ -100,6 +100,7 @@
     "prepack": "node scripts/build.ts",
     "prepublishOnly": "pnpm typecheck && pnpm lint && pnpm docs:check && pnpm version:check && pnpm build",
     "docs:check": "node scripts/check-docs-i18n.ts --runtime",
+    "guards:check": "node scripts/check-repo-guards.ts",
     "test": "node scripts/test.ts",
     "test:pi": "pnpm build && node scripts/check-pi.ts",
     "test:coverage": "node scripts/test.ts --coverage",

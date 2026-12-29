@@ -18,10 +18,16 @@ const testsDir = join(root, 'tests');
 const timingCachePath = join(root, 'node_modules', '.cache', 'context-loom-test-timings.json');
 const maxCapturedOutput = 8 * 1024;
 
+export type SliceSpec = {
+  index: number;
+  total: number;
+};
+
 type CliOptions = {
   verbose: boolean;
   coverage: boolean;
   concurrency: number;
+  slice: SliceSpec | undefined;
   patterns: string[];
   targets: string[];
   help: boolean;
@@ -53,6 +59,69 @@ function canonicalFile(file: string): string {
   }
 }
 
+export function parseSliceSpec(raw: string | undefined, flag = '--slice'): SliceSpec {
+  const trimmed = raw?.trim() ?? '';
+  const match = /^(\d+)\/(\d+)$/.exec(trimmed);
+  if (!match) {
+    throw new Error(`${flag} expects <index>/<total> (e.g. 1/3), got: ${raw ?? '(missing)'}`);
+  }
+  const index = Number(match[1]);
+  const total = Number(match[2]);
+  if (
+    !Number.isSafeInteger(index) ||
+    !Number.isSafeInteger(total) ||
+    total < 1 ||
+    index < 1 ||
+    index > total
+  ) {
+    throw new Error(`${flag} requires 1 <= index <= total, got: ${trimmed}`);
+  }
+  return { index, total };
+}
+
+function defaultSlice(): SliceSpec | undefined {
+  const fromEnv = process.env.LOOM_TEST_SLICE?.trim();
+  return fromEnv ? parseSliceSpec(fromEnv, 'LOOM_TEST_SLICE') : undefined;
+}
+
+/**
+ * Deterministically partition test files across `slice.total` balanced bins using Longest
+ * Processing Time (LPT) scheduling. Weights must come solely from the checkout (e.g. file size)
+ * so independent CI runners compute the exact same partition without a planner job.
+ */
+export function selectSliceFiles(
+  files: readonly string[],
+  slice: SliceSpec,
+  weightOf: (file: string) => number = (file) => {
+    try {
+      return statSync(file).size;
+    } catch {
+      return 0;
+    }
+  },
+): string[] {
+  const weighted = files.map((file) => ({
+    file,
+    rel: relative(root, file).replaceAll('\\', '/'),
+    weight: Math.max(0, weightOf(file)),
+  }));
+  weighted.sort((left, right) => right.weight - left.weight || left.rel.localeCompare(right.rel));
+  const bins: Array<{ weight: number; files: string[] }> = Array.from(
+    { length: slice.total },
+    () => ({ weight: 0, files: [] }),
+  );
+  for (const entry of weighted) {
+    let target = bins[0] as { weight: number; files: string[] };
+    for (let i = 1; i < bins.length; i++) {
+      const candidate = bins[i] as { weight: number; files: string[] };
+      if (candidate.weight < target.weight) target = candidate;
+    }
+    target.weight += entry.weight;
+    target.files.push(entry.file);
+  }
+  return bins[slice.index - 1]?.files ?? [];
+}
+
 function defaultConcurrency(): number {
   const fromEnv = process.env.LOOM_TEST_CONCURRENCY;
   if (fromEnv) {
@@ -67,6 +136,7 @@ function parseArgs(argv: readonly string[]): CliOptions {
     verbose: false,
     coverage: false,
     concurrency: defaultConcurrency(),
+    slice: defaultSlice(),
     patterns: [],
     targets: [],
     help: false,
@@ -83,6 +153,10 @@ function parseArgs(argv: readonly string[]): CliOptions {
       options.coverage = true;
     } else if (arg === '-h' || arg === '--help') {
       options.help = true;
+    } else if (arg === '--slice') {
+      options.slice = parseSliceSpec(argv[++index], arg);
+    } else if (arg.startsWith('--slice=')) {
+      options.slice = parseSliceSpec(arg.slice('--slice='.length), '--slice');
     } else if (arg === '-j' || arg === '--concurrency' || arg === '--test-concurrency') {
       options.concurrency = parsePositiveInt(argv[++index], arg);
     } else if (arg.startsWith('-j') && arg.length > 2) {
@@ -122,6 +196,7 @@ function printHelp(): void {
       'Options:',
       '  -v, --verbose                 Print full test output (spec reporter + logs)',
       '  -j, --concurrency <n>         Parallel worker processes (default: CPU cores)',
+      '      --slice <k/n>             Run deterministic slice k of n (or LOOM_TEST_SLICE)',
       '  -t, --test-name-pattern <re>  Only run tests matching pattern',
       '      --coverage                Collect and print code coverage',
       '  -h, --help                    Show this help',
@@ -305,6 +380,17 @@ async function main(): Promise<void> {
     process.stderr.write('No test files found.\n');
     process.exitCode = 1;
     return;
+  }
+
+  if (options.slice) {
+    files = selectSliceFiles(files, options.slice);
+    if (!files.length) {
+      process.stderr.write(
+        `Slice ${options.slice.index}/${options.slice.total} matched 0 test files.\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
   }
 
   const timings = loadTimings();
@@ -553,10 +639,11 @@ async function main(): Promise<void> {
 
   const elapsed = formatDuration(performance.now() - startedAt);
   if (coverageLine) process.stdout.write(`${coverageLine}\n`);
+  const sliceLabel = options.slice ? `slice ${options.slice.index}/${options.slice.total}, ` : '';
   const summary =
     failedCount > 0
-      ? `FAIL ${failedCount} failed, ${passed} passed (${skipped} skipped) in ${elapsed} [${ordered.length} files, ${workers} workers]\n`
-      : `PASS ${passed} passed (${skipped} skipped) in ${elapsed} [${ordered.length} files, ${workers} workers]\n`;
+      ? `FAIL ${failedCount} failed, ${passed} passed (${skipped} skipped) in ${elapsed} [${sliceLabel}${ordered.length} files, ${workers} workers]\n`
+      : `PASS ${passed} passed (${skipped} skipped) in ${elapsed} [${sliceLabel}${ordered.length} files, ${workers} workers]\n`;
   process.stdout.write(summary);
   if (interruptedSignal) {
     process.exitCode = interruptedSignal === 'SIGINT' ? 130 : 143;
@@ -565,4 +652,9 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+const isEntrypoint =
+  process.argv[1] !== undefined &&
+  canonicalFile(process.argv[1]) === canonicalFile(fileURLToPath(import.meta.url));
+if (isEntrypoint) {
+  await main();
+}
