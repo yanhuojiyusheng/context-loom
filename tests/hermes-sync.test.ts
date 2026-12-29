@@ -1098,6 +1098,65 @@ test('Hermes history deduplicates message_uid, maps per-window models, and compu
     assert.equal(overview.totals[0]?.count, 3);
     assert.equal(overview.totals[0]?.covered, 2);
     assert.ok((overview.totals[0]?.amount ?? 0) > 0);
+
+    // Session Detail page endpoint exposes session-level & per-model fallback usage so the
+    // overview cards and model breakdown charts do not show "Unknown" or empty SVG canvases.
+    const pageRes = await fetch(
+      `${loomBase}/api/requests?session=${encodeURIComponent(sid)}&view=page&limit=100`,
+    );
+    assert.equal(pageRes.status, 200);
+    const pageBody = (await pageRes.json()) as {
+      revision: string;
+      records: Array<{ usage?: unknown }>;
+      agentUsage?: {
+        agent: string;
+        inputTokens: number | null;
+        outputTokens: number | null;
+        cachedTokens: number | null;
+        totalTokens: number | null;
+        cacheHitRate: number | null;
+        cost: { amount: number; covered: number; count: number };
+        models: Array<{
+          model: string;
+          inputTokens: number;
+          outputTokens: number;
+          cachedTokens: number;
+          totalTokens: number;
+          cacheHitRate: number | null;
+          calls: number | null;
+          cost: number | null;
+        }>;
+      } | null;
+    };
+    assert.equal(pageBody.records.length, 4);
+    assert.ok(pageBody.agentUsage);
+    assert.equal(pageBody.agentUsage.agent, 'hermes');
+    assert.equal(pageBody.agentUsage.inputTokens, 1_250_000);
+    assert.equal(pageBody.agentUsage.outputTokens, 10_000);
+    assert.equal(pageBody.agentUsage.cachedTokens, 1_000_000);
+    assert.equal(pageBody.agentUsage.totalTokens, 1_260_000);
+    assert.equal(pageBody.agentUsage.cacheHitRate, 80);
+    assert.equal(pageBody.agentUsage.cost.count, 3);
+    assert.equal(pageBody.agentUsage.cost.covered, 2);
+    assert.ok(pageBody.agentUsage.cost.amount > 0);
+    assert.deepEqual(
+      pageBody.agentUsage.models.map((m) => m.model),
+      ['deepseek/deepseek-flash', 'group/sol', 'codex/gpt-6.1-terra'],
+    );
+    assert.equal(pageBody.agentUsage.models[0]?.calls, 1);
+    assert.equal(pageBody.agentUsage.models[1]?.cost, null);
+    assert.ok((pageBody.agentUsage.models[2]?.cost ?? 0) > 0);
+
+    // Unchanged polls omit agentUsage so 2s polling avoids redundant lookups.
+    const unchangedRes = await fetch(
+      `${loomBase}/api/requests?session=${encodeURIComponent(sid)}&view=page&limit=0&since=${encodeURIComponent(pageBody.revision)}`,
+    );
+    const unchangedBody = (await unchangedRes.json()) as {
+      unchanged: boolean;
+      agentUsage?: unknown;
+    };
+    assert.equal(unchangedBody.unchanged, true);
+    assert.equal(unchangedBody.agentUsage, undefined);
   } finally {
     await close(loom);
     await storage.close();

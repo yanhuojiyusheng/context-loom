@@ -357,6 +357,35 @@ export interface RequestEditDiffResponse {
   contextEdit: AppliedContextEditSummary | null;
 }
 
+export interface AgentSessionModelSummary {
+  model: string;
+  provider: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  cacheHitRate: number | null;
+  calls: number | null;
+  cost: number | null;
+  updatedAt: string | null;
+}
+
+export interface AgentSessionUsageSummary {
+  agent: KnownAgentId;
+  sourceId: string;
+  backend: string;
+  replies: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedTokens: number | null;
+  cacheWriteTokens: number | null;
+  totalTokens: number | null;
+  cacheHitRate: number | null;
+  cost: { amount: number; covered: number; count: number };
+  models: AgentSessionModelSummary[];
+}
+
 export interface HomeWorkspaceSummary {
   cwd: string | null;
   count: number;

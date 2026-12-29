@@ -113,6 +113,7 @@ import {
 } from './settings.js';
 import { buildTokenMap } from './token-map.js';
 import type {
+  AgentSessionUsageSummary,
   Detail,
   MetaTone,
   PiSource,
@@ -126,6 +127,8 @@ export { getPiDetail, pendingPiDetails, piDetailCache };
 
 let sessionRevision: string | undefined;
 let sessionMetadataComplete = false;
+let sessionAgentUsage: AgentSessionUsageSummary | null = null;
+let sessionAgentUsageKey = '';
 const sessionId = new URLSearchParams(location.search).get('session');
 const sourceId = new URLSearchParams(location.search).get('source');
 let waitingForLatest = false;
@@ -843,6 +846,7 @@ chartEnv.getSessionContext = () => ({
   records: currentRecords(),
   piSource: currentPiSource(),
   piChart: piState.chart,
+  agentUsage: sessionAgentUsage,
   editing: mode === 'pi-current',
 });
 chartEnv.onSelectRequest = (id, updateChart) => {
@@ -1200,13 +1204,20 @@ async function loadRemainingSessionMetadata(revision: string, seq: number) {
   if (remainingMetadataPending === seq || sessionId === null) return;
   remainingMetadataPending = seq;
   try {
-    const result = await api<{ records: Summary[]; revision: string; limited: boolean }>(
-      `/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=0`,
-    );
+    const result = await api<{
+      records: Summary[];
+      revision: string;
+      limited: boolean;
+      agentUsage?: AgentSessionUsageSummary | null;
+    }>(`/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=0`);
     if (seq !== listSequence || sessionRevision !== revision) return;
     clearOperationError('list');
     sessionRevision = result.revision;
     sessionMetadataComplete = !result.limited;
+    if (result.agentUsage !== undefined) {
+      sessionAgentUsage = result.agentUsage;
+      sessionAgentUsageKey = JSON.stringify(result.agentUsage);
+    }
     applySessionListUpdate(result.records);
   } catch (error) {
     if (seq === listSequence) showError(error, 'list');
@@ -1376,6 +1387,7 @@ async function refresh() {
           limited: boolean;
           unchanged: boolean;
           firstUser?: string | null;
+          agentUsage?: AgentSessionUsageSummary | null;
         }
     >(
       `/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=${sessionMetadataComplete ? 0 : 100}${sessionMetadataComplete && sessionRevision ? `&since=${encodeURIComponent(sessionRevision)}` : ''}`,
@@ -1390,12 +1402,22 @@ async function refresh() {
       }
     }
     if (!Array.isArray(response) && response.unchanged) return;
+    let agentUsageChanged = false;
+    if (!Array.isArray(response) && response.agentUsage !== undefined) {
+      const nextAgentUsageKey = JSON.stringify(response.agentUsage);
+      if (nextAgentUsageKey !== sessionAgentUsageKey) {
+        sessionAgentUsage = response.agentUsage;
+        sessionAgentUsageKey = nextAgentUsageKey;
+        agentUsageChanged = true;
+      }
+    }
     const next = Array.isArray(response) ? response : response.records;
     if (!Array.isArray(response)) {
       sessionRevision = response.revision;
       sessionMetadataComplete = !response.limited;
     } else sessionMetadataComplete = true;
     if (JSON.stringify(next) === listKey) {
+      if (agentUsageChanged) renderChart();
       if (!Array.isArray(response) && response.limited)
         void loadRemainingSessionMetadata(response.revision, seq);
       return;

@@ -14,6 +14,7 @@ class Element {
   hidden = false;
   disabled = false;
   dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
   children: Element[] = [];
   classList = { toggle: () => {} };
   append(...children: Element[]) {
@@ -818,4 +819,137 @@ test('warning banner can clear server warnings while keeping live storage notice
     undefined,
     'live-only storage warnings should not show a clear button',
   );
+});
+
+test('session detail renders agentUsage overview and per-model breakdown charts when per-turn usage is absent', async () => {
+  const elements = new Map<string, Element>();
+  const el = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id) as Element;
+  };
+  const historyRecords = [
+    {
+      ...record('h-2', 'hermes-hist-1', 'Analyze history'),
+      source: 'hermes-history',
+      usage: null,
+      cost: null,
+    },
+    {
+      ...record('h-1', 'hermes-hist-1', 'Analyze history'),
+      source: 'hermes-history',
+      usage: null,
+      cost: null,
+    },
+  ];
+  const agentUsage = {
+    agent: 'hermes',
+    sourceId: 'hermes_src_1',
+    backend: 'sqlite',
+    replies: 2,
+    inputTokens: 1_000_000,
+    outputTokens: 20_000,
+    cachedTokens: 900_000,
+    cacheWriteTokens: 0,
+    totalTokens: 1_020_000,
+    cacheHitRate: 90,
+    cost: { amount: 1.2345, covered: 1, count: 2 },
+    models: [
+      {
+        model: 'group/sol',
+        provider: 'custom',
+        inputTokens: 600_000,
+        outputTokens: 10_000,
+        cachedTokens: 540_000,
+        cacheWriteTokens: 0,
+        totalTokens: 610_000,
+        cacheHitRate: 90,
+        calls: 12,
+        cost: null,
+        updatedAt: '2026-11-06T06:00:00Z',
+      },
+      {
+        model: 'deepseek/deepseek-flash',
+        provider: 'deepseek',
+        inputTokens: 400_000,
+        outputTokens: 10_000,
+        cachedTokens: 360_000,
+        cacheWriteTokens: 0,
+        totalTokens: 410_000,
+        cacheHitRate: 90,
+        calls: 8,
+        cost: 1.2345,
+        updatedAt: '2026-11-05T06:00:00Z',
+      },
+    ],
+  };
+
+  runInNewContext(source, {
+    AbortSignal,
+    location: { search: '?session=hermes-hist-1' },
+    URLSearchParams,
+    document: {
+      getElementById: el,
+      createElement: () => new Element(),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+    },
+    setTimeout: () => {},
+    fetch: async (path: string) => {
+      if (path === '/api/status') return Response.json({ warnings: [] });
+      if (path.startsWith('/api/requests?session=hermes-hist-1&view=page')) {
+        return Response.json({
+          records: historyRecords,
+          revision: 'rev-1',
+          limited: false,
+          unchanged: false,
+          firstUser: 'Analyze history',
+          agentUsage,
+        });
+      }
+      if (path.startsWith('/api/requests/')) {
+        const id = path.slice('/api/requests/'.length);
+        return Response.json(historyRecords.find((item) => item.id === id) ?? historyRecords[0]);
+      }
+      if (path.startsWith('/api/pi/sessions?session='))
+        return Response.json({ sources: [], next: null });
+      if (path === '/api/pi/sessions?after=') return Response.json({ sources: [], next: null });
+      if (path === '/api/pi/sync')
+        return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
+      throw new Error(`Unexpected fetch ${path}`);
+    },
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const overview = el('session-overview').text();
+  assert.match(overview, /输入 token1,000,000Hermes 会话汇总 · 2 个模型/u);
+  assert.match(overview, /输出 token20,000Hermes 会话汇总 · 2 个模型/u);
+  assert.match(overview, /总 token1,020,000Hermes 会话汇总 · 2 个模型/u);
+  assert.match(overview, /缓存命中 token900,000Hermes 会话汇总 · 2 个模型/u);
+  assert.match(overview, /总缓存命中率90\.0%Hermes 会话汇总 · 2 个模型/u);
+  assert.match(overview, /估算费用（美元）\$1\.23451\/2 个模型有费用/u);
+  assert.doesNotMatch(overview, /0\/2 条记录有数据/u);
+
+  const cacheSection = el('cache-chart');
+  assert.equal(
+    cacheSection.children.find((child) => child.tagName === 'svg'),
+    undefined,
+    'should not render an empty SVG line chart when falling back to per-model cache hit bars',
+  );
+  assert.match(cacheSection.text(), /上一条请求/u);
+  assert.match(cacheSection.text(), /下一条请求/u);
+  assert.match(cacheSection.text(), /Hermes Agent 本地历史数据库仅记录会话与模型级累计用量/u);
+  assert.match(cacheSection.text(), /group\/sol/u);
+  assert.match(cacheSection.text(), /deepseek-flash/u);
+  assert.match(cacheSection.text(), /90\.0%/u);
+
+  const contextSection = el('context-chart');
+  assert.equal(
+    contextSection.children.find((child) => child.tagName === 'svg'),
+    undefined,
+    'should not render an empty SVG context chart when falling back to per-model token breakdown',
+  );
+  assert.match(contextSection.text(), /Hermes Agent 本地历史数据库不含单轮输入 token 明细/u);
+  assert.match(contextSection.text(), /610,000 token/u);
+  assert.match(contextSection.text(), /未计费/u);
+  assert.match(contextSection.text(), /\$1\.2345/u);
 });

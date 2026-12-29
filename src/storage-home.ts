@@ -40,6 +40,7 @@ import {
   type AgentSourceRow,
   agentSourceCostRecords,
   agentSourceIdentityMatches,
+  agentSourceSessionSummary,
   listAgentSources,
 } from './storage-agents.ts';
 import type { ContentStore } from './storage-content.ts';
@@ -3433,8 +3434,18 @@ export function sessionRecordPage(
             UNION ALL SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned' LIMIT 1`)
           .get(session, JSON.stringify(hidden), session),
       );
+    const agentUsage = unchanged
+      ? undefined
+      : (() => {
+          if (!hasTable(ctx.db, 'agent_sources')) return null;
+          const agentSources = listAgentSources(ctx.db, { sessionIds: [session] });
+          const primary =
+            agentSources.find((item) => item.status === 'available') ?? agentSources[0];
+          return primary ? agentSourceSessionSummary(primary) : null;
+        })();
     return {
       firstUser,
+      ...(agentUsage !== undefined ? { agentUsage } : {}),
       prioritizeHistory,
       revision,
       total,

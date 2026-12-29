@@ -601,6 +601,35 @@ function buildAgentCostRecord(input: {
   };
 }
 
+export interface AgentSessionModelSummary {
+  model: string;
+  provider: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  cacheHitRate: number | null;
+  calls: number | null;
+  cost: number | null;
+  updatedAt: string | null;
+}
+
+export interface AgentSessionUsageSummary {
+  agent: KnownAgentId;
+  sourceId: string;
+  backend: string;
+  replies: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedTokens: number | null;
+  cacheWriteTokens: number | null;
+  totalTokens: number | null;
+  cacheHitRate: number | null;
+  cost: { amount: number; covered: number; count: number };
+  models: AgentSessionModelSummary[];
+}
+
 /**
  * Build session-level fallback `CostRecord`s from an `agent_sources` row when a synced session
  * has session-level or per-model token totals (e.g., Hermes `state.db`) but no per-turn usage.
@@ -630,6 +659,155 @@ export function agentSourceCostRecords(source: AgentSourceRow): CostRecord[] {
   }
   const single = agentSourceCostRecord(source);
   return single ? [single] : [];
+}
+
+/**
+ * Build a session-level usage and per-model summary from an `agent_sources` row for Session Detail
+ * fallback when per-turn `usage` is absent (e.g., Hermes offline `state.db` history).
+ */
+export function agentSourceSessionSummary(source: AgentSourceRow): AgentSessionUsageSummary | null {
+  if (source.status === 'cleaned') return null;
+  const defaultTimestamp = source.updatedAt ?? new Date(0).toISOString();
+  if (source.modelUsage && source.modelUsage.length > 0) {
+    const models: AgentSessionModelSummary[] = [];
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cachedTokens = 0;
+    let cacheWriteTokens = 0;
+    let totalTokens = 0;
+    let costAmount = 0;
+    let costCovered = 0;
+    for (const entry of source.modelUsage) {
+      const record = buildAgentCostRecord({
+        model: entry.model,
+        provider: entry.provider ?? source.lastProvider,
+        timestamp: entry.updatedAt ?? defaultTimestamp,
+        input: entry.inputTokens,
+        output: entry.outputTokens,
+        cacheRead: entry.cacheReadTokens,
+        cacheWrite: entry.cacheWriteTokens,
+        hasInput: true,
+        hasOutput: true,
+        hasCacheRead: true,
+        hasCacheWrite: true,
+      });
+      if (!record) continue;
+      const promptTokens = entry.inputTokens + entry.cacheReadTokens + entry.cacheWriteTokens;
+      const entryTotal = promptTokens + entry.outputTokens;
+      const cacheHitRate =
+        promptTokens > 0 && entry.cacheReadTokens <= promptTokens
+          ? (entry.cacheReadTokens / promptTokens) * 100
+          : null;
+      const rawAmount = object(record.cost).amount;
+      const amount =
+        typeof rawAmount === 'number' && Number.isFinite(rawAmount) && rawAmount >= 0
+          ? rawAmount
+          : null;
+      if (amount !== null) {
+        costAmount += amount;
+        costCovered++;
+      }
+      inputTokens += promptTokens;
+      outputTokens += entry.outputTokens;
+      cachedTokens += entry.cacheReadTokens;
+      cacheWriteTokens += entry.cacheWriteTokens;
+      totalTokens += entryTotal;
+      models.push({
+        model: entry.model,
+        provider: entry.provider ?? source.lastProvider ?? null,
+        inputTokens: promptTokens,
+        outputTokens: entry.outputTokens,
+        cachedTokens: entry.cacheReadTokens,
+        cacheWriteTokens: entry.cacheWriteTokens,
+        totalTokens: entryTotal,
+        cacheHitRate,
+        calls: entry.calls ?? null,
+        cost: amount,
+        updatedAt: entry.updatedAt ?? source.updatedAt ?? null,
+      });
+    }
+    if (models.length > 0) {
+      models.sort(
+        (a, b) =>
+          b.totalTokens - a.totalTokens ||
+          b.inputTokens - a.inputTokens ||
+          a.model.localeCompare(b.model),
+      );
+      return {
+        agent: source.agent,
+        sourceId: source.id,
+        backend: source.backend,
+        replies: source.replies,
+        inputTokens,
+        outputTokens,
+        cachedTokens,
+        cacheWriteTokens,
+        totalTokens,
+        cacheHitRate:
+          inputTokens > 0 && cachedTokens <= inputTokens
+            ? (cachedTokens / inputTokens) * 100
+            : null,
+        cost: { amount: costAmount, covered: costCovered, count: models.length },
+        models,
+      };
+    }
+  }
+
+  const single = agentSourceCostRecord(source);
+  if (!single) return null;
+  const hasPrompt =
+    source.inputTokens !== null ||
+    source.cacheReadTokens !== null ||
+    source.cacheWriteTokens !== null;
+  const inputTokens = hasPrompt
+    ? (source.inputTokens ?? 0) + (source.cacheReadTokens ?? 0) + (source.cacheWriteTokens ?? 0)
+    : null;
+  const outputTokens = source.outputTokens;
+  const cachedTokens = source.cacheReadTokens;
+  const cacheWriteTokens = source.cacheWriteTokens;
+  const totalTokens =
+    inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : source.totalTokens;
+  const cacheHitRate =
+    inputTokens !== null && inputTokens > 0 && cachedTokens !== null && cachedTokens <= inputTokens
+      ? (cachedTokens / inputTokens) * 100
+      : null;
+  const rawAmount = object(single.cost).amount;
+  const amount =
+    typeof rawAmount === 'number' && Number.isFinite(rawAmount) && rawAmount >= 0
+      ? rawAmount
+      : null;
+  const models: AgentSessionModelSummary[] =
+    source.lastModel && (inputTokens !== null || outputTokens !== null)
+      ? [
+          {
+            model: source.lastModel,
+            provider: source.lastProvider ?? null,
+            inputTokens: inputTokens ?? 0,
+            outputTokens: outputTokens ?? 0,
+            cachedTokens: cachedTokens ?? 0,
+            cacheWriteTokens: cacheWriteTokens ?? 0,
+            totalTokens: totalTokens ?? (inputTokens ?? 0) + (outputTokens ?? 0),
+            cacheHitRate,
+            calls: source.replies > 0 ? source.replies : null,
+            cost: amount,
+            updatedAt: source.updatedAt ?? null,
+          },
+        ]
+      : [];
+  return {
+    agent: source.agent,
+    sourceId: source.id,
+    backend: source.backend,
+    replies: source.replies,
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    cacheWriteTokens,
+    totalTokens,
+    cacheHitRate,
+    cost: { amount: amount ?? 0, covered: amount !== null ? 1 : 0, count: 1 },
+    models,
+  };
 }
 
 /**

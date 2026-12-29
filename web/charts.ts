@@ -1,3 +1,4 @@
+import { agentDisplayLabel, agentShortLabel } from './agent-icon.js';
 import { api, el, newAbortController, node, svg } from './dom.js';
 import {
   assignSeriesColors,
@@ -14,7 +15,16 @@ import {
   tokenOrUnknown,
 } from './format.js';
 import { canonicalModelName, displayModel, displayProvider, locale, t } from './i18n.js';
-import type { CacheStats, Detail, HomeCostTotal, ModelUsage, PiSource, Summary } from './types.js';
+import type {
+  AgentSessionModelSummary,
+  AgentSessionUsageSummary,
+  CacheStats,
+  Detail,
+  HomeCostTotal,
+  ModelUsage,
+  PiSource,
+  Summary,
+} from './types.js';
 
 export interface HomeCostChartState {
   totals: HomeCostTotal[] | null;
@@ -32,6 +42,7 @@ export interface SessionChartContext {
   records: Summary[];
   piSource: PiSource | undefined;
   piChart: { sourceId: string; items: Summary[] } | undefined;
+  agentUsage: AgentSessionUsageSummary | null;
   editing: boolean;
 }
 
@@ -58,6 +69,7 @@ export const chartEnv: {
     records: [],
     piSource: undefined,
     piChart: undefined,
+    agentUsage: null,
     editing: false,
   }),
   onSelectRequest: () => {},
@@ -1298,17 +1310,18 @@ export function renderOverview(
     return;
   }
 
-  const { piSource: selectedSource, piChart } = chartEnv.getSessionContext();
+  const { piSource: selectedSource, piChart, agentUsage } = chartEnv.getSessionContext();
   section.replaceChildren(node('h2', t('会话总览', 'Session Overview')));
   const grid = node('div', undefined, 'overview-grid');
-  const metric = (label: string, value: string, count: number) => {
+  const metric = (label: string, value: string, count: number, coverageText?: string) => {
     const card = node('div', undefined, 'overview-metric');
     card.append(
       node('span', label, 'overview-label'),
       node('strong', value, 'overview-value'),
       node(
         'small',
-        t(`${count}/${items.length} 条记录有数据`, `${count}/${items.length} with data`),
+        coverageText ??
+          t(`${count}/${items.length} 条记录有数据`, `${count}/${items.length} with data`),
         'overview-coverage',
       ),
     );
@@ -1326,6 +1339,8 @@ export function renderOverview(
   );
   const cached = paired.map((stat) => stat.cached ?? 0);
   const pairedInput = sum(paired.map((stat) => stat.input ?? 0));
+  const useAgentFallback =
+    agentUsage !== null && input.length === 0 && output.length === 0 && cached.length === 0;
   if (selectedSource?.parentPath) {
     const inherited = tokenCount(selectedSource.inheritedTokens);
     const total = tokenCount(selectedSource.totalTokens);
@@ -1378,6 +1393,95 @@ export function renderOverview(
     }
   }
   const histories = selectedSource && !selectedSource.hidden ? [selectedSource] : [];
+  if (useAgentFallback) {
+    const shortAgent = agentShortLabel(agentUsage.agent);
+    const fullAgent = agentDisplayLabel(agentUsage.agent);
+    const summaryCoverage =
+      agentUsage.models.length > 0
+        ? t(
+            `${shortAgent} 会话汇总 · ${agentUsage.models.length} 个模型`,
+            `${shortAgent} session total · ${agentUsage.models.length} ${agentUsage.models.length === 1 ? 'model' : 'models'}`,
+          )
+        : t(
+            `${shortAgent} 会话汇总（无单轮明细）`,
+            `${shortAgent} session total (no per-turn usage)`,
+          );
+    const unknownLabel = t('未知', 'Unknown');
+    metric(
+      t('输入 token', 'Input Tokens'),
+      agentUsage.inputTokens !== null ? formatTokens(agentUsage.inputTokens) : unknownLabel,
+      0,
+      agentUsage.inputTokens !== null ? summaryCoverage : undefined,
+    );
+    metric(
+      t('输出 token', 'Output Tokens'),
+      agentUsage.outputTokens !== null ? formatTokens(agentUsage.outputTokens) : unknownLabel,
+      0,
+      agentUsage.outputTokens !== null ? summaryCoverage : undefined,
+    );
+    metric(
+      t('总 token', 'Total Tokens'),
+      agentUsage.totalTokens !== null ? formatTokens(agentUsage.totalTokens) : unknownLabel,
+      0,
+      agentUsage.totalTokens !== null ? summaryCoverage : undefined,
+    );
+    metric(
+      t('缓存命中 token', 'Cached Tokens'),
+      agentUsage.cachedTokens !== null ? formatTokens(agentUsage.cachedTokens) : unknownLabel,
+      0,
+      agentUsage.cachedTokens !== null ? summaryCoverage : undefined,
+    );
+    metric(
+      t('总缓存命中率', 'Cache Hit Rate'),
+      agentUsage.cacheHitRate !== null ? `${agentUsage.cacheHitRate.toFixed(1)}%` : unknownLabel,
+      0,
+      agentUsage.cacheHitRate !== null ? summaryCoverage : undefined,
+    );
+    {
+      const { amount, covered, count } = agentUsage.cost;
+      const card = node('div', undefined, 'overview-metric');
+      card.append(
+        node('span', t('估算费用（美元）', 'Est. Cost (USD)'), 'overview-label'),
+        node(
+          'strong',
+          covered > 0
+            ? amount > 0 && amount < 0.0001
+              ? '<$0.0001'
+              : `$${amount.toFixed(4)}`
+            : unknownLabel,
+          'overview-value',
+        ),
+        node(
+          'small',
+          agentUsage.models.length > 0
+            ? t(`${covered}/${count} 个模型有费用`, `${covered}/${count} models priced`)
+            : t(`${covered}/${count} 项汇总有费用`, `${covered}/${count} summary priced`),
+          'overview-coverage',
+        ),
+      );
+      grid.append(card);
+    }
+    section.append(
+      grid,
+      node(
+        'p',
+        t(
+          `共 ${capturedCount} 条历史记录；当前用量来自 ${fullAgent} 本地数据库记录的会话与模型级累计统计（不含单轮用量明细）。输入包含缓存读取与写入，缓存命中率按累计输入 token 加权。`,
+          `${capturedCount} historical records; totals come from ${fullAgent} session- and model-level cumulative stats (no per-turn usage stored). Input includes cache reads/writes; cache hit rate is weighted by cumulative input tokens.`,
+        ),
+        'muted overview-hint',
+      ),
+      node(
+        'p',
+        t(
+          '费用按当前已保存的官方价格快照基于模型级累计用量估算，并非实际账单；缺少价格映射的模型未计入费用。',
+          'Costs are estimated from saved official pricing snapshots using cumulative per-model usage (not actual billing); models without pricing entries are excluded.',
+        ),
+        'muted overview-hint',
+      ),
+    );
+    return;
+  }
   metric(t('输入 token', 'Input Tokens'), format(input), input.length);
   metric(t('输出 token', 'Output Tokens'), format(output), output.length);
   metric(t('总 token', 'Total Tokens'), format(totals), totals.length);
@@ -1626,6 +1730,169 @@ export function renderChart(retry = true): void {
 
 const chartHoverDismissers = new Map<'cache' | 'context', () => void>();
 
+function formatUsdCompact(amount: number): string {
+  return amount > 0 && amount < 0.0001 ? '<$0.0001' : `$${amount.toFixed(4)}`;
+}
+
+function fallbackModelRows(agentUsage: AgentSessionUsageSummary): AgentSessionModelSummary[] {
+  if (agentUsage.models.length > 0) return agentUsage.models;
+  const inputTokens = agentUsage.inputTokens ?? 0;
+  const outputTokens = agentUsage.outputTokens ?? 0;
+  const cachedTokens = agentUsage.cachedTokens ?? 0;
+  const cacheWriteTokens = agentUsage.cacheWriteTokens ?? 0;
+  const totalTokens = agentUsage.totalTokens ?? inputTokens + outputTokens;
+  if (totalTokens <= 0 && inputTokens <= 0 && outputTokens <= 0) return [];
+  return [
+    {
+      model: t('会话汇总', 'Session Total'),
+      provider: null,
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      cacheWriteTokens,
+      totalTokens,
+      cacheHitRate: agentUsage.cacheHitRate,
+      calls: agentUsage.replies > 0 ? agentUsage.replies : null,
+      cost: agentUsage.cost.covered > 0 ? agentUsage.cost.amount : null,
+      updatedAt: null,
+    },
+  ];
+}
+
+function renderAgentFallbackChart(
+  section: HTMLElement,
+  metric: 'cache' | 'context',
+  agentUsage: AgentSessionUsageSummary,
+): boolean {
+  const rows = fallbackModelRows(agentUsage);
+  if (!rows.length) return false;
+  if (
+    metric === 'cache' &&
+    agentUsage.cacheHitRate === null &&
+    !rows.some((row) => row.cacheHitRate !== null)
+  ) {
+    return false;
+  }
+  const agentName = agentDisplayLabel(agentUsage.agent);
+  const notice = node(
+    'p',
+    metric === 'cache'
+      ? t(
+          `${agentName} 本地历史数据库仅记录会话与模型级累计用量，不含单轮缓存命中率明细，无法绘制按请求变化的折线图；下方按模型展示累计缓存命中率。实时捕获的新请求将按轮次绘制趋势图。`,
+          `${agentName} local history stores session- and model-level cumulative usage without per-turn cache hit breakdown, so a per-request trend line cannot be plotted. Cumulative cache hit rates by model are shown below; live-captured requests will plot per-turn trends.`,
+        )
+      : t(
+          `${agentName} 本地历史数据库不含单轮输入 token 明细，无法绘制按请求变化的上下文大小折线图；下方按模型展示累计输入（缓存命中 + 未命中）与输出 token 及估算费用分布。`,
+          `${agentName} local history does not store per-turn input tokens, so a per-request context size trend cannot be plotted. Cumulative input (cached + uncached), output tokens, and estimated cost by model are shown below.`,
+        ),
+    'muted chart-notice session-fallback-notice',
+  );
+  const list = node('div', undefined, 'session-model-breakdown');
+  if (metric === 'context') {
+    const legend = node('div', undefined, 'session-model-legend');
+    for (const [cls, label] of [
+      ['is-cached', t('缓存命中', 'Cached Input')],
+      ['is-uncached', t('未命中输入', 'Uncached Input')],
+      ['is-output', t('输出', 'Output')],
+    ] as const) {
+      const item = node('span', undefined, 'session-model-legend-item');
+      item.append(node('span', undefined, `session-model-swatch ${cls}`), node('span', label));
+      legend.append(item);
+    }
+    list.append(legend);
+  }
+  const maxTotal = rows.reduce((max, row) => Math.max(max, row.totalTokens), 0) || 1;
+  for (const row of rows) {
+    const entry = node('div', undefined, 'session-model-row');
+    const head = node('div', undefined, 'session-model-row-head');
+    const titleWrap = node('div', undefined, 'session-model-title');
+    titleWrap.append(node('strong', displayModel(row.model), 'session-model-name'));
+    if (row.provider && row.provider !== 'custom' && row.provider !== 'unknown') {
+      const providerText = displayProvider(providerDisplayName(row.provider));
+      if (providerText) {
+        titleWrap.append(node('span', providerText, 'session-model-provider'));
+      }
+    }
+    if (row.calls !== null && row.calls > 0) {
+      titleWrap.append(
+        node(
+          'span',
+          t(
+            `${row.calls.toLocaleString('en-US')} 次调用`,
+            `${row.calls.toLocaleString('en-US')} calls`,
+          ),
+          'session-model-calls',
+        ),
+      );
+    }
+    const right = node('div', undefined, 'session-model-value');
+    if (metric === 'cache') {
+      right.append(
+        node(
+          'strong',
+          row.cacheHitRate !== null ? `${row.cacheHitRate.toFixed(1)}%` : t('未知', 'Unknown'),
+        ),
+        node(
+          'span',
+          t(
+            `缓存 ${formatTokens(row.cachedTokens)} / 输入 ${formatTokens(row.inputTokens)}`,
+            `Cached ${formatTokens(row.cachedTokens)} / Input ${formatTokens(row.inputTokens)}`,
+          ),
+          'muted session-model-meta',
+        ),
+      );
+    } else {
+      right.append(
+        node('strong', `${formatTokens(row.totalTokens)} token`),
+        node(
+          'span',
+          row.cost !== null ? formatUsdCompact(row.cost) : t('未计费', 'Unpriced'),
+          row.cost !== null ? 'session-model-cost' : 'muted session-model-meta',
+        ),
+      );
+    }
+    head.append(titleWrap, right);
+
+    const track = node('div', undefined, 'session-model-bar');
+    if (metric === 'cache') {
+      const pct = row.cacheHitRate !== null ? Math.max(0, Math.min(100, row.cacheHitRate)) : 0;
+      const fill = node('span', undefined, 'session-model-seg is-cached');
+      fill.style.width = `${pct.toFixed(2)}%`;
+      track.append(fill);
+    } else {
+      const cached = Math.min(row.cachedTokens, row.inputTokens);
+      const uncached = Math.max(0, row.inputTokens - cached);
+      const output = Math.max(0, row.outputTokens);
+      for (const [cls, value] of [
+        ['is-cached', cached],
+        ['is-uncached', uncached],
+        ['is-output', output],
+      ] as const) {
+        if (value <= 0) continue;
+        const seg = node('span', undefined, `session-model-seg ${cls}`);
+        seg.style.width = `${((value / maxTotal) * 100).toFixed(2)}%`;
+        track.append(seg);
+      }
+    }
+    entry.append(head, track);
+    if (metric === 'context') {
+      entry.append(
+        node(
+          'div',
+          t(
+            `输入 ${formatTokens(row.inputTokens)}（缓存 ${formatTokens(row.cachedTokens)}） · 输出 ${formatTokens(row.outputTokens)}`,
+            `Input ${formatTokens(row.inputTokens)} (cached ${formatTokens(row.cachedTokens)}) · Output ${formatTokens(row.outputTokens)}`,
+          ),
+          'muted session-model-submeta',
+        ),
+      );
+    }
+    list.append(entry);
+  }
+  section.append(notice, list);
+  return true;
+}
+
 export function renderMetricChart(
   metric: 'cache' | 'context',
   items: Summary[],
@@ -1633,7 +1900,7 @@ export function renderMetricChart(
   actualCount: number,
   hasHistory: boolean,
 ): number {
-  const { selected, editing } = chartEnv.getSessionContext();
+  const { selected, editing, agentUsage } = chartEnv.getSessionContext();
   const section = el(`${metric}-chart`);
   const title =
     metric === 'cache'
@@ -1649,6 +1916,9 @@ export function renderMetricChart(
     ),
   );
   if (!items.length) {
+    if (agentUsage && renderAgentFallbackChart(section, metric, agentUsage)) {
+      return 0;
+    }
     section.append(
       node('p', t('此会话暂无请求记录。', 'No request records in this session.'), 'muted'),
     );
@@ -1673,6 +1943,14 @@ export function renderMetricChart(
       section.append(controls);
     }
   }
+  const plotted: { item: Summary; index: number; value: number }[] = [];
+  items.forEach((item, index) => {
+    const value = metric === 'cache' ? stats[index]?.rate : stats[index]?.input;
+    if (value !== undefined) plotted.push({ item, index, value });
+  });
+  if (!plotted.length && agentUsage && renderAgentFallbackChart(section, metric, agentUsage)) {
+    return 0;
+  }
   // The plot fills the column; measuring the real width keeps axis text at its own size.
   const measured = Math.round(section.clientWidth);
   const width = measured > 0 ? measured : chartBox.width;
@@ -1684,11 +1962,6 @@ export function renderMetricChart(
   const end = start + count - 1;
   const x = (index: number) =>
     chartBox.left + (count === 1 ? innerWidth / 2 : ((index - start) / (count - 1)) * innerWidth);
-  const plotted: { item: Summary; index: number; value: number }[] = [];
-  items.forEach((item, index) => {
-    const value = metric === 'cache' ? stats[index]?.rate : stats[index]?.input;
-    if (value !== undefined) plotted.push({ item, index, value });
-  });
   const firstVisible = plotted.findIndex((point) => point.index >= start);
   const afterVisible = plotted.findIndex((point) => point.index > end);
   const first = firstVisible < 0 ? plotted.length : firstVisible;
