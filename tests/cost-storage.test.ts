@@ -3757,3 +3757,69 @@ test('mixed responseId Pi offline/history copies count once in totals and trash 
     }
   }
 });
+
+test('Pi copy dedup aggregation change invalidates cached session cost totals', () => {
+  const sessionId = 'pi-copy-dedup-cache-session';
+  const storage = new Storage(':memory:');
+  try {
+    storage.create({
+      id: 'r1',
+      sessionId,
+      createdAt: '2027-11-01T01:00:00Z',
+      request: {},
+    });
+    storage.complete('r1', {
+      status: 'complete',
+      response: {
+        model: 'deepseek-flash',
+        usage: {
+          prompt_tokens: 1_000_000,
+          completion_tokens: 0,
+          prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+        },
+      },
+      rawResponse: '',
+    });
+    const initial = storage.listSessionCostTotals();
+    assert.equal(initial.length, 1);
+    assert.equal(initial[0]?.count, 1);
+    const oldVersion = costCacheVersion.replace(':pi-copy-dedup-v1', '');
+    assert.notEqual(
+      oldVersion,
+      costCacheVersion,
+      'costCacheVersion must bump across the Pi copy dedup aggregation change',
+    );
+    const db = (storage as unknown as { db: DatabaseSync }).db;
+    const scope = `session:${sessionId}`;
+    const cached = db
+      .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
+      .get(scope) as { fingerprint?: string } | undefined;
+    assert(cached?.fingerprint);
+    const sessionRevision = db
+      .prepare('SELECT revision FROM home_session_versions WHERE session_id = ?')
+      .get(sessionId) as { revision?: string | number } | undefined;
+    const oldFingerprint = createHash('sha256')
+      .update(
+        JSON.stringify([
+          `${oldVersion}:model-usage-v2:model-v4`,
+          undefined,
+          undefined,
+          undefined,
+          '',
+          String(sessionRevision?.revision ?? 0),
+        ]),
+      )
+      .digest('hex');
+    db.prepare('UPDATE session_cost_totals SET fingerprint = ?, summary = ? WHERE scope = ?').run(
+      oldFingerprint,
+      JSON.stringify({ amount: 99, covered: 1, count: 1 }),
+      scope,
+    );
+    const recomputed = storage.listSessionCostTotals();
+    assert.equal(recomputed.length, 1);
+    assert.equal(recomputed[0]?.count, 1);
+    assert.ok(Math.abs((recomputed[0]?.amount ?? 0) - 0.3) < 1e-9);
+  } finally {
+    storage.close();
+  }
+});

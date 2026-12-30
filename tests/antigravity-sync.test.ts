@@ -2,7 +2,16 @@ import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1874,6 +1883,103 @@ test('Antigravity force rescan replaces rewritten turns and treats full/compact 
         `missing history record ${id}`,
       );
     }
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity root migration with rewritten transcript removes stale old-root projections', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-migrate-'));
+  const oldBrain = join(root, 'antigravity-cli', 'brain-a');
+  const migratedBrain = join(root, 'antigravity-cli', 'brain-b');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'sess-migrate';
+  let logsDir = join(oldBrain, sessionId, '.system_generated', 'logs');
+  let fullPath = join(logsDir, 'transcript_full.jsonl');
+  const storage = new AsyncStorage(dbPath);
+  let manager = new AgentSyncManager(storage, {
+    adapters: [createAntigravityHistoryAdapter({ roots: [oldBrain] })],
+    intervalMs: 0,
+  });
+  const turnEntries = (prefix: string, startStep: number) => [
+    {
+      step_index: startStep,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-29T04:00:00Z',
+      content: `<USER_REQUEST>\n${prefix} question\n</USER_REQUEST>`,
+    },
+    {
+      step_index: startStep + 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-29T04:00:02Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 50,
+      output_tokens: 10,
+      content: `${prefix} answer`,
+    },
+  ];
+  const writeEntries = async (entries: readonly unknown[]) => {
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      fullPath,
+      `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+      'utf8',
+    );
+  };
+  const records = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare(
+          "SELECT id, session_id AS sessionId, branch_id AS branchId, json_extract(summary,'$.source') AS source, json_extract(summary,'$.antigravitySourceId') AS sourceKey, json_extract(summary,'$.antigravityRoot') AS root FROM records WHERE session_id = ? ORDER BY id",
+        )
+        .all(sessionId) as Array<{
+        id: string;
+        sessionId: string;
+        branchId: string;
+        source?: string | null;
+        sourceKey?: string | null;
+        root?: string | null;
+      }>;
+    } finally {
+      db.close();
+    }
+  };
+
+  try {
+    await storage.waitUntilReady();
+    await writeEntries([...turnEntries('Q1/A1', 0), ...turnEntries('Q2/A2', 2)]);
+    await manager.scanAgent('antigravity');
+    const before = records();
+    assert.equal(before.length, 2);
+    const oldRoot = before[0]?.root;
+    assert(oldRoot);
+
+    await manager.stop();
+    await rename(oldBrain, migratedBrain);
+    logsDir = join(migratedBrain, sessionId, '.system_generated', 'logs');
+    fullPath = join(logsDir, 'transcript_full.jsonl');
+    await writeEntries(turnEntries('Q2/A2', 0));
+    manager = new AgentSyncManager(storage, {
+      adapters: [createAntigravityHistoryAdapter({ roots: [migratedBrain] })],
+      intervalMs: 0,
+    });
+    await manager.scanAgent('antigravity');
+
+    const after = records();
+    assert.equal(after.length, 1, 'migration + rewrite must leave only the new projection');
+    assert.equal(after[0]?.root, migratedBrain);
+    assert.equal(after[0]?.sourceKey != null, true);
+    assert.equal(
+      records().some((row) => row.root === oldRoot),
+      false,
+    );
   } finally {
     await manager.stop();
     await storage.close();

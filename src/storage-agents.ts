@@ -1203,13 +1203,13 @@ export function importAgentRequests(
 export interface AntigravityProjectionPruneInput {
   sourceId: string;
   sessionId: string;
-  root: string;
   keepRecordIds: readonly string[];
 }
 
 /**
- * Remove stale Antigravity history projections from one completed rebuild of a known source.
- * Legacy records without source/root markers and records referenced by session trash are kept.
+ * Remove stale Antigravity history projections from one completed rebuild of a known source,
+ * including projections left under a previous root after that source moved. Legacy records without
+ * source markers and records referenced by session trash are kept.
  */
 export function pruneStaleAntigravityProjection(
   ctx: StorageRequestContext,
@@ -1240,10 +1240,9 @@ export function pruneStaleAntigravityProjection(
            FROM records
           WHERE session_id = ?
             AND json_extract(summary, '$.source') = 'antigravity-history'
-            AND json_extract(summary, '$.antigravitySourceId') = ?
-            AND json_extract(summary, '$.antigravityRoot') = ?`,
+            AND json_extract(summary, '$.antigravitySourceId') = ?`,
       )
-      .all(input.sessionId, input.sourceId, input.root) as Array<{ id: unknown }>
+      .all(input.sessionId, input.sourceId) as Array<{ id: unknown }>
   )
     .map((row) => String(row.id))
     .filter((id) => !keep.has(id));

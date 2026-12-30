@@ -605,7 +605,6 @@ class SingleAgentSyncRunner {
             const pruned = await this.storage.pruneStaleAntigravityProjection({
               sourceId: session.sourceId,
               sessionId: session.sessionId,
-              root: artifact.resolvedRoot,
               keepRecordIds: session.turns.map((turn) => turn.id),
             });
             if (pruned > 0) changed = true;
