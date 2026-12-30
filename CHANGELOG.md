@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Antigravity history reconstruction now preserves all unanswered `USER_INPUT` messages in order across `CHECKPOINT` compactions without duplicating them across consecutive checkpoints or reinjecting answered inputs.
 - Storage CLI `report`, `backups`, `migrate`, and `rollback` previews now clearly report missing data directories, missing record databases, and non-directory data paths without printing the `--confirm` hint first, and skip nested directories deleted during scanning.
 - Write queue completions for a create that was dispatched but timed out with an unknown outcome now run as status-guarded completions for the same record ID instead of being dropped, recovering records whose create committed before a worker restart while still skipping definite failures and never replaying creates or dispatched batches; jobs still queued when the watchdog restarts the writer are rejected as not dispatched, so they never trigger guarded completions for creates that never reached storage.
 - Pi sync, trash archiving, and cleanup verification now read file/root `dev:ino` identities with `bigint: true` stats, preventing 64-bit NTFS file reference numbers (> 2^53) on Windows from losing precision and falsely colliding adjacent session files.

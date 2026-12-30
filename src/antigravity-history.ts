@@ -702,7 +702,7 @@ export function reconstructAntigravitySession(
   let hasTurnUsage = false;
   let userTurnCounter = 0;
   let stepInTurn = 0;
-  let pendingUserMessage: Record<string, unknown> | null = null;
+  let pendingUserMessages: Array<Record<string, unknown>> = [];
 
   const pushMessage = (msg: Record<string, unknown>) => {
     historyWireMessages.push(msg);
@@ -726,7 +726,7 @@ export function reconstructAntigravitySession(
       if (displayText) {
         const userMessage: Record<string, unknown> = { role: 'user', content: displayText };
         pushMessage(userMessage);
-        pendingUserMessage = userMessage;
+        pendingUserMessages.push(userMessage);
       }
       continue;
     }
@@ -843,7 +843,9 @@ export function reconstructAntigravitySession(
 
       // Reset context window after compaction checkpoint. Emit the compaction summary as a user
       // turn (matching Antigravity's wire format and Pi's compactionSummary mapping) rather than a
-      // system prompt, and preserve any unanswered USER_INPUT that immediately preceded compaction.
+      // system prompt, and preserve all unanswered USER_INPUT messages in order. The pending queue
+      // survives consecutive checkpoints because history is reset first, so messages are emitted
+      // once per reset window; PLANNER_RESPONSE and ERROR_MESSAGE clear it once answered.
       // This prevents post-checkpoint assistant/tool messages from rendering ungrouped before
       // Round 1 in the conversation view.
       historyWireMessages.length = 0;
@@ -851,16 +853,17 @@ export function reconstructAntigravitySession(
       if (checkpointText) {
         pushMessage({ role: 'user', content: checkpointText });
       }
-      if (pendingUserMessage) {
-        pushMessage(pendingUserMessage);
-      } else if (!checkpointText) {
+      for (const pendingMessage of pendingUserMessages) {
+        pushMessage(pendingMessage);
+      }
+      if (pendingUserMessages.length === 0 && !checkpointText) {
         pushMessage({ role: 'user', content: '[Context compacted]' });
       }
       continue;
     }
 
     if (entry.type === 'ERROR_MESSAGE') {
-      pendingUserMessage = null;
+      pendingUserMessages = [];
       const seq = turns.length + 1;
       const model = entry.model ?? lastModel;
       const provider = inferAntigravityProvider(model);
@@ -913,7 +916,7 @@ export function reconstructAntigravitySession(
 
     if (entry.type !== 'PLANNER_RESPONSE') continue;
 
-    pendingUserMessage = null;
+    pendingUserMessages = [];
     stepInTurn++;
     const seq = turns.length + 1;
     const model: string | null = entry.model ?? lastModel;

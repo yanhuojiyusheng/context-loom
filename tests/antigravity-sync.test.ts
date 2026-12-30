@@ -14,6 +14,7 @@ import { createAntigravityHistoryAdapter } from '../src/adapters/antigravity-ada
 import type { AgentHistoryAdapter } from '../src/agent-history.ts';
 import { AgentSyncManager } from '../src/agent-sync.ts';
 import {
+  type AntigravityTranscriptEntry,
   configuredAntigravityRoots,
   discoverAntigravitySessionArtifacts,
   extractAntigravityUserText,
@@ -40,6 +41,33 @@ async function close(server: Server): Promise<void> {
     server.close((error) => (error ? reject(error) : resolve())),
   );
   if ('shutdown' in server && typeof server.shutdown === 'function') await server.shutdown();
+}
+
+function antigravityEntry(
+  stepIndex: number,
+  type: string,
+  content: string | null,
+  overrides: Partial<AntigravityTranscriptEntry> = {},
+): AntigravityTranscriptEntry {
+  return {
+    stepIndex,
+    type,
+    source: type === 'PLANNER_RESPONSE' ? 'MODEL' : type === 'CHECKPOINT' ? 'SYSTEM' : 'USER',
+    status: 'DONE',
+    createdAtMs: 1_750_000_000_000 + stepIndex * 1_000,
+    model: type === 'PLANNER_RESPONSE' ? 'gemini-4-neon-high' : null,
+    content,
+    thinking: null,
+    toolCalls: [],
+    mediaCount: 0,
+    inputTokens: null,
+    cacheReadTokens: null,
+    outputTokens: null,
+    exitCode: null,
+    error: null,
+    errorCode: null,
+    ...overrides,
+  };
 }
 
 async function waitFor<T>(
@@ -1651,4 +1679,79 @@ test('Antigravity CHECKPOINT preserves immediately preceding unanswered USER_INP
   assert.equal(messages[1]?.content, 'Collapse the lower half');
   assert.equal(messages[2]?.role, 'assistant');
   assert.equal(messages[3]?.role, 'tool');
+});
+
+test('Antigravity CHECKPOINT preserves multiple unanswered USER_INPUT messages in order without duplicating consecutive checkpoints', () => {
+  const reconstructed = reconstructAntigravitySession(
+    {
+      sessionId: '[REDACTED]',
+      surface: 'cli',
+      cwd: '/tmp/work',
+      sessionName: null,
+      parentSession: null,
+      subagentRole: null,
+      truncated: false,
+      warnings: [],
+      entries: [
+        antigravityEntry(0, 'USER_INPUT', '<USER_REQUEST>\nQuestion one\n</USER_REQUEST>'),
+        antigravityEntry(1, 'USER_INPUT', '<USER_REQUEST>\nQuestion two\n</USER_REQUEST>'),
+        antigravityEntry(2, 'CHECKPOINT', '# Resuming from a compaction\nFirst summary.'),
+        antigravityEntry(3, 'CHECKPOINT', '# Resuming from a compaction\nSecond summary.'),
+        antigravityEntry(4, 'PLANNER_RESPONSE', 'Answer two'),
+      ],
+    },
+    'antigravity_multi_pending',
+  );
+
+  const contents = (turnIndex: number) => {
+    const turn = reconstructed.turns[turnIndex];
+    assert(turn);
+    return ((turn.request.messages ?? []) as Array<{ role?: string; content?: string }>).map(
+      (message) => [message.role, message.content],
+    );
+  };
+  assert.deepEqual(contents(0), [
+    ['user', 'Question one'],
+    ['user', 'Question two'],
+  ]);
+  assert.deepEqual(contents(1), [
+    ['user', '# Resuming from a compaction\nFirst summary.'],
+    ['user', 'Question one'],
+    ['user', 'Question two'],
+  ]);
+  assert.deepEqual(contents(2), [
+    ['user', '# Resuming from a compaction\nSecond summary.'],
+    ['user', 'Question one'],
+    ['user', 'Question two'],
+  ]);
+});
+
+test('Antigravity CHECKPOINT does not reinject answered USER_INPUT messages', () => {
+  const reconstructed = reconstructAntigravitySession(
+    {
+      sessionId: '[REDACTED]',
+      surface: 'cli',
+      cwd: '/tmp/work',
+      sessionName: null,
+      parentSession: null,
+      subagentRole: null,
+      truncated: false,
+      warnings: [],
+      entries: [
+        antigravityEntry(0, 'USER_INPUT', '<USER_REQUEST>\nAnswered question\n</USER_REQUEST>'),
+        antigravityEntry(1, 'PLANNER_RESPONSE', 'Answer one'),
+        antigravityEntry(2, 'CHECKPOINT', '# Resuming from a compaction\nSummary.'),
+        antigravityEntry(3, 'PLANNER_RESPONSE', 'Answer two'),
+      ],
+    },
+    'antigravity_answered_pending',
+  );
+
+  const finalTurn = reconstructed.turns.at(-1);
+  assert(finalTurn);
+  const messages = (finalTurn.request.messages ?? []) as Array<{ role?: string; content?: string }>;
+  assert.deepEqual(
+    messages.map((message) => [message.role, message.content]),
+    [['user', '# Resuming from a compaction\nSummary.']],
+  );
 });
