@@ -2841,6 +2841,8 @@ test('homeSessionPage works on read-only workers with uncached costs and pre-mig
 test('warmHomeCache yields before the hard read deadline so slow sessions finish without aborting or warning', async () => {
   await fixture(
     async (storage, base) => {
+      // Warm the read worker before the tight deadline so full-suite load cannot turn the first read into a 503.
+      await storage.homeSummaryPage(0, 20);
       await add(storage, 'slow-1', 1);
       await add(storage, 'slow-2', 2);
       await add(storage, 'slow-3', 3);
