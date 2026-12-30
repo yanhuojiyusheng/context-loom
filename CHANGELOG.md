@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- CLI offline storage commands (`loom compact`, `loom storage compact`, `loom prune --confirm`, and `loom backup`) now report an incomplete storage migration and direct users to `loom storage recover` when a pending marker remains with a missing database, instead of misleadingly reporting a missing record database or creating files.
 - Stabilized Home index warming deadline coverage so full-suite concurrency no longer turns cold worker startup into false consecutive-timeout warnings, and added deterministic checks for per-batch yielding and the three-timeout warning threshold.
 - `loom storage compact [--confirm]` and its `loom compact` alias now refuse a pending migration marker or a non-current schema version before modifying the database, preserving interrupted-migration recovery instead of corrupting it or reporting raw SQLite errors.
 - `loom status`, `loom stop`, and `loom restart` now retry briefly when a default service probe times out during a transient startup block (such as the first history sync), instead of falsely reporting a running service as absent or failing with a port-occupied error and bogus startup diagnostics; retries happen only when a local listener is present, while refused connections, unresponsive ports without a listener, and clear foreign listeners resolve without retrying, and instance identity checks remain unchanged.
@@ -39,6 +40,7 @@
 - Multiline JSON folding now keeps nested regions that open on the same line foldable with matching summaries and counts, preserves sibling properties or other trailing text on a folded closing line instead of hiding or duplicating it, and keeps closing separators that are separated by whitespace (for example `] ,`) in the folded summary so no stray comma is left behind.
 - Folded JSON now clips only the folded region's columns on start and end rows, so sibling blocks or same-line content stay visible and level folding matches the configured depth.
 - Audit requests arriving concurrently before their first record is persisted now derive the initial branch ID from the prompt fingerprint instead of the millisecond timestamp, so one audit turn stays in one branch while different fingerprints no longer collide; existing branches and fingerprint-less legacy behavior stay unchanged.
+- `loom storage migrate` previews now reject an already-current schema or a newer unsupported database version with a clear read-only error instead of suggesting `--confirm`, while leaving confirmed migration behavior and database files unchanged.
 
 ## [0.2.1] - 2026-12-29
 

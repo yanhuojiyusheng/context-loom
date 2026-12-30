@@ -183,6 +183,61 @@ test('storage CLI reports an interrupted migration before missing database check
   }
 });
 
+test('offline storage commands report an interrupted missing-database switch before opening or creating files', () => {
+  for (const operation of ['migrate', 'rollback'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `loom-storage-cli-interrupted-${operation}-`));
+    try {
+      const database = join(dir, 'loom.sqlite');
+      const db = new DatabaseSync(database);
+      db.exec(schema10Ddl);
+      db.close();
+      if (operation === 'rollback') migrateStorage(dir);
+      const interrupt = operation === 'migrate' ? migrateStorage : rollbackMigration;
+      assert.throws(
+        () =>
+          interrupt(dir, {
+            onProgress: (phase) => {
+              if (phase === 'old-renamed') throw new Error(`interrupted ${operation}`);
+            },
+          }),
+        new RegExp(`interrupted ${operation}`),
+      );
+      assert.equal(existsSync(database), false);
+      assert.equal(existsSync(join(dir, '.loom-migration.json')), true);
+      const output = join(dir, 'backup-output.sqlite');
+      const snapshot = () =>
+        readdirSync(dir)
+          .sort()
+          .map((name) => [name, readFileSync(join(dir, name))] as const);
+      const before = snapshot();
+      for (const [label, args] of [
+        ['loom compact', ['compact']],
+        ['storage compact --confirm', ['storage', 'compact', '--confirm']],
+        ['prune --confirm', ['prune', '--keep', '0', '--confirm']],
+        ['backup', ['backup', output]],
+      ] as const) {
+        const result = cliCommand(dir, [...args]);
+        assert.notEqual(result.status, 0, `${operation} ${label}: ${result.text}`);
+        assert.match(
+          result.text,
+          /Incomplete storage migration.*storage recover/i,
+          `${operation} ${label}: ${result.text}`,
+        );
+        assert.doesNotMatch(
+          result.text,
+          /No record database/i,
+          `${operation} ${label}: ${result.text}`,
+        );
+        assert.deepEqual(snapshot(), before, `${operation} ${label} must not change the directory`);
+        assert.equal(existsSync(output), false, `${operation} ${label} must not create a backup`);
+        assert.equal(existsSync(database), false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test('storage CLI compact rejects a pending migration marker without modifying the database and preserves recovery', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-compact-pending-'));
   const path = join(dir, 'loom.sqlite');
@@ -275,6 +330,41 @@ test('storage CLI compact rejects legacy and unsupported schema versions without
           `${args.join(' ')} must not modify the database`,
         );
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('storage CLI migrate preview rejects current and unsupported schema versions without changing files', () => {
+  for (const version of [12, 999] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `loom-storage-cli-migrate-schema-${version}-`));
+    const path = join(dir, 'loom.sqlite');
+    try {
+      const storage = new Storage(path);
+      storage.close();
+      if (version !== 12) {
+        const db = new DatabaseSync(path);
+        db.exec(`PRAGMA user_version = ${version}`);
+        db.close();
+      }
+      const before = readFileSync(path);
+      const entries = readdirSync(dir).sort();
+      const result = command(dir, ['migrate']);
+      assert.notEqual(result.status, 0, `${version}: ${result.text}`);
+      assert.doesNotMatch(result.text, /Pass --confirm to apply/i, result.text);
+      if (version === 12) {
+        assert.match(result.text, /up to date|no migration needed|already.*latest/i, result.text);
+      } else {
+        assert.match(
+          result.text,
+          new RegExp(`Unsupported database version ${version}`),
+          result.text,
+        );
+        assert.doesNotMatch(result.text, /needs no supported migration/i, result.text);
+      }
+      assert.deepEqual(readFileSync(path), before, `${version}: database must not be modified`);
+      assert.deepEqual(readdirSync(dir).sort(), entries, `${version}: no files may be added`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

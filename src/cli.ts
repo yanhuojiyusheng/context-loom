@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, linkSync, openSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, openSync, readSync, rmSync, statSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -34,6 +34,7 @@ import {
   rollbackMigration,
 } from './storage-migration.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
+import { storageSchemaVersion } from './storage-schema.ts';
 import {
   deleteBackup,
   deleteMigrationArtifact,
@@ -130,6 +131,7 @@ async function withOfflineDatabase<T>(
   const running = await findServiceForOffline(options.baseUrl);
   if (running) throw new Error(`Service is running (pid ${running.pid}); run "loom stop" first.`);
   const database = join(options.dataDir, 'loom.sqlite');
+  assertNoPendingMigration(database);
   if (!existsSync(database)) throw new Error(`No record database at ${database}`);
   const release = lockDataDirectory(options.dataDir);
   try {
@@ -144,6 +146,24 @@ function requireRecordDatabase(dataDir: string): void {
   const database = join(dataDir, 'loom.sqlite');
   assertNoPendingMigration(database);
   if (!existsSync(database)) throw new Error(`No record database at ${database}`);
+}
+
+function assertMigratePreviewSchema(database: string): void {
+  const bytes = Buffer.alloc(100);
+  const fd = openSync(database, 'r');
+  try {
+    if (
+      readSync(fd, bytes, 0, 100, 0) !== 100 ||
+      bytes.toString('utf8', 0, 16) !== 'SQLite format 3\0'
+    )
+      throw new Error(`Not a SQLite database: ${database}`);
+  } finally {
+    closeSync(fd);
+  }
+  const version = bytes.readUInt32BE(60);
+  if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
+  if (version === storageSchemaVersion)
+    throw new Error(`Database schema ${version} is already up to date; no migration needed`);
 }
 
 function withOfflineStorage<T>(options: ServiceOptions, run: (storage: Storage) => T): Promise<T> {
@@ -276,6 +296,8 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
     if (action !== 'recover' && !confirm) {
       requireRecordDatabase(options.dataDir);
       if (action === 'rollback') preflightRollback(options.dataDir);
+      else if (action === 'migrate')
+        assertMigratePreviewSchema(join(options.dataDir, 'loom.sqlite'));
       const report = storageReport(options.dataDir);
       console.log(
         `Preview: ${action} ${join(options.dataDir, 'loom.sqlite')}. Service must be stopped. Pass --confirm to apply.`,
