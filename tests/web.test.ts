@@ -1088,6 +1088,287 @@ test('JSON blocks support folding and expanding by nesting level and individual 
   );
 });
 
+test('JSON one-level step controls keep manually folded branches monotonic', async () => {
+  const { element, pending } = await page();
+  const payload = { a: { b: { c: { d: 1 } }, e: 2 }, f: 3 };
+  const pretty = JSON.stringify(payload, null, 2);
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: { messages: [{ role: 'user', content: pretty }] },
+    }),
+  );
+  await settle();
+  const body = descendants(element('content')).find((item) => item.className === 'block-body');
+  assert(body);
+  const view = descendants(body).find((item) => item.className === 'json-view');
+  assert(view);
+  const lines = descendants(view).filter((item) => item.className === 'json-line');
+  const visibleCount = () => lines.filter((line) => line.dataset.foldHidden !== 'true').length;
+  assert.equal(visibleCount(), 11);
+  const controls = descendants(body).find((item) => item.className === 'json-level-controls');
+  assert(controls);
+  const levelBtns = descendants(controls).filter((item) =>
+    item.className.includes('json-level-btn'),
+  );
+  const collapseBtn = levelBtns.find((item) => item.dataset.action === 'collapse');
+  const expandBtn = levelBtns.find((item) => item.dataset.action === 'expand');
+  assert(collapseBtn && expandBtn);
+  const aLine = lines.find((line) => line.text().includes('"a"'));
+  assert(aLine);
+  const aToggle = descendants(aLine).find((item) => item.className === 'json-fold-toggle');
+  assert(aToggle);
+  const rootLine = lines[0];
+  assert(rootLine);
+  const rootToggle = descendants(rootLine).find((item) => item.className === 'json-fold-toggle');
+  assert(rootToggle);
+
+  // Manually fold branch a first; only its descendants become hidden.
+  await aToggle.click();
+  assert.equal(visibleCount(), 4);
+  assert.equal(aLine.dataset.folded, 'true');
+  assert.equal(aToggle.attributes['aria-expanded'], 'false');
+  assert.equal(aToggle.title, '展开');
+  assert.equal(aToggle.attributes['aria-label'], '展开');
+  assert.equal(collapseBtn.disabled, false);
+  assert.equal(expandBtn.disabled, false);
+
+  // − folds the only remaining visible level (root) and never expands branch a.
+  await collapseBtn.click();
+  assert.equal(visibleCount(), 1);
+  assert.equal(rootLine.dataset.folded, 'true');
+  assert.equal(rootToggle.attributes['aria-expanded'], 'false');
+  assert.equal(aLine.dataset.folded, 'true', '− must not expand the manually folded branch');
+  assert.equal(aLine.dataset.foldHidden, 'true');
+  assert.equal(collapseBtn.disabled, true);
+  assert.equal(expandBtn.disabled, false);
+
+  // + opens one visible level at a time and keeps branch a folded.
+  await expandBtn.click();
+  assert.equal(visibleCount(), 4);
+  assert.equal(rootLine.dataset.folded, undefined);
+  assert.equal(rootToggle.attributes['aria-expanded'], 'true');
+  assert.equal(aLine.dataset.folded, 'true', '+ must not collapse branch a');
+  assert.equal(aToggle.attributes['aria-expanded'], 'false');
+  assert.equal(expandBtn.disabled, false);
+  await expandBtn.click();
+  assert.equal(visibleCount(), 11);
+  assert.equal(aLine.dataset.folded, undefined);
+  assert.equal(aToggle.attributes['aria-expanded'], 'true');
+  assert.equal(aToggle.title, '折叠');
+  assert.equal(aToggle.attributes['aria-label'], '折叠');
+  assert.equal(expandBtn.disabled, true);
+});
+
+async function renderJsonView(text: string) {
+  const { element, pending } = await page();
+  pending.resolve(
+    Response.json({ ...record('B'), request: { messages: [{ role: 'user', content: text }] } }),
+  );
+  await settle();
+  const body = findClass(element('content'), 'block-body');
+  assert(body);
+  const view = findClass(body, 'json-view');
+  assert(view);
+  const lines = descendants(view).filter((item) => item.className === 'json-line');
+  const controls = findClass(body, 'json-level-controls');
+  const buttons = controls
+    ? descendants(controls).filter((item) => item.className.includes('json-level-btn'))
+    : [];
+  const lineAt = (index: number) => {
+    const line = lines[index];
+    assert(line);
+    return line;
+  };
+  const summaries = (line: Element) =>
+    descendants(line).filter((item) => item.className === 'json-fold-summary');
+  const toggles = (line: Element) =>
+    descendants(line).filter((item) => item.className === 'json-fold-toggle');
+  const button = (key: 'level' | 'action', value: string) => {
+    const target = buttons.find((item) => item.dataset[key] === value);
+    assert(target, `missing control ${key}=${value}`);
+    return target;
+  };
+  return { view, lines, lineAt, summaries, toggles, button };
+}
+
+test('JSON folding keeps untouched whitespace-only lines visible', async () => {
+  const text = '{\n  "a": [\n    1\n  ],\n  \n  "b": [\n    2\n  ]\n}';
+  const { view, lines, lineAt, toggles } = await renderJsonView(text);
+  assert.equal(view.text(), text);
+  for (const [index, line] of lines.entries()) assert.equal(line.dataset.line, String(index + 1));
+  assert.equal(lineAt(4).dataset.foldHidden, undefined);
+  assert.equal(lineAt(4).text(), '  ');
+
+  const toggle = toggles(lineAt(1))[0];
+  assert(toggle);
+  await toggle.click();
+  assert.equal(lineAt(2).dataset.foldHidden, 'true');
+  assert.equal(lineAt(4).dataset.foldHidden, undefined);
+  assert.equal(lineAt(4).text(), '  ');
+
+  await toggle.click();
+  assert.equal(view.text(), text);
+});
+
+test('JSON folding handles multiple open brackets on one line without mismatched summaries', async () => {
+  const text = '{"arr": [\n  1,\n  2\n]}';
+  const { view, lineAt, summaries, toggles } = await renderJsonView(text);
+  assert.equal(view.text(), text);
+  const rootLine = lineAt(0);
+  const rootSummaries = summaries(rootLine);
+  const rootToggles = toggles(rootLine);
+  assert.equal(rootSummaries.length, 2);
+  assert.equal(rootToggles.length, 2);
+  const rootSummary = rootSummaries.find((item) => (item.dataset.summary ?? '').includes('}'));
+  const arraySummary = rootSummaries.find((item) => (item.dataset.summary ?? '').includes(']'));
+  assert(rootSummary && arraySummary);
+  assert.match(rootSummary.dataset.summary ?? '', /1 (key|项)/);
+  assert.match(arraySummary.dataset.summary ?? '', /2 (items|项)/);
+  const arrayToggle = rootToggles.find((item) => item.dataset.depth === '2');
+  const rootToggle = rootToggles.find((item) => item.dataset.depth === '1');
+  assert(arrayToggle && rootToggle);
+
+  await arrayToggle.click();
+  assert.equal(arrayToggle.attributes['aria-expanded'], 'false');
+  assert.equal(rootToggle.attributes['aria-expanded'], 'true');
+  assert.equal(rootLine.text(), '{"arr": [');
+  assert.equal(lineAt(1).dataset.foldHidden, 'true');
+  assert.equal(lineAt(2).dataset.foldHidden, 'true');
+  assert.equal(lineAt(3).text(), '}');
+  assert.equal(arraySummary.hidden, false);
+  assert.equal(rootSummary.hidden, true);
+
+  await arraySummary.click();
+  assert.equal(arrayToggle.attributes['aria-expanded'], 'true');
+  assert.equal(rootLine.text(), text.split('\n')[0]);
+  assert.equal(view.text(), text);
+});
+
+test('JSON folding preserves sibling properties on a closing line', async () => {
+  const text = '{\n  "a": [\n    1\n  ], "b": 2\n}';
+  const { view, lineAt, summaries, toggles } = await renderJsonView(text);
+  assert.equal(view.text(), text);
+  const arrayLine = lineAt(1);
+  const closingLine = lineAt(3);
+  const summary = summaries(arrayLine)[0];
+  const toggle = toggles(arrayLine)[0];
+  assert(summary && toggle);
+  assert.match(summary.dataset.summary ?? '', /1 (item|项)/);
+
+  await toggle.click();
+  assert.equal(arrayLine.text(), '  "a": [');
+  assert.equal(lineAt(2).dataset.foldHidden, 'true');
+  assert.equal(closingLine.dataset.foldHidden, undefined);
+  assert.equal(closingLine.text(), ' "b": 2');
+  assert.equal(summary.hidden, false);
+
+  await summary.click();
+  assert.equal(closingLine.text(), '  ], "b": 2');
+  assert.equal(summary.hidden, true);
+  assert.equal(view.text(), text);
+});
+
+test('JSON level folding clips same-line opening/closing siblings without losing summaries or tails', async () => {
+  const text = '{\n"a":[\n1\n], "b":[\n2\n], "c":3\n}';
+  const { view, lines, lineAt, summaries, button } = await renderJsonView(text);
+  for (const [index, line] of lines.entries()) assert.equal(line.dataset.line, String(index + 1));
+  await button('level', '1').click();
+  for (const [index, value] of [
+    [0, '{'],
+    [1, '"a":['],
+    [3, ' "b":['],
+    [5, ' "c":3'],
+    [6, '}'],
+  ] as const) {
+    assert.equal(lineAt(index).text(), value);
+  }
+  assert.equal(lineAt(0).dataset.folded, undefined);
+  assert.equal(
+    [2, 4].every((index) => lineAt(index).dataset.foldHidden === 'true'),
+    true,
+  );
+  assert.equal(lines.filter((line) => line.dataset.foldHidden !== 'true').length, 5);
+  for (const index of [1, 3]) {
+    assert.equal(lineAt(index).dataset.folded, 'true');
+    const visible = summaries(lineAt(index)).filter((item) => !item.hidden);
+    assert.equal(visible.length, 1);
+    assert.match(visible[0]?.dataset.summary ?? '', /1 (item|项)/);
+  }
+
+  await button('level', 'all').click();
+  assert.equal(view.text(), text);
+  assert.equal(
+    lines.some((line) => line.dataset.foldHidden === 'true' || line.dataset.folded === 'true'),
+    false,
+  );
+});
+
+test('JSON folding clips content after the opening bracket on the start line', async () => {
+  const text = '{\n"a":[1,\n2\n]\n}';
+  const { view, lines, lineAt, summaries, button } = await renderJsonView(text);
+  await button('level', '1').click();
+  assert.equal(lineAt(0).text(), '{');
+  assert.equal(lineAt(1).text(), '"a":[');
+  assert.equal(lineAt(2).dataset.foldHidden, 'true');
+  assert.equal(lineAt(3).dataset.foldHidden, 'true');
+  assert.equal(lineAt(4).text(), '}');
+  assert.equal(lines.filter((line) => line.dataset.foldHidden !== 'true').length, 3);
+  const summary = summaries(lineAt(1))[0];
+  assert(summary && !summary.hidden);
+  assert.match(summary.dataset.summary ?? '', /2 (items|项)/);
+
+  await button('level', 'all').click();
+  assert.equal(lineAt(1).text(), '"a":[1,');
+  assert.equal(view.text(), text);
+});
+
+test('JSON folding tracks outer and inner regions that start on the same line independently', async () => {
+  const text = '{"a":[\n1\n]}';
+  const { view, lines, lineAt, summaries, toggles, button } = await renderJsonView(text);
+  const rootLine = lineAt(0);
+  assert.equal(toggles(rootLine).length, 2);
+  const rootSummaries = summaries(rootLine);
+  assert.equal(rootSummaries.length, 2);
+  const rootSummary = rootSummaries.find((item) => (item.dataset.summary ?? '').includes('}'));
+  const arraySummary = rootSummaries.find((item) => (item.dataset.summary ?? '').includes(']'));
+  assert(rootSummary && arraySummary);
+  assert.match(rootSummary.dataset.summary ?? '', /1 (key|项)/);
+  assert.match(arraySummary.dataset.summary ?? '', /1 (item|项)/);
+  const collapseBtn = button('action', 'collapse');
+  const expandBtn = button('action', 'expand');
+
+  await button('level', '1').click();
+  assert.equal(rootLine.text(), '{"a":[');
+  assert.equal(lineAt(1).dataset.foldHidden, 'true');
+  assert.equal(lineAt(2).text(), '}');
+  assert.equal(arraySummary.hidden, false);
+  assert.equal(rootSummary.hidden, true);
+
+  await collapseBtn.click();
+  assert.equal(rootLine.text(), '{');
+  assert.equal(lineAt(1).dataset.foldHidden, 'true');
+  assert.equal(lineAt(2).dataset.foldHidden, 'true');
+  assert.equal(rootSummary.hidden, false);
+  assert.equal(arraySummary.hidden, true);
+  assert.equal(collapseBtn.disabled, true);
+  assert.equal(expandBtn.disabled, false);
+
+  await expandBtn.click();
+  assert.equal(rootLine.text(), '{"a":[');
+  assert.equal(lineAt(2).text(), '}');
+  assert.equal(arraySummary.hidden, false);
+  assert.equal(rootSummary.hidden, true);
+
+  await arraySummary.click();
+  assert.equal(
+    lines.some((line) => line.dataset.foldHidden === 'true' || line.dataset.folded === 'true'),
+    false,
+  );
+  assert.equal(arraySummary.hidden, true);
+  assert.equal(view.text(), text);
+});
+
 test('image blocks preview image data and URLs with remote load guard', async () => {
   const { element, pending } = await page();
   const parts = [

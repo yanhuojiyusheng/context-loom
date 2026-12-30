@@ -24,6 +24,9 @@
 - Session Detail's sticky request toolbar and diff jump bar are now opaque and seamlessly stacked, so scrolled message content no longer shows through them or peeks out through the gap between the two bars.
 - The Home usage breakdown chart now fits 30 days without a horizontal scrollbar at 1280px+ desktop widths, and the last date label no longer overlaps the preceding axis tick.
 - Applying a legacy context-edit draft without baseline metadata on a Pi-current Responses session now resolves the Pi-current baseline at apply time, keeping preview counts and forwarded requests consistent without reclassifying explicit latest-request or composite-anchor drafts.
+- JSON viewer's one-level fold/expand buttons (`−`/`+`) now operate only on currently visible nodes, never expand existing folded branches on `−` or collapse existing branches on `+`, preserve manual fold state across sibling branches, and keep disabled and ARIA states accurate in mixed fold states.
+- Multiline JSON folding now keeps nested regions that open on the same line foldable with matching summaries and counts, and preserves sibling properties or other trailing text on a folded closing line instead of hiding or duplicating it.
+- Folded JSON now clips only the folded region's columns on start and end rows, so sibling blocks or same-line content stay visible and level folding matches the configured depth.
 
 ## [0.2.1] - 2026-12-29
 

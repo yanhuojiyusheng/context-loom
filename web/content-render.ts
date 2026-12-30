@@ -55,7 +55,9 @@ function syncMountedJsonWrap(wrapped: boolean, sourceWrap: HTMLElement): void {
 
 export interface JsonFoldRegion {
   startLine: number;
+  startCol: number;
   endLine: number;
+  endCol: number;
   depth: number;
   kind: 'object' | 'array';
   count: number;
@@ -70,6 +72,7 @@ export function parseJsonFoldRegions(lines: string[]): JsonFoldRegion[] {
   type OpenBracket = {
     char: '{' | '[';
     line: number;
+    col: number;
     depth: number;
     commas: number;
     hasValue: boolean;
@@ -102,6 +105,7 @@ export function parseJsonFoldRegions(lines: string[]): JsonFoldRegion[] {
         stack.push({
           char: ch,
           line: lineIndex,
+          col: i,
           depth: stack.length + 1,
           commas: 0,
           hasValue: false,
@@ -115,7 +119,9 @@ export function parseJsonFoldRegions(lines: string[]): JsonFoldRegion[] {
           const closingText = `${ch}${line[i + 1] === ',' ? ',' : ''}`;
           rawRegions.push({
             startLine: open.line,
+            startCol: open.col,
             endLine: lineIndex,
+            endCol: i,
             depth: open.depth,
             kind: open.char === '{' ? 'object' : 'array',
             count: open.hasValue ? open.commas + 1 : 0,
@@ -136,12 +142,8 @@ export function parseJsonFoldRegions(lines: string[]): JsonFoldRegion[] {
     escaped = false;
   }
 
-  rawRegions.sort((a, b) => a.startLine - b.startLine || a.depth - b.depth);
-  const byStart = new Map<number, JsonFoldRegion>();
-  for (const region of rawRegions) {
-    if (!byStart.has(region.startLine)) byStart.set(region.startLine, region);
-  }
-  return [...byStart.values()];
+  rawRegions.sort((a, b) => a.startLine - b.startLine || a.startCol - b.startCol);
+  return rawRegions;
 }
 
 let restoringContentViews: ContentViews | undefined;
@@ -372,47 +374,161 @@ export function jsonView(
     /("(?:\\.|[^"\\])*")(?=\s*:)|("(?:\\.|[^"\\])*")|\b(true|false)\b|\b(null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}[\],:])/g;
   const lines = text.split('\n');
   const regions = parseJsonFoldRegions(lines);
-  const regionByStart = new Map<number, JsonFoldRegion>();
   let maxDepth = 0;
   for (const region of regions) {
-    regionByStart.set(region.startLine, region);
     if (region.depth > maxDepth) maxDepth = region.depth;
   }
-  const foldedStarts = new Set<number>(
-    (state.foldedLines ?? []).filter((lineIndex) => regionByStart.has(lineIndex)),
-  );
+  const regionsByStartLine = new Map<number, JsonFoldRegion[]>();
+  for (const region of regions) {
+    const list = regionsByStartLine.get(region.startLine);
+    if (list) list.push(region);
+    else regionsByStartLine.set(region.startLine, [region]);
+  }
+  // 每行最后一个（最内层）区域沿用原始行号作为持久化 key，兼容已有折叠状态；
+  // 同一行剩余的外层区域用 startCol 编码出独立 key。
+  const regionKeys = new Map<JsonFoldRegion, number>();
+  const regionByKey = new Map<number, JsonFoldRegion>();
+  for (const [lineIndex, lineRegions] of regionsByStartLine) {
+    const deepest = lineRegions[lineRegions.length - 1] as JsonFoldRegion;
+    for (const region of lineRegions) {
+      const key = region === deepest ? lineIndex : (lineIndex + 1) * 1_000_000 + region.startCol;
+      regionKeys.set(region, key);
+      regionByKey.set(key, region);
+    }
+  }
+  const foldedKeys = new Set<number>();
+  for (const value of state.foldedLines ?? []) {
+    if (regionByKey.has(value)) foldedKeys.add(value);
+  }
   const lineRows: HTMLElement[] = [];
-  const toggleByStart = new Map<number, HTMLButtonElement>();
+  type JsonLineSegment = {
+    el: HTMLElement;
+    start: number;
+    end: number;
+    text: string;
+    rendered: string;
+  };
+  const lineSegments: JsonLineSegment[][] = [];
+  const toggleByKey = new Map<number, HTMLButtonElement>();
+  const summaryByKey = new Map<number, HTMLButtonElement>();
   let updateLevelControls = () => {};
 
   const syncStateFoldedLines = () => {
-    state.foldedLines = foldedStarts.size > 0 ? [...foldedStarts].sort((a, b) => a - b) : undefined;
+    state.foldedLines = foldedKeys.size > 0 ? [...foldedKeys].sort((a, b) => a - b) : undefined;
+  };
+
+  const containsRegion = (outer: JsonFoldRegion, inner: JsonFoldRegion): boolean =>
+    outer !== inner &&
+    (outer.startLine < inner.startLine ||
+      (outer.startLine === inner.startLine && outer.startCol <= inner.startCol)) &&
+    (outer.endLine > inner.endLine ||
+      (outer.endLine === inner.endLine && outer.endCol >= inner.endCol));
+
+  const analyzeRegions = (): Array<{
+    region: JsonFoldRegion;
+    key: number;
+    folded: boolean;
+    visible: boolean;
+  }> => {
+    const states: Array<{
+      region: JsonFoldRegion;
+      key: number;
+      folded: boolean;
+      visible: boolean;
+    }> = [];
+    const stack: JsonFoldRegion[] = [];
+    let foldedAncestors = 0;
+    for (const region of regions) {
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1] as JsonFoldRegion;
+        if (containsRegion(top, region)) break;
+        stack.pop();
+        if (foldedKeys.has(regionKeys.get(top) as number)) foldedAncestors--;
+      }
+      const key = regionKeys.get(region) as number;
+      const folded = foldedKeys.has(key);
+      states.push({ region, key, folded, visible: foldedAncestors === 0 });
+      stack.push(region);
+      if (folded) foldedAncestors++;
+    }
+    return states;
   };
 
   const applyFoldState = () => {
-    let hiddenUntil = -1;
+    const states = analyzeRegions();
+    const stateByKey = new Map(states.map((entry) => [entry.key, entry]));
+    const fullyHidden = new Array<boolean>(lineRows.length).fill(false);
+    const clipStart = new Array<number>(lineRows.length).fill(0);
+    const clipEnd = lines.map((line) => line.length);
+    for (const entry of states) {
+      if (!entry.visible || !entry.folded) continue;
+      const { region } = entry;
+      for (let lineIndex = region.startLine + 1; lineIndex < region.endLine; lineIndex++) {
+        fullyHidden[lineIndex] = true;
+      }
+      clipEnd[region.startLine] = Math.min(
+        clipEnd[region.startLine] as number,
+        region.startCol + 1,
+      );
+      clipStart[region.endLine] = Math.max(
+        clipStart[region.endLine] as number,
+        region.endCol + region.closingText.length,
+      );
+    }
+
     for (let i = 0; i < lineRows.length; i++) {
       const row = lineRows[i] as HTMLElement;
-      const region = regionByStart.get(i);
-      if (i <= hiddenUntil) {
-        row.dataset.foldHidden = 'true';
-      } else {
-        delete row.dataset.foldHidden;
-      }
-      if (region) {
-        const isFolded = foldedStarts.has(i);
-        if (isFolded) {
-          row.dataset.folded = 'true';
-          if (region.endLine > hiddenUntil) hiddenUntil = region.endLine;
+      const lineRegions = regionsByStartLine.get(i) ?? [];
+      const hasVisibleSummary = lineRegions.some((region) => {
+        const entry = stateByKey.get(regionKeys.get(region) as number);
+        return entry?.visible === true && entry.folded;
+      });
+      const from = clipStart[i] as number;
+      const to = clipEnd[i] as number;
+      const clipped = from > 0 || to < (lines[i] as string).length;
+      const visibleSlice = from < to ? (lines[i] as string).slice(from, to) : '';
+      const rowHidden =
+        fullyHidden[i] || (clipped && !hasVisibleSummary && visibleSlice.trim() === '');
+      if (rowHidden) row.dataset.foldHidden = 'true';
+      else delete row.dataset.foldHidden;
+      for (const segment of lineSegments[i] ?? []) {
+        let nextText: string;
+        if (rowHidden) {
+          // 保留隐藏行的原始文本，CSS 只负责隐藏整行，便于按文本定位/复制回退。
+          nextText = segment.text;
         } else {
-          delete row.dataset.folded;
+          const start = Math.max(segment.start, from);
+          const end = Math.min(segment.end, to);
+          nextText =
+            end > start ? segment.text.slice(start - segment.start, end - segment.start) : '';
         }
-        const toggle = toggleByStart.get(i);
-        if (toggle) {
-          toggle.setAttribute('aria-expanded', String(!isFolded));
-          toggle.title = isFolded ? t('展开', 'Expand') : t('折叠', 'Collapse');
-          toggle.setAttribute('aria-label', toggle.title);
+        if (segment.rendered !== nextText) {
+          segment.el.textContent = nextText;
+          segment.rendered = nextText;
         }
+      }
+      if (lineRegions.some((region) => foldedKeys.has(regionKeys.get(region) as number))) {
+        row.dataset.folded = 'true';
+      } else {
+        delete row.dataset.folded;
+      }
+    }
+
+    for (const entry of states) {
+      const toggle = toggleByKey.get(entry.key);
+      if (toggle) {
+        toggle.disabled = !entry.visible;
+        toggle.hidden = !entry.visible;
+        toggle.style.display = entry.visible ? 'inline-flex' : 'none';
+        toggle.setAttribute('aria-expanded', String(!entry.folded));
+        toggle.title = entry.folded ? t('展开', 'Expand') : t('折叠', 'Collapse');
+        toggle.setAttribute('aria-label', toggle.title);
+      }
+      const summary = summaryByKey.get(entry.key);
+      if (summary) {
+        const show = entry.visible && entry.folded;
+        summary.hidden = !show;
+        summary.style.display = show ? 'inline-flex' : 'none';
       }
     }
     syncStateFoldedLines();
@@ -421,12 +537,18 @@ export function jsonView(
 
   const setExpandLevel = (level: number) => {
     const clamped = Math.max(0, Math.min(maxDepth, level));
-    foldedStarts.clear();
+    foldedKeys.clear();
     for (const region of regions) {
-      if (region.depth > clamped) foldedStarts.add(region.startLine);
+      if (region.depth > clamped) foldedKeys.add(regionKeys.get(region) as number);
     }
     applyFoldState();
   };
+
+  // 一步折叠/展开只看当前可见节点，并保留其他分支的手工折叠状态。
+  const visibleFoldRegions = (): Array<{ region: JsonFoldRegion; folded: boolean }> =>
+    analyzeRegions()
+      .filter((entry) => entry.visible)
+      .map((entry) => ({ region: entry.region, folded: entry.folded }));
 
   if (regions.length > 0) {
     const levelGroup = node('div', undefined, 'json-level-controls');
@@ -439,13 +561,13 @@ export function jsonView(
     collapseBtn.setAttribute('aria-label', t('收起一级', 'Collapse one level'));
     collapseBtn.title = t('收起一级', 'Collapse one level');
     collapseBtn.addEventListener('click', () => {
-      let deepestExpanded = 0;
-      for (const region of regions) {
-        if (!foldedStarts.has(region.startLine) && region.depth > deepestExpanded) {
-          deepestExpanded = region.depth;
-        }
+      const expanded = visibleFoldRegions().filter((entry) => !entry.folded);
+      if (expanded.length === 0) return;
+      const deepestExpanded = Math.max(...expanded.map((entry) => entry.region.depth));
+      for (const { region } of expanded) {
+        if (region.depth === deepestExpanded) foldedKeys.add(regionKeys.get(region) as number);
       }
-      setExpandLevel(Math.max(0, deepestExpanded - 1));
+      applyFoldState();
     });
     levelGroup.append(collapseBtn);
 
@@ -483,38 +605,42 @@ export function jsonView(
     expandBtn.setAttribute('aria-label', t('展开一级', 'Expand one level'));
     expandBtn.title = t('展开一级', 'Expand one level');
     expandBtn.addEventListener('click', () => {
-      let shallowestFolded = maxDepth + 1;
-      for (const region of regions) {
-        if (foldedStarts.has(region.startLine) && region.depth < shallowestFolded) {
-          shallowestFolded = region.depth;
-        }
+      const foldedVisible = visibleFoldRegions().filter((entry) => entry.folded);
+      if (foldedVisible.length === 0) return;
+      const shallowestFolded = Math.min(...foldedVisible.map((entry) => entry.region.depth));
+      for (const { region } of foldedVisible) {
+        if (region.depth === shallowestFolded) foldedKeys.delete(regionKeys.get(region) as number);
       }
-      if (shallowestFolded <= maxDepth) setExpandLevel(shallowestFolded);
+      applyFoldState();
     });
     levelGroup.append(expandBtn);
 
     toolbar.append(levelGroup, actions);
 
-    const detectUniformLevel = (): number | undefined => {
-      if (foldedStarts.size === 0) return maxDepth;
-      if (foldedStarts.size === regions.length) return 0;
+    updateLevelControls = () => {
+      const visible = visibleFoldRegions();
       let maxExpanded = 0;
       let minFolded = maxDepth + 1;
-      for (const region of regions) {
-        if (foldedStarts.has(region.startLine)) {
+      let expandedCount = 0;
+      let foldedCount = 0;
+      for (const { region, folded } of visible) {
+        if (folded) {
+          foldedCount++;
           if (region.depth < minFolded) minFolded = region.depth;
-        } else if (region.depth > maxExpanded) {
-          maxExpanded = region.depth;
+        } else {
+          expandedCount++;
+          if (region.depth > maxExpanded) maxExpanded = region.depth;
         }
       }
-      return maxExpanded < minFolded ? maxExpanded : undefined;
-    };
-
-    updateLevelControls = () => {
-      const uniform = detectUniformLevel();
-      const allFolded = foldedStarts.size === regions.length;
-      const allExpanded = foldedStarts.size === 0;
-      collapseBtn.disabled = allFolded;
+      const allExpanded = foldedCount === 0;
+      const uniform = allExpanded
+        ? maxExpanded
+        : expandedCount === 0
+          ? 0
+          : maxExpanded < minFolded
+            ? maxExpanded
+            : undefined;
+      collapseBtn.disabled = expandedCount === 0;
       expandBtn.disabled = allExpanded;
       for (const { level, button: btn } of presetButtons) {
         btn.setAttribute('aria-pressed', String(uniform === level));
@@ -537,28 +663,38 @@ export function jsonView(
   for (const [index, line] of lines.entries()) {
     const row = node('span', undefined, 'json-line');
     row.dataset.line = String(index + 1);
-    const region = regionByStart.get(index);
-    if (region) {
+    const lineRegions = regionsByStartLine.get(index) ?? [];
+    if (lineRegions.length > 0) {
       row.dataset.foldable = 'true';
-      row.dataset.depth = String(region.depth);
-      const toggle = node('button', undefined, 'json-fold-toggle');
-      toggle.type = 'button';
-      toggle.setAttribute('aria-expanded', 'true');
-      toggle.title = t('折叠', 'Collapse');
-      toggle.setAttribute('aria-label', toggle.title);
-      toggle.addEventListener('click', (event) => {
-        event?.stopPropagation?.();
-        if (foldedStarts.has(index)) foldedStarts.delete(index);
-        else foldedStarts.add(index);
-        applyFoldState();
-      });
-      toggle.addEventListener('dblclick', (event) => event?.stopPropagation?.());
-      toggleByStart.set(index, toggle);
-      row.append(toggle);
+      row.dataset.depth = String(Math.max(...lineRegions.map((region) => region.depth)));
+      for (const region of lineRegions) {
+        const key = regionKeys.get(region) as number;
+        const toggle = node('button', undefined, 'json-fold-toggle');
+        toggle.type = 'button';
+        toggle.dataset.depth = String(region.depth);
+        toggle.setAttribute('aria-expanded', 'true');
+        toggle.title = t('折叠', 'Collapse');
+        toggle.setAttribute('aria-label', toggle.title);
+        toggle.addEventListener('click', (event) => {
+          event?.stopPropagation?.();
+          if (foldedKeys.has(key)) foldedKeys.delete(key);
+          else foldedKeys.add(key);
+          applyFoldState();
+        });
+        toggle.addEventListener('dblclick', (event) => event?.stopPropagation?.());
+        toggleByKey.set(key, toggle);
+        row.append(toggle);
+      }
     }
+    const segments: JsonLineSegment[] = [];
+    const appendSegment = (text: string, start: number, className?: string) => {
+      const element = node('span', text, className);
+      segments.push({ el: element, start, end: start + text.length, text, rendered: text });
+      row.append(element);
+    };
     let offset = 0;
     for (const match of line.matchAll(token)) {
-      if (match.index > offset) row.append(node('span', line.slice(offset, match.index)));
+      if (match.index > offset) appendSegment(line.slice(offset, match.index), offset);
       const className =
         match[1] !== undefined
           ? 'json-key'
@@ -571,13 +707,16 @@ export function jsonView(
                 : match[5] !== undefined
                   ? 'json-number'
                   : 'json-punctuation';
-      row.append(node('span', match[0], className));
+      appendSegment(match[0], match.index, className);
       offset = match.index + match[0].length;
     }
-    if (offset < line.length) row.append(node('span', line.slice(offset)));
-    if (region) {
+    if (offset < line.length) appendSegment(line.slice(offset), offset);
+    lineSegments[index] = segments;
+    for (const region of lineRegions) {
+      const key = regionKeys.get(region) as number;
       const summary = node('button', undefined, 'json-fold-summary');
       summary.type = 'button';
+      summary.dataset.depth = String(region.depth);
       const unitLabel =
         region.kind === 'object'
           ? region.count === 1
@@ -595,10 +734,11 @@ export function jsonView(
       summary.setAttribute('aria-label', `${label} (${summary.title})`);
       summary.addEventListener('click', (event) => {
         event?.stopPropagation?.();
-        foldedStarts.delete(index);
+        foldedKeys.delete(key);
         applyFoldState();
       });
       summary.addEventListener('dblclick', (event) => event?.stopPropagation?.());
+      summaryByKey.set(key, summary);
       row.append(summary);
     }
     lineRows.push(row);
