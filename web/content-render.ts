@@ -18,6 +18,132 @@ export const groupCovers = new WeakMap<HTMLElement, (key: string) => boolean>();
 export const groupPopulate = new WeakMap<HTMLElement, () => void>();
 export const groupStateKeys = new WeakMap<HTMLElement, string>();
 
+const jsonWrapStorageKey = 'loom-json-wrap';
+let fallbackJsonWrap: boolean | undefined;
+const jsonWrapAppliers = new WeakMap<HTMLElement, (wrapped: boolean) => void>();
+
+export function getPreferredJsonWrap(): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(jsonWrapStorageKey);
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+    }
+  } catch {
+    // 私密模式等环境可能禁止读取 localStorage，退回内存偏好。
+  }
+  return fallbackJsonWrap ?? false;
+}
+
+export function setPreferredJsonWrap(wrapped: boolean): void {
+  fallbackJsonWrap = wrapped;
+  try {
+    if (typeof localStorage !== 'undefined')
+      localStorage.setItem(jsonWrapStorageKey, String(wrapped));
+  } catch {
+    // 私密模式等环境可能禁止写入 localStorage，仅当前页生效即可。
+  }
+}
+
+function syncMountedJsonWrap(wrapped: boolean, sourceWrap: HTMLElement): void {
+  const root = document.getElementById('content');
+  if (!root) return;
+  for (const item of collectElements(root, (nodeItem) => nodeItem.className === 'json-view-wrap')) {
+    if (item !== sourceWrap) jsonWrapAppliers.get(item)?.(wrapped);
+  }
+}
+
+export interface JsonFoldRegion {
+  startLine: number;
+  endLine: number;
+  depth: number;
+  kind: 'object' | 'array';
+  count: number;
+  closingText: string;
+}
+
+/**
+ * 扫描已排版 JSON 的多行 `{ ... }` / `[ ... ]` 区域及其 1-based 嵌套层级。
+ * 仅对跨行块生成折叠区，单行对象/数组保持原样不折叠。
+ */
+export function parseJsonFoldRegions(lines: string[]): JsonFoldRegion[] {
+  type OpenBracket = {
+    char: '{' | '[';
+    line: number;
+    depth: number;
+    commas: number;
+    hasValue: boolean;
+  };
+  const stack: OpenBracket[] = [];
+  const rawRegions: JsonFoldRegion[] = [];
+  let inString = false;
+  let escaped = false;
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex] ?? '';
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i] as string;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        const top = stack[stack.length - 1];
+        if (top) top.hasValue = true;
+        inString = true;
+        continue;
+      }
+      if (ch === ' ' || ch === '\t' || ch === '\r') continue;
+      if (ch === '{' || ch === '[') {
+        const top = stack[stack.length - 1];
+        if (top) top.hasValue = true;
+        stack.push({
+          char: ch,
+          line: lineIndex,
+          depth: stack.length + 1,
+          commas: 0,
+          hasValue: false,
+        });
+        continue;
+      }
+      if (ch === '}' || ch === ']') {
+        const open = stack.pop();
+        if (!open) continue;
+        if (lineIndex > open.line) {
+          const closingText = `${ch}${line[i + 1] === ',' ? ',' : ''}`;
+          rawRegions.push({
+            startLine: open.line,
+            endLine: lineIndex,
+            depth: open.depth,
+            kind: open.char === '{' ? 'object' : 'array',
+            count: open.hasValue ? open.commas + 1 : 0,
+            closingText,
+          });
+        }
+        continue;
+      }
+      if (ch === ',') {
+        const top = stack[stack.length - 1];
+        if (top) top.commas++;
+        continue;
+      }
+      const top = stack[stack.length - 1];
+      if (top) top.hasValue = true;
+    }
+    inString = false;
+    escaped = false;
+  }
+
+  rawRegions.sort((a, b) => a.startLine - b.startLine || a.depth - b.depth);
+  const byStart = new Map<number, JsonFoldRegion>();
+  for (const region of rawRegions) {
+    if (!byStart.has(region.startLine)) byStart.set(region.startLine, region);
+  }
+  return [...byStart.values()];
+}
+
 let restoringContentViews: ContentViews | undefined;
 
 // 长列表分批插入：每帧只做几毫秒，输入和点击不会排在一整次同步渲染后面。新一轮渲染开始后
@@ -157,7 +283,7 @@ export function appendBatched(target: HTMLElement, items: HTMLElement[], generat
 export function dump(title: string, value: unknown, lazy = true): HTMLDetailsElement {
   const box = node('details');
   box.append(node('summary', title));
-  const state: JsonWrapState = { wrapped: false };
+  const state: JsonWrapState = { wrapped: getPreferredJsonWrap() };
   let populated = false;
   const populate = () => {
     if (populated) return;
@@ -170,9 +296,13 @@ export function dump(title: string, value: unknown, lazy = true): HTMLDetailsEle
   };
   contentViewControls.set(box, {
     key: `dump:${title}`,
-    read: () => ({ wrapped: state.wrapped }),
+    read: () => ({
+      wrapped: state.wrapped,
+      ...(state.foldedLines?.length ? { foldedLines: [...state.foldedLines] } : {}),
+    }),
     restore: (view) => {
-      state.wrapped = view.wrapped ?? false;
+      state.wrapped = getPreferredJsonWrap();
+      state.foldedLines = view.foldedLines?.length ? [...view.foldedLines] : undefined;
       if (view.open) {
         box.replaceChildren(box.children[0] as HTMLElement);
         populated = false;
@@ -203,40 +333,229 @@ export function jsonText(text: string, pretty = false): string | undefined {
   }
 }
 
-export function jsonView(text: string, state: JsonWrapState = { wrapped: false }): HTMLElement {
+export function jsonView(
+  text: string,
+  state: JsonWrapState = { wrapped: getPreferredJsonWrap() },
+): HTMLElement {
   const wrap = node('div', undefined, 'json-view-wrap');
   const pre = node('pre', undefined, 'json-view');
-  pre.dataset.wrap = String(state.wrapped);
   const button = node('button', undefined, 'json-wrap');
   button.type = 'button';
   button.setAttribute('aria-label', t('自动换行', 'Word wrap'));
-  button.setAttribute('aria-pressed', String(state.wrapped));
-  button.title = state.wrapped
-    ? t('取消自动换行', 'Disable word wrap')
-    : t('自动换行', 'Word wrap');
+  const applyWrap = (wrapped: boolean) => {
+    state.wrapped = wrapped;
+    pre.dataset.wrap = String(wrapped);
+    button.setAttribute('aria-pressed', String(wrapped));
+    button.title = wrapped ? t('取消自动换行', 'Disable word wrap') : t('自动换行', 'Word wrap');
+  };
+  applyWrap(state.wrapped);
+  jsonWrapAppliers.set(wrap, applyWrap);
   button.addEventListener('click', () => {
-    state.wrapped = !state.wrapped;
-    pre.dataset.wrap = String(state.wrapped);
-    button.setAttribute('aria-pressed', String(state.wrapped));
-    button.title = state.wrapped
-      ? t('取消自动换行', 'Disable word wrap')
-      : t('自动换行', 'Word wrap');
+    const next = !state.wrapped;
+    setPreferredJsonWrap(next);
+    applyWrap(next);
+    syncMountedJsonWrap(next, wrap);
   });
   button.addEventListener('dblclick', (event) => event.stopPropagation());
   const copy = createCopyButton(() => text, t('复制 JSON', 'Copy JSON'));
   const toolbar = node('div', undefined, 'json-toolbar');
-  toolbar.append(button, copy);
+  toolbar.addEventListener('dblclick', (event) => event.stopPropagation());
+  const actions = node('div', undefined, 'json-toolbar-actions');
+  actions.append(button, copy);
   wrap.append(toolbar, pre);
   if (text.length > jsonHighlightLimit) {
+    toolbar.append(actions);
     pre.textContent = text;
     return wrap;
   }
   const token =
     /("(?:\\.|[^"\\])*")(?=\s*:)|("(?:\\.|[^"\\])*")|\b(true|false)\b|\b(null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}[\],:])/g;
   const lines = text.split('\n');
+  const regions = parseJsonFoldRegions(lines);
+  const regionByStart = new Map<number, JsonFoldRegion>();
+  let maxDepth = 0;
+  for (const region of regions) {
+    regionByStart.set(region.startLine, region);
+    if (region.depth > maxDepth) maxDepth = region.depth;
+  }
+  const foldedStarts = new Set<number>(
+    (state.foldedLines ?? []).filter((lineIndex) => regionByStart.has(lineIndex)),
+  );
+  const lineRows: HTMLElement[] = [];
+  const toggleByStart = new Map<number, HTMLButtonElement>();
+  let updateLevelControls = () => {};
+
+  const syncStateFoldedLines = () => {
+    state.foldedLines = foldedStarts.size > 0 ? [...foldedStarts].sort((a, b) => a - b) : undefined;
+  };
+
+  const applyFoldState = () => {
+    let hiddenUntil = -1;
+    for (let i = 0; i < lineRows.length; i++) {
+      const row = lineRows[i] as HTMLElement;
+      const region = regionByStart.get(i);
+      if (i <= hiddenUntil) {
+        row.dataset.foldHidden = 'true';
+      } else {
+        delete row.dataset.foldHidden;
+      }
+      if (region) {
+        const isFolded = foldedStarts.has(i);
+        if (isFolded) {
+          row.dataset.folded = 'true';
+          if (region.endLine > hiddenUntil) hiddenUntil = region.endLine;
+        } else {
+          delete row.dataset.folded;
+        }
+        const toggle = toggleByStart.get(i);
+        if (toggle) {
+          toggle.setAttribute('aria-expanded', String(!isFolded));
+          toggle.title = isFolded ? t('展开', 'Expand') : t('折叠', 'Collapse');
+          toggle.setAttribute('aria-label', toggle.title);
+        }
+      }
+    }
+    syncStateFoldedLines();
+    updateLevelControls();
+  };
+
+  const setExpandLevel = (level: number) => {
+    const clamped = Math.max(0, Math.min(maxDepth, level));
+    foldedStarts.clear();
+    for (const region of regions) {
+      if (region.depth > clamped) foldedStarts.add(region.startLine);
+    }
+    applyFoldState();
+  };
+
+  if (regions.length > 0) {
+    const levelGroup = node('div', undefined, 'json-level-controls');
+    levelGroup.setAttribute('role', 'group');
+    levelGroup.setAttribute('aria-label', t('按级别缩放 JSON', 'Fold JSON by level'));
+    const collapseBtn = node('button', undefined, 'json-level-btn json-level-step');
+    collapseBtn.type = 'button';
+    collapseBtn.dataset.action = 'collapse';
+    collapseBtn.dataset.label = '−';
+    collapseBtn.setAttribute('aria-label', t('收起一级', 'Collapse one level'));
+    collapseBtn.title = t('收起一级', 'Collapse one level');
+    collapseBtn.addEventListener('click', () => {
+      let deepestExpanded = 0;
+      for (const region of regions) {
+        if (!foldedStarts.has(region.startLine) && region.depth > deepestExpanded) {
+          deepestExpanded = region.depth;
+        }
+      }
+      setExpandLevel(Math.max(0, deepestExpanded - 1));
+    });
+    levelGroup.append(collapseBtn);
+
+    const presetButtons: Array<{ level: number; button: HTMLButtonElement }> = [];
+    const maxPreset = Math.min(3, maxDepth - 1);
+    for (let level = 1; level <= maxPreset; level++) {
+      const btn = node('button', undefined, 'json-level-btn');
+      btn.type = 'button';
+      btn.dataset.level = String(level);
+      btn.dataset.label = String(level);
+      btn.title = t(`展开到第 ${level} 级`, `Expand to level ${level}`);
+      btn.setAttribute('aria-label', btn.title);
+      btn.addEventListener('click', () => setExpandLevel(level));
+      presetButtons.push({ level, button: btn });
+      levelGroup.append(btn);
+    }
+
+    const currentBadge = node('span', undefined, 'json-level-current');
+    currentBadge.hidden = true;
+    levelGroup.append(currentBadge);
+
+    const allBtn = node('button', undefined, 'json-level-btn json-level-all');
+    allBtn.type = 'button';
+    allBtn.dataset.level = 'all';
+    allBtn.dataset.label = t('全部', 'All');
+    allBtn.title = t('展开全部层级', 'Expand all levels');
+    allBtn.setAttribute('aria-label', allBtn.title);
+    allBtn.addEventListener('click', () => setExpandLevel(maxDepth));
+    levelGroup.append(allBtn);
+
+    const expandBtn = node('button', undefined, 'json-level-btn json-level-step');
+    expandBtn.type = 'button';
+    expandBtn.dataset.action = 'expand';
+    expandBtn.dataset.label = '+';
+    expandBtn.setAttribute('aria-label', t('展开一级', 'Expand one level'));
+    expandBtn.title = t('展开一级', 'Expand one level');
+    expandBtn.addEventListener('click', () => {
+      let shallowestFolded = maxDepth + 1;
+      for (const region of regions) {
+        if (foldedStarts.has(region.startLine) && region.depth < shallowestFolded) {
+          shallowestFolded = region.depth;
+        }
+      }
+      if (shallowestFolded <= maxDepth) setExpandLevel(shallowestFolded);
+    });
+    levelGroup.append(expandBtn);
+
+    toolbar.append(levelGroup, actions);
+
+    const detectUniformLevel = (): number | undefined => {
+      if (foldedStarts.size === 0) return maxDepth;
+      if (foldedStarts.size === regions.length) return 0;
+      let maxExpanded = 0;
+      let minFolded = maxDepth + 1;
+      for (const region of regions) {
+        if (foldedStarts.has(region.startLine)) {
+          if (region.depth < minFolded) minFolded = region.depth;
+        } else if (region.depth > maxExpanded) {
+          maxExpanded = region.depth;
+        }
+      }
+      return maxExpanded < minFolded ? maxExpanded : undefined;
+    };
+
+    updateLevelControls = () => {
+      const uniform = detectUniformLevel();
+      const allFolded = foldedStarts.size === regions.length;
+      const allExpanded = foldedStarts.size === 0;
+      collapseBtn.disabled = allFolded;
+      expandBtn.disabled = allExpanded;
+      for (const { level, button: btn } of presetButtons) {
+        btn.setAttribute('aria-pressed', String(uniform === level));
+      }
+      allBtn.setAttribute('aria-pressed', String(allExpanded));
+      if (uniform !== undefined && (uniform === 0 || (uniform > maxPreset && uniform < maxDepth))) {
+        const badgeLabel = uniform === 0 ? t('已收起', 'Folded') : `L${uniform}/${maxDepth}`;
+        currentBadge.dataset.label = badgeLabel;
+        currentBadge.setAttribute('aria-label', badgeLabel);
+        currentBadge.hidden = false;
+      } else {
+        delete currentBadge.dataset.label;
+        currentBadge.hidden = true;
+      }
+    };
+  } else {
+    toolbar.append(actions);
+  }
+
   for (const [index, line] of lines.entries()) {
     const row = node('span', undefined, 'json-line');
     row.dataset.line = String(index + 1);
+    const region = regionByStart.get(index);
+    if (region) {
+      row.dataset.foldable = 'true';
+      row.dataset.depth = String(region.depth);
+      const toggle = node('button', undefined, 'json-fold-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', 'true');
+      toggle.title = t('折叠', 'Collapse');
+      toggle.setAttribute('aria-label', toggle.title);
+      toggle.addEventListener('click', (event) => {
+        event?.stopPropagation?.();
+        if (foldedStarts.has(index)) foldedStarts.delete(index);
+        else foldedStarts.add(index);
+        applyFoldState();
+      });
+      toggle.addEventListener('dblclick', (event) => event?.stopPropagation?.());
+      toggleByStart.set(index, toggle);
+      row.append(toggle);
+    }
     let offset = 0;
     for (const match of line.matchAll(token)) {
       if (match.index > offset) row.append(node('span', line.slice(offset, match.index)));
@@ -256,10 +575,38 @@ export function jsonView(text: string, state: JsonWrapState = { wrapped: false }
       offset = match.index + match[0].length;
     }
     if (offset < line.length) row.append(node('span', line.slice(offset)));
+    if (region) {
+      const summary = node('button', undefined, 'json-fold-summary');
+      summary.type = 'button';
+      const unitLabel =
+        region.kind === 'object'
+          ? region.count === 1
+            ? 'key'
+            : 'keys'
+          : region.count === 1
+            ? 'item'
+            : 'items';
+      const label = t(
+        `… ${region.count} 项 ${region.closingText}`,
+        `… ${region.count} ${unitLabel} ${region.closingText}`,
+      );
+      summary.dataset.summary = label;
+      summary.title = t('点击展开', 'Click to expand');
+      summary.setAttribute('aria-label', `${label} (${summary.title})`);
+      summary.addEventListener('click', (event) => {
+        event?.stopPropagation?.();
+        foldedStarts.delete(index);
+        applyFoldState();
+      });
+      summary.addEventListener('dblclick', (event) => event?.stopPropagation?.());
+      row.append(summary);
+    }
+    lineRows.push(row);
     pre.append(row);
     // 纯展示用的换行：复制时仍是完整 JSON，但不会占一个可见行。
     if (index < lines.length - 1) pre.append(node('span', '\n', 'json-eol'));
   }
+  if (regions.length > 0) applyFoldState();
   return wrap;
 }
 

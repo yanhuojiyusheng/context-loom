@@ -4268,7 +4268,8 @@ test('explicitly choosing another request does not inherit unrelated block views
   assert.equal(block.dataset.view, 'rendered');
   assert.equal(
     descendants([block]).find((item) => item.className === 'json-view')?.dataset.wrap,
-    'false',
+    'true',
+    'word wrap preference is remembered across requests',
   );
   assert.match(block.text(), /first/);
 });

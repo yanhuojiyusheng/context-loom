@@ -3393,7 +3393,83 @@ details pre {
   position: relative;
   background: var(--json-bg);
 }
-.json-toolbar,
+.json-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--json-gutter-line);
+  background: var(--surface-2);
+}
+.json-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.json-level-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+}
+.json-level-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  min-height: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.json-level-btn::before,
+.json-level-current::before {
+  content: attr(data-label);
+}
+.json-level-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.json-level-btn[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.json-level-step {
+  padding: 0 5px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.json-level-current {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--shadow-sm);
+}
+.json-level-current[hidden] {
+  display: none;
+}
 .code-toolbar {
   position: absolute;
   top: 6px;
@@ -3405,8 +3481,6 @@ details pre {
   opacity: 0.45;
   transition: opacity var(--dur-fast) var(--ease);
 }
-.json-view-wrap:hover .json-toolbar,
-.json-view-wrap:focus-within .json-toolbar,
 .code-block-wrap:hover .code-toolbar,
 .code-block-wrap:focus-within .code-toolbar {
   opacity: 1;
@@ -3481,13 +3555,15 @@ details pre {
 .json-view {
   padding: 8px 16px 16px 0;
   background: transparent;
-  counter-reset: json-line;
 }
 .json-line {
   position: relative;
   display: block;
   min-height: 1.75em;
-  padding-left: 4.4em;
+  padding-left: 5em;
+}
+.json-line[data-fold-hidden="true"] {
+  display: none;
 }
 .json-line::before {
   position: absolute;
@@ -3499,9 +3575,72 @@ details pre {
   border-right: 1px solid var(--json-gutter-line);
   color: var(--faint);
   text-align: right;
-  counter-increment: json-line;
-  content: counter(json-line);
+  content: attr(data-line);
   user-select: none;
+}
+.json-fold-toggle {
+  position: absolute;
+  top: 0.12em;
+  left: 3.35em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.35em;
+  height: 1.5em;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--faint);
+  font-size: 0.9em;
+  line-height: 1;
+  opacity: 0.6;
+  user-select: none;
+}
+.json-fold-toggle::before {
+  content: "▾";
+}
+.json-line:hover > .json-fold-toggle,
+.json-fold-toggle:hover,
+.json-fold-toggle:focus-visible {
+  opacity: 1;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.json-line[data-folded="true"] > .json-fold-toggle {
+  opacity: 1;
+  color: var(--accent);
+}
+.json-line[data-folded="true"] > .json-fold-toggle::before {
+  content: "▸";
+}
+.json-fold-summary {
+  display: none;
+  align-items: center;
+  margin-left: 6px;
+  padding: 0 6px;
+  min-height: 0;
+  height: 1.45em;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  line-height: 1.3;
+  vertical-align: baseline;
+  user-select: none;
+}
+.json-fold-summary::before {
+  content: attr(data-summary);
+}
+.json-fold-summary:hover {
+  background: var(--accent-tint);
+  border-color: var(--accent-line-strong);
+}
+.json-line[data-folded="true"] > .json-fold-summary {
+  display: inline-flex;
 }
 .json-line:hover {
   background: var(--json-line-hover);
@@ -4564,6 +4703,7 @@ p.request-metadata {
   .session-toolbar,
   .session-pagination,
   .json-toolbar,
+  .json-fold-toggle,
   .code-toolbar,
   .back-to-top,
   .toast-region {

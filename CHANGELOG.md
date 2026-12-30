@@ -4,10 +4,12 @@
 
 ### Added
 
+- JSON viewer now supports level-based folding/expanding (`−`, quick level buttons `1`/`2`/`3`, `All`, `+`) plus per-line gutter fold toggles and clickable collapsed summary chips (`… N items }`), preserving original line numbers and clean JSON copy-paste.
 - Writer worker jobs taking 5 seconds or longer now emit a structured `slow_storage_job` diagnostic in `recording.jsonl` (method, priority, elapsed time, and outcome) and render in `loom logs`, making it straightforward to pinpoint which task blocked the storage writer during a write timeout.
 
 ### Changed
 
+- JSON viewer's word-wrap toggle now persists its state in `localStorage` (`loom-json-wrap`) and syncs across JSON blocks, requests, and page reloads.
 - Pi extension offline spool retry/cleanup failures (such as `Replay confirmation timed out`) are now written as structured `replay_pass_failed` events to the diagnostic log (`loom logs --source replay`) instead of printing `[context-loom] Offline spool ...` lines to Pi's terminal UI.
 - Visual polish across the web UI: Home session titles use a lighter weight so the table reads less heavy, dark-theme context token map tiles are brighter with subtle category outlines, Request Usage cards drop the trailing colon from their labels (plain text and screen readers still read "Input Tokens: 100"), and stray font sizes, corner radii, and transition timings now follow the shared design tokens.
 

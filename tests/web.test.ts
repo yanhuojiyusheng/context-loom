@@ -104,6 +104,7 @@ async function page(
   readFirstUser?: () => string | null,
   comparison?: () => Promise<Response> | Response,
   extraFetch?: (path: string) => Promise<Response> | Response | undefined,
+  storage?: Map<string, string>,
 ) {
   let refresh: (() => void) | undefined;
   let listLoaded = false;
@@ -125,6 +126,19 @@ async function page(
     AbortSignal,
     location: { search: '?session=session' },
     URLSearchParams,
+    ...(storage
+      ? {
+          localStorage: {
+            getItem: (key: string) => storage.get(key) ?? null,
+            setItem: (key: string, value: string) => {
+              storage.set(key, String(value));
+            },
+            removeItem: (key: string) => {
+              storage.delete(key);
+            },
+          },
+        }
+      : {}),
     document: {
       getElementById: element,
       createElement: (tag: string) => Object.assign(new Element(), { tagName: tag }),
@@ -929,6 +943,147 @@ test('JSON blocks toggle automatic wrapping without leaving the rendered view', 
   assert.equal(view.dataset.wrap, 'false');
   assert.equal(
     descendants(bodies[1] as Element).some((item) => item.className === 'json-wrap'),
+    false,
+  );
+});
+
+test('JSON blocks remember word wrap across blocks and page reloads via localStorage', async () => {
+  const storage = new Map<string, string>();
+  const firstPage = await page('B', undefined, undefined, undefined, undefined, storage);
+  firstPage.pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'user', content: '{"first":1}' },
+          { role: 'assistant', content: '{"second":2}' },
+        ],
+      },
+    }),
+  );
+  await settle();
+  for (const box of descendants(firstPage.element('content')).filter(
+    (item) => item.tagName === 'details',
+  )) {
+    openBlock(box);
+  }
+  const views1 = descendants(firstPage.element('content')).filter(
+    (item) => item.className === 'json-view',
+  );
+  const buttons1 = descendants(firstPage.element('content')).filter(
+    (item) => item.className === 'json-wrap',
+  );
+  assert.equal(views1.length, 2);
+  assert.equal(buttons1.length, 2);
+  assert.equal(views1[0]?.dataset.wrap, 'false');
+  assert.equal(views1[1]?.dataset.wrap, 'false');
+  await buttons1[0]?.click();
+  assert.equal(storage.get('loom-json-wrap'), 'true');
+  assert.equal(views1[0]?.dataset.wrap, 'true');
+  assert.equal(views1[1]?.dataset.wrap, 'true', 'other mounted JSON blocks sync immediately');
+  assert.equal(buttons1[1]?.attributes['aria-pressed'], 'true');
+
+  // Reloading the page with the persisted localStorage starts wrapped automatically.
+  const secondPage = await page('B', undefined, undefined, undefined, undefined, storage);
+  secondPage.pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [{ role: 'user', content: '{"reloaded":true}' }],
+      },
+    }),
+  );
+  await settle();
+  const reloadedView = descendants(secondPage.element('content')).find(
+    (item) => item.className === 'json-view',
+  );
+  const reloadedBtn = descendants(secondPage.element('content')).find(
+    (item) => item.className === 'json-wrap',
+  );
+  assert.equal(reloadedView?.dataset.wrap, 'true');
+  assert.equal(reloadedBtn?.attributes['aria-pressed'], 'true');
+  await reloadedBtn?.click();
+  assert.equal(storage.get('loom-json-wrap'), 'false');
+  assert.equal(reloadedView?.dataset.wrap, 'false');
+});
+
+test('JSON blocks support folding and expanding by nesting level and individual nodes', async () => {
+  const { element, pending } = await page();
+  const payload = {
+    model: 'demo',
+    nested: {
+      items: [{ id: 1, meta: { ok: true } }],
+    },
+  };
+  const raw = JSON.stringify(payload);
+  const pretty = JSON.stringify(payload, null, 2);
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: { messages: [{ role: 'user', content: raw }] },
+    }),
+  );
+  await settle();
+  const body = descendants(element('content')).find((item) => item.className === 'block-body');
+  assert(body);
+  const view = descendants(body).find((item) => item.className === 'json-view');
+  assert(view);
+  assert.equal(view.text(), pretty, 'fold controls never pollute copied JSON text');
+  const lines = descendants(view).filter((item) => item.className === 'json-line');
+  const controls = descendants(body).find((item) => item.className === 'json-level-controls');
+  assert(controls);
+  const levelBtns = descendants(controls).filter((item) =>
+    item.className.includes('json-level-btn'),
+  );
+  const collapseBtn = levelBtns.find((item) => item.dataset.action === 'collapse');
+  const expandBtn = levelBtns.find((item) => item.dataset.action === 'expand');
+  const level1Btn = levelBtns.find((item) => item.dataset.level === '1');
+  const allBtn = levelBtns.find((item) => item.dataset.level === 'all');
+  assert(collapseBtn && expandBtn && level1Btn && allBtn);
+  assert.equal(allBtn.attributes['aria-pressed'], 'true');
+  assert.equal(expandBtn.disabled, true);
+  assert.equal(collapseBtn.disabled, false);
+
+  // Fold to level 1: root stays open, "nested" (depth 2) and deeper regions are folded.
+  await level1Btn.click();
+  assert.equal(level1Btn.attributes['aria-pressed'], 'true');
+  assert.equal(allBtn.attributes['aria-pressed'], 'false');
+  const nestedLine = lines.find((line) => line.text().includes('"nested"'));
+  const itemsLine = lines.find((line) => line.text().includes('"items"'));
+  const metaLine = lines.find((line) => line.text().includes('"meta"'));
+  assert(nestedLine && itemsLine && metaLine);
+  assert.equal(nestedLine.dataset.folded, 'true');
+  assert.equal(itemsLine.dataset.foldHidden, 'true');
+  assert.equal(metaLine.dataset.foldHidden, 'true');
+
+  // Clicking the summary chip on "nested" expands only "nested", keeping "items" folded.
+  const nestedSummary = descendants(nestedLine).find(
+    (item) => item.className === 'json-fold-summary',
+  );
+  assert(nestedSummary);
+  await nestedSummary.click();
+  assert.equal(nestedLine.dataset.folded, undefined);
+  assert.equal(itemsLine.dataset.foldHidden, undefined);
+  assert.equal(itemsLine.dataset.folded, 'true');
+  assert.equal(metaLine.dataset.foldHidden, 'true');
+
+  // Stepping collapse down reaches level 0 (root folded).
+  await level1Btn.click();
+  await collapseBtn.click();
+  assert.equal(lines[0]?.dataset.folded, 'true');
+  assert.equal(lines[1]?.dataset.foldHidden, 'true');
+  assert.equal(collapseBtn.disabled, true);
+  assert.equal(expandBtn.disabled, false);
+
+  // Stepping expand up opens level 1 again, and All expands every line.
+  await expandBtn.click();
+  assert.equal(lines[0]?.dataset.folded, undefined);
+  assert.equal(nestedLine.dataset.folded, 'true');
+  await allBtn.click();
+  assert.equal(allBtn.attributes['aria-pressed'], 'true');
+  assert.equal(expandBtn.disabled, true);
+  assert.equal(
+    lines.some((line) => line.dataset.foldHidden === 'true' || line.dataset.folded === 'true'),
     false,
   );
 });

@@ -696,6 +696,7 @@ export interface ContentViewState {
   open: boolean;
   raw?: boolean;
   wrapped?: boolean;
+  foldedLines?: number[] | undefined;
 }
 
 export interface ContentViewControl {
@@ -709,7 +710,10 @@ export interface ContentViews {
   restored: WeakSet<HTMLElement>;
 }
 
-export type JsonWrapState = { wrapped: boolean };
+export type JsonWrapState = {
+  wrapped: boolean;
+  foldedLines?: number[] | undefined;
+};
 
 export interface CacheStats {
   input: number | undefined;

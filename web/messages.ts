@@ -4,6 +4,7 @@ import {
   blockPopulate,
   contentViewControls,
   dump,
+  getPreferredJsonWrap,
   groupCovers,
   groupPopulate,
   groupStateKeys,
@@ -887,7 +888,7 @@ export function block(
   );
   const body = node('div', undefined, 'block-body');
   if (inlineEdit) body.tabIndex = 0;
-  const jsonState: JsonWrapState = { wrapped: false };
+  const jsonState: JsonWrapState = { wrapped: getPreferredJsonWrap() };
   let editing = false;
   let currentEditor: { isDirty: () => boolean; focus: () => void } | null = null;
   let remoteImageLoaded = false;
@@ -1121,11 +1122,17 @@ export function block(
   box.dataset.view = 'rendered';
   contentViewControls.set(box, {
     key: `block:${kind}:${path ?? description}`,
-    read: () => ({ wrapped: jsonState.wrapped }),
+    read: () => ({
+      wrapped: jsonState.wrapped,
+      ...(jsonState.foldedLines?.length ? { foldedLines: [...jsonState.foldedLines] } : {}),
+    }),
     restore: (view) => {
-      const wrapped = view.wrapped ?? false;
-      const changed = jsonState.wrapped !== wrapped;
+      const wrapped = getPreferredJsonWrap();
+      const prevFolded = jsonState.foldedLines?.join(',') ?? '';
+      const nextFolded = view.foldedLines?.join(',') ?? '';
+      const changed = jsonState.wrapped !== wrapped || prevFolded !== nextFolded;
       jsonState.wrapped = wrapped;
+      jsonState.foldedLines = view.foldedLines?.length ? [...view.foldedLines] : undefined;
       if (view.open && (!populated || changed)) renderBody();
       else if (!view.open) populated = false;
     },
@@ -1186,7 +1193,7 @@ export function toolEntry(
     node('span', blockTokenLabel(tokens), 'block-tokens'),
   );
   const body = node('div', undefined, 'tool-body');
-  const jsonState: JsonWrapState = { wrapped: false };
+  const jsonState: JsonWrapState = { wrapped: getPreferredJsonWrap() };
   let populated = false;
   const descPathA = `tools[${index}].function.description`;
   const descPathB = `tools[${index}].description`;
@@ -1223,11 +1230,17 @@ export function toolEntry(
   item.dataset.view = 'rendered';
   contentViewControls.set(item, {
     key: `tool:${index}:${name}`,
-    read: () => ({ wrapped: jsonState.wrapped }),
+    read: () => ({
+      wrapped: jsonState.wrapped,
+      ...(jsonState.foldedLines?.length ? { foldedLines: [...jsonState.foldedLines] } : {}),
+    }),
     restore: (view) => {
-      const wrapped = view.wrapped ?? false;
-      const changed = jsonState.wrapped !== wrapped;
+      const wrapped = getPreferredJsonWrap();
+      const prevFolded = jsonState.foldedLines?.join(',') ?? '';
+      const nextFolded = view.foldedLines?.join(',') ?? '';
+      const changed = jsonState.wrapped !== wrapped || prevFolded !== nextFolded;
       jsonState.wrapped = wrapped;
+      jsonState.foldedLines = view.foldedLines?.length ? [...view.foldedLines] : undefined;
       if (view.open && (!populated || changed)) renderBody();
       else if (!view.open) populated = false;
     },
