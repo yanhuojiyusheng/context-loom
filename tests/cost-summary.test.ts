@@ -557,3 +557,88 @@ test('missing responseId pi pairs allow routing/response model aliases without p
     2,
   );
 });
+
+test('mixed responseId forms of one complete Pi reply count once without over-merging', () => {
+  const usage = { prompt_tokens: 100, cached_tokens: 20, completion_tokens: 5 };
+  const base = {
+    branchId: 'u1',
+    complete: true,
+    createdAt: '2026-11-01T00:00:01Z',
+    model: 'deepseek-chat',
+    provider: 'deepseek',
+    usage,
+    cost: { amount: 1 },
+  };
+  const withId = <T extends Record<string, unknown>>(record: T, responseId: string | undefined) =>
+    responseId === undefined ? record : { ...record, responseId };
+  const offline = (responseId: string | undefined) =>
+    withId(
+      {
+        ...base,
+        source: 'pi-offline',
+        createdAt: '2026-11-01T00:00:00Z',
+        cost: { amount: 3 },
+      },
+      responseId,
+    );
+  const imported = (responseId: string | undefined) =>
+    withId({ ...base, source: 'pi-history', createdAt: '2026-11-01T00:00:01Z' }, responseId);
+  const history = (responseId: string | undefined) =>
+    withId(
+      {
+        ...base,
+        historyParentId: 'u1',
+        createdAt: '2026-11-01T00:00:02Z',
+      },
+      responseId,
+    );
+  for (const offlineId of [undefined, '', 'R1']) {
+    for (const importedId of [undefined, '', 'R1']) {
+      for (const historyId of [undefined, '', 'R1']) {
+        const actual = [offline(offlineId), imported(importedId)];
+        const historyItems = [history(historyId)];
+        const records = reconcileSessionRecords(historyItems, actual);
+        assert.equal(
+          records.length,
+          1,
+          `forms offline=${String(offlineId)} imported=${String(importedId)} history=${String(historyId)}`,
+        );
+        assert.equal(records[0]?.source, 'pi-offline');
+        assert.deepEqual(sumSessionCosts(historyItems, actual), {
+          amount: 3,
+          covered: 1,
+          count: 1,
+        });
+      }
+    }
+  }
+  // Two offline captures remain ambiguous even when one has a known responseId.
+  assert.equal(
+    reconcileSessionRecords([history('R1')], [offline(undefined), offline('R1'), imported('R1')])
+      .length,
+    4,
+  );
+  // A different branch keeps the missing-id capture separate from the known-id pair.
+  assert.equal(
+    reconcileSessionRecords(
+      [history('R1')],
+      [offline(undefined), { ...imported('R1'), branchId: 'u2' }],
+    ).length,
+    3,
+  );
+  // Incompatible tokens or provider leave the reply ambiguous instead of over-merging.
+  assert.equal(
+    reconcileSessionRecords(
+      [history('R1')],
+      [offline(undefined), { ...imported('R1'), usage: { ...usage, prompt_tokens: 101 } }],
+    ).length,
+    3,
+  );
+  assert.equal(
+    reconcileSessionRecords(
+      [history('R1')],
+      [offline(undefined), { ...imported('R1'), provider: 'openrouter' }],
+    ).length,
+    3,
+  );
+});

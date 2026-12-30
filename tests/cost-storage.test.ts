@@ -3617,3 +3617,143 @@ test('homeOverviewSnapshot(cwd) serves indexed workspace totals immediately even
     storage.close();
   }
 });
+
+test('mixed responseId Pi offline/history copies count once in totals and trash snapshots', () => {
+  const timestamp = '2026-11-01T00:00:00Z';
+  const model = 'workbuddy/deepseek-v4.1-flash';
+  const responseModel = 'deepseek/deepseek-v4.1-flash';
+  const single = 0.15;
+  const sessionId = 'mixed-response-id-session';
+  const usage = {
+    input: 1_000_000,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 1_000_000,
+  };
+  const raw = (responseId: string | undefined) => ({
+    type: 'message',
+    message: {
+      role: 'assistant',
+      model,
+      responseModel,
+      ...(responseId === undefined ? {} : { responseId }),
+      usage,
+      content: [{ type: 'text', text: 'R1' }],
+    },
+  });
+  const near = (actual: number, expected: number) =>
+    assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+  for (const offlineId of [undefined, '', 'R1']) {
+    for (const historyId of [undefined, '', 'R1']) {
+      const storage = new Storage(':memory:');
+      const drain = () => {
+        for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+        assert.fail('home cache did not drain');
+      };
+      try {
+        storage.putPiSource({
+          id: 'p1',
+          sessionId,
+          path: '/p1',
+          root: '/',
+          identity: 'p1',
+          status: 'missing',
+        });
+        assert.equal(
+          storage.replayPiRequestOutcome({
+            id: '11111111-1111-4111-8111-111111111111',
+            sessionId,
+            branchId: 'u1',
+            createdAt: timestamp,
+            request: { model, messages: [{ role: 'user', content: 'R1' }] },
+            assistant: {
+              role: 'assistant',
+              content: [{ type: 'text', text: 'R1' }],
+              model,
+              responseModel,
+              stopReason: 'stop',
+              ...(offlineId === undefined ? {} : { responseId: offlineId }),
+              usage,
+            },
+          }).kind,
+          'saved',
+        );
+        if (offlineId === '') {
+          const db = (storage as unknown as { db: DatabaseSync }).db;
+          const stored = db
+            .prepare(
+              "SELECT json_extract(summary,'$.responseId') AS responseId FROM records WHERE id=?",
+            )
+            .get('11111111-1111-4111-8111-111111111111') as
+            | { responseId: string | null }
+            | undefined;
+          assert.equal(stored?.responseId, null);
+        }
+        storage.commitPiBatch({
+          sourceId: 'p1',
+          generation: 0,
+          expectedOffset: 0,
+          offset: 2,
+          entries: [
+            {
+              id: 'u1',
+              parentId: null,
+              type: 'message',
+              timestamp,
+              offset: 0,
+              raw: { type: 'message', message: { role: 'user', content: 'R1' } },
+            },
+            {
+              id: 'h1',
+              parentId: 'u1',
+              type: 'message',
+              timestamp,
+              offset: 1,
+              raw: raw(historyId),
+            },
+          ],
+        });
+        const parsed = parsePiHistory(
+          Buffer.from(
+            `${[
+              { type: 'session', version: 3, id: 'a' },
+              {
+                type: 'message',
+                id: 'u1',
+                parentId: null,
+                timestamp,
+                message: { role: 'user', content: 'R1' },
+              },
+              { ...raw(historyId), id: 'h1', parentId: 'u1', timestamp },
+            ]
+              .map((row) => JSON.stringify(row))
+              .join('\n')}\n`,
+          ),
+        );
+        const [imported] = [...reconstructPiRequests({ id: 'p1', sessionId }, parsed.entries)];
+        assert(imported);
+        assert.equal(storage.importPiRequest(imported), 'imported');
+        const totals = storage.listSessionCostTotals();
+        assert.equal(
+          totals.length,
+          1,
+          `forms offline=${String(offlineId)} history=${String(historyId)}`,
+        );
+        assert.equal(totals[0]?.count, 1);
+        assert.equal(totals[0]?.covered, 1);
+        near(totals[0]?.amount ?? 0, single);
+        const sessionKey = `session:${sessionId}`;
+        storage.deleteHomeSessions([{ sessionId, key: sessionKey }]);
+        drain();
+        const trash = storage
+          .homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash')
+          .rows.find((row) => row.key === sessionKey);
+        assert.equal(trash?.cost.count, 1);
+        near(Number(trash?.cost.amount ?? -1), single);
+      } finally {
+        storage.close();
+      }
+    }
+  }
+});

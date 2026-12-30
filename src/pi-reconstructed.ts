@@ -569,7 +569,10 @@ export function* reconstructPiRequests(
         : entry.parentId === null
           ? null
           : (lastModelProvider.get(entry.parentId) ?? null);
-    const responseId = typeof assistant.responseId === 'string' ? assistant.responseId : null;
+    const responseId =
+      typeof assistant.responseId === 'string' && assistant.responseId
+        ? assistant.responseId
+        : null;
     const system = piHistorySystemPrompt(messages);
     const contextMessages = messages.filter((message) => message.role !== 'system');
     const origins = piMessageOrigins([...(system ? [{ role: 'system' }] : []), ...contextMessages]);

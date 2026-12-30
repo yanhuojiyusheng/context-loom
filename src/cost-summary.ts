@@ -142,42 +142,59 @@ function unknownResponseIdPairCompatible(offline: CostRecord, history: CostRecor
  * Missing response IDs pair only on identical complete token usage, and stay
  * ambiguous unless time and model/provider evidence is compatible too.
  */
-function dedupePiOfflineHistoryPairs(actual: CostRecord[]): CostRecord[] {
-  const groups = new Map<string, number[]>();
+function piOfflineHistoryPairCompatible(offline: CostRecord, history: CostRecord): boolean {
+  if (offline.complete !== true || history.complete !== true) return false;
+  const validIdForm = (record: CostRecord) =>
+    record.responseId === undefined ||
+    record.responseId === null ||
+    record.responseId === '' ||
+    responseIdOf(record) !== undefined;
+  if (!validIdForm(offline) || !validIdForm(history)) return false;
+  const offlineId = responseIdOf(offline),
+    historyId = responseIdOf(history);
+  if (offlineId && historyId)
+    return offlineId === historyId && (offline.branchId ?? null) === (history.branchId ?? null);
+  const branch = nonEmptyString(offline.branchId);
+  if (!branch || nonEmptyString(history.branchId) !== branch) return false;
+  const left = tokens(offline.usage),
+    right = tokens(history.usage);
+  if (!left.every((value, i) => value !== undefined && value === right[i])) return false;
+  return unknownResponseIdPairCompatible(offline, history);
+}
+function dedupePiOfflineHistoryPairs(
+  actual: CostRecord[],
+  historyRecords: CostRecord[],
+): CostRecord[] {
+  const offline: number[] = [],
+    history: number[] = [];
   actual.forEach((record, index) => {
     if (record.complete !== true) return;
-    if (record.source !== 'pi-offline' && record.source !== 'pi-history') return;
-    const responseId = responseIdOf(record);
-    let key: string | undefined;
-    if (responseId) key = JSON.stringify(['id', responseId, record.branchId ?? null]);
-    else if (
-      record.responseId === undefined ||
-      record.responseId === null ||
-      record.responseId === ''
-    ) {
-      const branch = nonEmptyString(record.branchId),
-        parts = tokens(record.usage);
-      if (branch && parts.every((value) => value !== undefined))
-        key = JSON.stringify(['reply', branch, ...parts]);
-    }
-    if (!key) return;
-    const group = groups.get(key);
-    if (group) group.push(index);
-    else groups.set(key, [index]);
+    if (record.source === 'pi-offline') offline.push(index);
+    else if (record.source === 'pi-history') history.push(index);
   });
+  if (!offline.length || !history.length) return actual;
+  const compatible = (off: CostRecord, hist: CostRecord): boolean => {
+    if (!piOfflineHistoryPairCompatible(off, hist)) return false;
+    if (Boolean(responseIdOf(off)) === Boolean(responseIdOf(hist))) return true;
+    return historyRecords.some((entry) => matches(entry, off) && matches(entry, hist));
+  };
   const skipped = new Set<number>();
-  for (const group of groups.values()) {
-    const offline = group.filter((i) => actual[i]?.source === 'pi-offline');
-    const history = group.filter((i) => actual[i]?.source === 'pi-history');
-    const offlineIndex = offline[0],
-      historyIndex = history[0];
-    if (offline.length !== 1 || history.length !== 1) continue;
-    if (offlineIndex === undefined || historyIndex === undefined) continue;
-    const off = actual[offlineIndex],
-      hist = actual[historyIndex];
-    if (!off || !hist) continue;
-    if (!responseIdOf(off) && !unknownResponseIdPairCompatible(off, hist)) continue;
-    skipped.add(historyIndex);
+  for (const historyIndex of history) {
+    const hist = actual[historyIndex];
+    if (!hist) continue;
+    const matches = offline.filter((index) => {
+      const off = actual[index];
+      return off !== undefined && compatible(off, hist);
+    });
+    const only = matches.length === 1 ? matches[0] : undefined;
+    if (only === undefined) continue;
+    const off = actual[only];
+    if (!off) continue;
+    const reciprocal = history.filter((index) => {
+      const candidate = actual[index];
+      return candidate !== undefined && compatible(off, candidate);
+    });
+    if (reciprocal.length === 1) skipped.add(historyIndex);
   }
   return skipped.size ? actual.filter((_, i) => !skipped.has(i)) : actual;
 }
@@ -196,7 +213,7 @@ export function reconcileSessionRecordsWithUnmatched(
   history: CostRecord[],
   actual: CostRecord[],
 ): ReconciledSessionRecords {
-  return reconcileUniqueSessionRecords(history, dedupePiOfflineHistoryPairs(actual));
+  return reconcileUniqueSessionRecords(history, dedupePiOfflineHistoryPairs(actual, history));
 }
 
 function reconcileUniqueSessionRecords(

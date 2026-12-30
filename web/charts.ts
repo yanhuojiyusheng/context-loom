@@ -1612,77 +1612,101 @@ function unknownResponseIdPairCompatible(offline: Summary, history: Summary): bo
  * Missing response IDs pair only on identical complete token usage, and stay
  * ambiguous unless time and model/provider evidence is compatible too.
  */
-function dedupePiOfflineHistoryPairs(actual: Summary[]): Summary[] {
-  const groups = new Map<string, number[]>();
+function piOfflineHistoryPairCompatible(offline: Summary, history: Summary): boolean {
+  if (offline.complete !== true || history.complete !== true) return false;
+  const validIdForm = (record: Summary) =>
+    record.responseId === undefined ||
+    record.responseId === null ||
+    record.responseId === '' ||
+    (typeof record.responseId === 'string' && record.responseId !== '');
+  if (!validIdForm(offline) || !validIdForm(history)) return false;
+  const offlineId =
+      typeof offline.responseId === 'string' && offline.responseId ? offline.responseId : undefined,
+    historyId =
+      typeof history.responseId === 'string' && history.responseId ? history.responseId : undefined;
+  if (offlineId && historyId)
+    return offlineId === historyId && (offline.branchId ?? null) === (history.branchId ?? null);
+  const branch = replyText(offline.branchId);
+  if (!branch || replyText(history.branchId) !== branch) return false;
+  const left = summaryCacheStats(offline),
+    right = summaryCacheStats(history);
+  if (
+    left.input === undefined ||
+    left.cached === undefined ||
+    left.output === undefined ||
+    left.input !== right.input ||
+    left.cached !== right.cached ||
+    left.output !== right.output
+  )
+    return false;
+  return unknownResponseIdPairCompatible(offline, history);
+}
+function matchingCostHistory(item: Summary, record: Summary): boolean {
+  if (item.responseId && record.responseId) return item.responseId === record.responseId;
+  if (!item.historyParentId || item.historyParentId !== record.branchId || !record.complete)
+    return false;
+  const h = cacheStats(item.usage);
+  const a = summaryCacheStats(record);
+  const start = Date.parse(record.createdAt),
+    end = Date.parse(item.createdAt);
+  return (
+    Number.isFinite(start) &&
+    Number.isFinite(end) &&
+    end >= start &&
+    h.input !== undefined &&
+    h.cached !== undefined &&
+    h.output !== undefined &&
+    h.input === a.input &&
+    h.cached === a.cached &&
+    h.output === a.output
+  );
+}
+
+function dedupePiOfflineHistoryPairs(actual: Summary[], historyItems: Summary[]): Summary[] {
+  const offline: number[] = [],
+    history: number[] = [];
   actual.forEach((record, index) => {
     if (record.complete !== true) return;
-    if (record.source !== 'pi-offline' && record.source !== 'pi-history') return;
-    const responseId = record.responseId;
-    let key: string | undefined;
-    if (typeof responseId === 'string' && responseId) {
-      key = JSON.stringify(['id', responseId, record.branchId ?? null]);
-    } else if (responseId === undefined || responseId === null || responseId === '') {
-      const branch = replyText(record.branchId);
-      const stats = summaryCacheStats(record);
-      if (
-        branch &&
-        stats.input !== undefined &&
-        stats.cached !== undefined &&
-        stats.output !== undefined
-      )
-        key = JSON.stringify(['reply', branch, stats.input, stats.cached, stats.output]);
-    }
-    if (!key) return;
-    const group = groups.get(key);
-    if (group) group.push(index);
-    else groups.set(key, [index]);
+    if (record.source === 'pi-offline') offline.push(index);
+    else if (record.source === 'pi-history') history.push(index);
   });
+  if (!offline.length || !history.length) return actual;
+  const compatible = (off: Summary, hist: Summary): boolean => {
+    if (!piOfflineHistoryPairCompatible(off, hist)) return false;
+    const offId = typeof off.responseId === 'string' && off.responseId;
+    const histId = typeof hist.responseId === 'string' && hist.responseId;
+    if (Boolean(offId) === Boolean(histId)) return true;
+    return historyItems.some(
+      (entry) => matchingCostHistory(entry, off) && matchingCostHistory(entry, hist),
+    );
+  };
   const skipped = new Set<number>();
-  for (const group of groups.values()) {
-    const offline = group.filter((i) => actual[i]?.source === 'pi-offline');
-    const history = group.filter((i) => actual[i]?.source === 'pi-history');
-    const offlineIndex = offline[0],
-      historyIndex = history[0];
-    if (offline.length !== 1 || history.length !== 1) continue;
-    if (offlineIndex === undefined || historyIndex === undefined) continue;
-    const off = actual[offlineIndex],
-      hist = actual[historyIndex];
-    if (!off || !hist) continue;
-    if (
-      (typeof off.responseId !== 'string' || off.responseId === '') &&
-      !unknownResponseIdPairCompatible(off, hist)
-    )
-      continue;
-    skipped.add(historyIndex);
+  for (const historyIndex of history) {
+    const hist = actual[historyIndex];
+    if (!hist) continue;
+    const matches = offline.filter((index) => {
+      const off = actual[index];
+      return off !== undefined && compatible(off, hist);
+    });
+    const only = matches.length === 1 ? matches[0] : undefined;
+    if (only === undefined) continue;
+    const off = actual[only];
+    if (!off) continue;
+    const reciprocal = history.filter((index) => {
+      const candidate = actual[index];
+      return candidate !== undefined && compatible(off, candidate);
+    });
+    if (reciprocal.length === 1) skipped.add(historyIndex);
   }
   return skipped.size ? actual.filter((_, i) => !skipped.has(i)) : actual;
 }
 
 export function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[] {
-  return mergeUniqueCostRecords(dedupePiOfflineHistoryPairs(actual), historyItems);
+  return mergeUniqueCostRecords(dedupePiOfflineHistoryPairs(actual, historyItems), historyItems);
 }
 
 function mergeUniqueCostRecords(actual: Summary[], historyItems: Summary[]): Summary[] {
-  const matching = (item: Summary, record: Summary) => {
-    if (item.responseId && record.responseId) return item.responseId === record.responseId;
-    if (!item.historyParentId || item.historyParentId !== record.branchId || !record.complete)
-      return false;
-    const h = cacheStats(item.usage);
-    const a = summaryCacheStats(record);
-    const start = Date.parse(record.createdAt),
-      end = Date.parse(item.createdAt);
-    return (
-      Number.isFinite(start) &&
-      Number.isFinite(end) &&
-      end >= start &&
-      h.input !== undefined &&
-      h.cached !== undefined &&
-      h.output !== undefined &&
-      h.input === a.input &&
-      h.cached === a.cached &&
-      h.output === a.output
-    );
-  };
+  const matching = matchingCostHistory;
   const fallbackKey = (item: Summary, historical: boolean): string | undefined => {
     const branch = historical ? item.historyParentId : item.branchId;
     const stats = summaryCacheStats(item);
@@ -1802,7 +1826,7 @@ export function renderChart(retry = true): void {
   const actual = records.slice().reverse();
   const historyItems =
     source && !source.hidden && piChart?.sourceId === source.id ? piChart.items : [];
-  const captured = dedupePiOfflineHistoryPairs(actual);
+  const captured = dedupePiOfflineHistoryPairs(actual, historyItems);
   const items = mergeUniqueCostRecords(captured, historyItems);
   const capturedCount = captured.length;
   const stats = items.map((item) => {

@@ -431,3 +431,81 @@ test('session overview and charts count paired Pi replies once without adding hi
   assert.deepEqual(requested.sort(), ['/api/requests/imported', '/api/requests/offline']);
   assert.match(elements.get('cache-chart')?.text() ?? '', /2 条记录（捕获 1 次）/);
 });
+
+test('web chart pairs mixed missing, empty and known responseId copies once', async () => {
+  const charts = await loadCharts();
+  const base = {
+    sessionId: 'mixed-response-id-session',
+    complete: true,
+    branchId: 'u1',
+    createdAt: '2026-11-14T00:00:10Z',
+    model: 'deepseek-chat',
+    provider: 'deepseek',
+    usage: { prompt_tokens: 100, cached_tokens: 20, completion_tokens: 5 },
+  };
+  const withId = <T extends Record<string, unknown>>(record: T, responseId: string | undefined) =>
+    responseId === undefined ? record : { ...record, responseId };
+  const offline = (responseId: string | undefined) =>
+    withId(
+      {
+        ...base,
+        id: 'off',
+        source: 'pi-offline',
+        createdAt: '2026-11-14T00:00:10Z',
+        cost: { amount: 3 },
+      },
+      responseId,
+    ) as unknown as Summary;
+  const imported = (responseId: string | undefined) =>
+    withId(
+      {
+        ...base,
+        id: 'imp',
+        source: 'pi-history',
+        createdAt: '2026-11-14T00:00:11Z',
+        cost: { amount: 1 },
+      },
+      responseId,
+    ) as unknown as Summary;
+  const history = (responseId: string | undefined) =>
+    withId(
+      {
+        ...base,
+        id: 'hist',
+        history: true,
+        historyParentId: 'u1',
+        createdAt: '2026-11-14T00:00:12Z',
+        cost: { amount: 1 },
+      },
+      responseId,
+    ) as unknown as Summary;
+  for (const offlineId of [undefined, '', 'R1']) {
+    for (const importedId of [undefined, '', 'R1']) {
+      for (const historyId of [undefined, '', 'R1']) {
+        const actual = [offline(offlineId), imported(importedId)];
+        const historyItems = [history(historyId)];
+        const merged = charts.mergeCostRecords(actual, historyItems);
+        assert.equal(
+          merged.length,
+          1,
+          `forms offline=${String(offlineId)} imported=${String(importedId)} history=${String(historyId)}`,
+        );
+        assert.equal(merged[0]?.source, 'pi-offline');
+        assert.deepEqual(merged[0]?.cost, { amount: 3 });
+        assert.equal(reconcileSessionRecords(historyItems, actual).length, 1);
+      }
+    }
+  }
+  assert.equal(
+    charts.mergeCostRecords([offline(undefined), offline('R1'), imported('R1')], [history('R1')])
+      .length,
+    4,
+  );
+  assert.equal(
+    charts.mergeCostRecords(
+      [offline(undefined), { ...imported('R1'), branchId: 'u2' } as unknown as Summary],
+      [history('R1')],
+    ).length,
+    3,
+  );
+});

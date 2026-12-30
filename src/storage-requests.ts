@@ -349,7 +349,10 @@ export function replayPiRequestOutcome(
       .get(input.id);
     if (row && row.session_id !== input.sessionId) return { kind: 'pending' };
     const assistant = input.assistant;
-    const responseId = typeof assistant?.responseId === 'string' ? assistant.responseId : null;
+    const responseId =
+      typeof assistant?.responseId === 'string' && assistant.responseId
+        ? assistant.responseId
+        : null;
     const probeId = responseId ?? input.responseId;
     if (typeof probeId === 'string') {
       const confirmed = ctx.db
@@ -473,7 +476,7 @@ export function replayPiRequestOutcome(
         source: 'pi-offline',
         ...(isPiCapture(input.piCapture) ? { piCapture: input.piCapture } : {}),
         responseModel: model,
-        responseId: assistant?.responseId ?? null,
+        responseId,
         usage,
         complete: status === 'complete',
         piOffline: true,
@@ -728,7 +731,9 @@ export function completeRecord(
       .get(id);
     if (identity?.session_id != null) {
       const responseId =
-        typeof completion.summary?.responseId === 'string' ? completion.summary.responseId : null;
+        typeof completion.summary?.responseId === 'string' && completion.summary.responseId
+          ? completion.summary.responseId
+          : null;
       const replaced = ctx.db
         .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id,
             json_extract(summary,'$.piHistory.captureFallback') AS fallback_allowed FROM records WHERE session_id=?

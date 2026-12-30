@@ -732,3 +732,34 @@ test('streaming reconstruction pre-validates later broken branches before yieldi
   assert.equal(first.unitHashes.messages[1], second.unitHashes.messages[1]);
   assert.equal(first.unitHashes.messages[2], second.unitHashes.messages[2]);
 });
+
+test('empty assistant responseId is normalized to missing on reconstruction', () => {
+  const parsed = parsePiHistory(
+    Buffer.from(
+      `${[
+        { type: 'session', version: 3, id: 'session' },
+        { type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: 'hi' } },
+        {
+          type: 'message',
+          id: 'a1',
+          parentId: 'u1',
+          timestamp: '2026-12-20T00:01:00Z',
+          message: {
+            role: 'assistant',
+            model: 'gpt-5',
+            responseId: '',
+            stopReason: 'stop',
+            content: [{ type: 'text', text: 'ok' }],
+            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+          },
+        },
+      ]
+        .map((value) => JSON.stringify(value))
+        .join('\n')}\n`,
+    ),
+  );
+  const [input] = [...reconstructPiRequests(source, parsed.entries)];
+  assert.ok(input);
+  assert.equal(input.response.responseId, null);
+  assert.equal(input.summary.responseId, null);
+});
