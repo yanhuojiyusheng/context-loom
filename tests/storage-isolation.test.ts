@@ -30,7 +30,7 @@ test('a blocked storage write does not block the server event loop', {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}');
   });
-  const loom = createLoomServer({ dataDir: dir, piRoots: [] });
+  const loom = createLoomServer({ dataDir: dir, piRoots: [], readTimeoutMs: 30_000 });
   let locker: Worker | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   try {

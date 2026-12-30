@@ -116,8 +116,14 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
   process.env.LOOM_PI_SESSION_DIRS = roots;
   process.env.HOME = dir;
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
-  const server = createLoomServer({ dataDir: dir, storage, piCurrentNow: () => 0 });
+  const server = createLoomServer({
+    dataDir: dir,
+    storage,
+    piCurrentNow: () => 0,
+    readTimeoutMs: 30_000,
+  });
   try {
+    await server.ready();
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     assert(address && typeof address !== 'string');
@@ -242,7 +248,9 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
     };
     assert.equal(content.value.image_url.url, `data:image/png;base64,${image}`);
     const editUrl = `${base}/api/sessions/session/context-edit`;
-    const baseline = (await (await fetch(editUrl)).json()) as {
+    const baselineResponse = await fetch(editUrl);
+    assert.equal(baselineResponse.status, 200);
+    const baseline = (await baselineResponse.json()) as {
       preview: { baselineSource: string };
     };
     assert.equal(baseline.preview.baselineSource, 'pi-current');
