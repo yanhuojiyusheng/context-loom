@@ -14,16 +14,21 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Storage } from '../src/storage.ts';
+import { migrateStorage, rollbackMigration } from '../src/storage-migration.ts';
 import { schema10Ddl } from './storage-migration-fixture.ts';
 
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
-function command(dir: string, args: string[]) {
-  const result = spawnSync(process.execPath, [cli, 'storage', ...args], {
+function cliCommand(dir: string, args: string[]) {
+  const result = spawnSync(process.execPath, [cli, ...args], {
     env: { ...process.env, LOOM_DATA_DIR: dir, LOOM_URL: 'http://127.0.0.1:1' },
     encoding: 'utf8',
     timeout: 60_000,
   });
   return { ...result, text: result.stdout + result.stderr };
+}
+function command(dir: string, args: string[]) {
+  return cliCommand(dir, ['storage', ...args]);
 }
 
 test('storage CLI reports a missing data directory clearly without creating it', () => {
@@ -175,6 +180,104 @@ test('storage CLI reports an interrupted migration before missing database check
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage CLI compact rejects a pending migration marker without modifying the database and preserves recovery', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-compact-pending-'));
+  const path = join(dir, 'loom.sqlite');
+  const marker = join(dir, '.loom-migration.json');
+  const db = new DatabaseSync(path);
+  db.exec(schema10Ddl);
+  db.close();
+  try {
+    migrateStorage(dir);
+    assert.throws(
+      () =>
+        rollbackMigration(dir, {
+          onProgress: (phase) => {
+            if (phase === 'prepared') throw new Error('interrupted rollback');
+          },
+        }),
+      /interrupted rollback/,
+    );
+    assert.equal(existsSync(marker), true);
+    const before = readFileSync(path);
+    for (const args of [
+      ['storage', 'compact'],
+      ['storage', 'compact', '--confirm'],
+      ['compact'],
+      ['compact', '--confirm'],
+    ]) {
+      const result = cliCommand(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, /Incomplete storage migration.*storage recover/i, result.text);
+      assert.deepEqual(
+        readFileSync(path),
+        before,
+        `${args.join(' ')} must not modify the database`,
+      );
+      assert.equal(existsSync(marker), true);
+    }
+    const recovered = command(dir, ['recover']);
+    assert.equal(recovered.status, 0, recovered.text);
+    assert.match(recovered.text, /recovery complete/i, recovered.text);
+    assert.equal(existsSync(marker), false);
+    const recoveredDb = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal(
+        Number(recoveredDb.prepare('PRAGMA user_version').get()?.user_version),
+        10,
+        'recovery must complete the interrupted rollback',
+      );
+    } finally {
+      recoveredDb.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage CLI compact rejects legacy and unsupported schema versions without opening or modifying the database', () => {
+  for (const version of [10, 11, 999] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `loom-storage-cli-compact-schema-${version}-`));
+    const path = join(dir, 'loom.sqlite');
+    try {
+      if (version === 10) {
+        const db = new DatabaseSync(path);
+        db.exec(schema10Ddl);
+        db.close();
+      } else {
+        const storage = new Storage(path);
+        storage.close();
+        const db = new DatabaseSync(path);
+        db.exec(`PRAGMA user_version = ${version}`);
+        db.close();
+      }
+      const before = readFileSync(path);
+      const expected =
+        version > 12
+          ? new RegExp(`Unsupported database version ${version}`)
+          : /explicit offline migration.*version 12/i;
+      for (const args of [
+        ['storage', 'compact'],
+        ['storage', 'compact', '--confirm'],
+        ['compact'],
+        ['compact', '--confirm'],
+      ]) {
+        const result = cliCommand(dir, args);
+        assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+        assert.match(result.text, expected, result.text);
+        assert.doesNotMatch(result.text, /no such table/i, result.text);
+        assert.deepEqual(
+          readFileSync(path),
+          before,
+          `${args.join(' ')} must not modify the database`,
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 

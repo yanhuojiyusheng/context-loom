@@ -21,6 +21,13 @@ export function legacySchemaError(version: number): Error {
   );
 }
 
+/** Reject a database that is not exactly the current schema before an offline command opens it. */
+export function assertCurrentStorageSchema(db: DatabaseSync): void {
+  const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+  if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
+  if (version !== storageSchemaVersion) throw legacySchemaError(version);
+}
+
 /**
  * Create the current schema in an empty (or already current) database. Every statement is
  * idempotent so concurrent first starts converge. Requests reference bounded-depth snapshots;

@@ -174,6 +174,7 @@ import {
   type StorageRequestContext,
 } from './storage-requests.ts';
 import {
+  assertCurrentStorageSchema,
   createStorageSchema,
   legacySchemaError,
   restartRecoveryError,
@@ -846,9 +847,7 @@ export class Storage {
   static previewPrune(path: string, policy: PrunePolicy): PruneResult {
     assertNoPendingMigration(path);
     using db = new DatabaseSync(path, { readOnly: true });
-    const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
-    if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
-    if (version !== storageSchemaVersion) throw legacySchemaError(version);
+    assertCurrentStorageSchema(db);
     db.exec('BEGIN');
     const { sql, value } = pruneSelection(policy);
     const row = db.prepare(`SELECT count(*) AS n FROM (${sql})`).get(value);

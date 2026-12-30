@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- `loom storage compact [--confirm]` and its `loom compact` alias now refuse a pending migration marker or a non-current schema version before modifying the database, preserving interrupted-migration recovery instead of corrupting it or reporting raw SQLite errors.
 - `loom status`, `loom stop`, and `loom restart` now retry briefly when a default service probe times out during a transient startup block (such as the first history sync), instead of falsely reporting a running service as absent or failing with a port-occupied error and bogus startup diagnostics; refused connections and clear foreign listeners still resolve immediately, and instance identity checks remain unchanged.
 - Antigravity history reconstruction now preserves all unanswered `USER_INPUT` messages in order across `CHECKPOINT` compactions without duplicating them across consecutive checkpoints or reinjecting answered inputs.
 - Storage CLI `report`, `backups`, `migrate`, and `rollback` previews now clearly report missing data directories, missing record databases, and non-directory data paths without printing the `--confirm` hint first, and skip nested directories deleted during scanning.

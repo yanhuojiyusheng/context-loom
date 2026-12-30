@@ -3,6 +3,8 @@ import { statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { compactSummaryForStorage } from './storage-codec.ts';
 import { ContentStore, compressWholeContent, decompressContentBlob } from './storage-content.ts';
+import { assertNoPendingMigration } from './storage-migration-state.ts';
+import { assertCurrentStorageSchema } from './storage-schema.ts';
 
 export interface CompactPreview {
   databasePath: string;
@@ -79,9 +81,11 @@ const RESPONSE_ONLY_CHUNKED_CTE = `
  * Inspect how much lossless compaction work is available without mutating the database.
  */
 export function previewCompactStorage(databasePath: string): CompactPreview {
+  assertNoPendingMigration(databasePath);
   const beforeBytes = fileSize(databasePath);
   const db = new DatabaseSync(databasePath, { readOnly: true });
   try {
+    assertCurrentStorageSchema(db);
     const pageSize = Number(
       (db.prepare('PRAGMA page_size').get() as { page_size?: unknown } | undefined)?.page_size ?? 0,
     );
@@ -134,6 +138,13 @@ export function compactStorage(
     vacuum?: boolean;
   } = {},
 ): CompactResult {
+  assertNoPendingMigration(databasePath);
+  const check = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    assertCurrentStorageSchema(check);
+  } finally {
+    check.close();
+  }
   const beforeBytes = fileSize(databasePath);
   const db = new DatabaseSync(databasePath);
   try {
