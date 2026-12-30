@@ -1508,7 +1508,7 @@ test('does not mark sources missing when the configured root is replaced across 
     assert.ok(source);
     await rename(root, original);
     await mkdir(root);
-    const replacementRoot = await stat(root);
+    const replacementRoot = await stat(root, { bigint: true });
     const replacementIdentity = `${replacementRoot.dev}:${replacementRoot.ino}`;
     await writeFile(join(root, 'b.jsonl'), '{invalid}\n');
     await new PiSync(store, { roots: [root] }).scan();
@@ -1550,7 +1550,7 @@ test('reused inode with a different session id imports under a separate source',
   await mkdir(root);
   const file = join(root, 'new.jsonl');
   await writeFile(file, header('new-session') + entry('new-entry'));
-  const fileStat = await stat(file);
+  const fileStat = await stat(file, { bigint: true });
   const identity = `${fileStat.dev}:${fileStat.ino}`;
   const id = createHash('sha256').update(identity).digest('hex');
   const store = new AsyncStorage(join(dir, 'store.db'));
@@ -1590,7 +1590,7 @@ test('cleaned identity does not block a reused inode from another session', asyn
   await mkdir(root);
   const file = join(root, 'new.jsonl');
   await writeFile(file, header('new-session') + entry('new-entry'));
-  const fileStat = await stat(file);
+  const fileStat = await stat(file, { bigint: true });
   const identity = `${fileStat.dev}:${fileStat.ino}`;
   const id = createHash('sha256').update(identity).digest('hex');
   const store = new AsyncStorage(join(dir, 'store.db'));
@@ -1626,7 +1626,7 @@ test('cleaned identity still fences its own session unless allowCleanedSession t
   await mkdir(root);
   const file = join(root, 'late.jsonl');
   await writeFile(file, header('old-session') + entry('late-entry'));
-  const fileStat = await stat(file);
+  const fileStat = await stat(file, { bigint: true });
   const identity = `${fileStat.dev}:${fileStat.ino}`;
   const id = createHash('sha256').update(identity).digest('hex');
   const store = new AsyncStorage(join(dir, 'store.db'));
@@ -1687,7 +1687,7 @@ test('targeted allowCleanedSession scan matches files when configured root resol
   }
   const aliasFile = join(aliasRoot, 'late.jsonl');
   await writeFile(aliasFile, header('old-session') + entry('late-entry'));
-  const fileStat = await stat(aliasFile);
+  const fileStat = await stat(aliasFile, { bigint: true });
   const identity = `${fileStat.dev}:${fileStat.ino}`;
   const id = createHash('sha256').update(identity).digest('hex');
   const store = new AsyncStorage(join(dir, 'store.db'));

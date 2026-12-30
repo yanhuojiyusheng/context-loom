@@ -87,7 +87,7 @@ type CleanupVerification = {
   discovery?: PiCleanupDiscovery;
 };
 type Discovery = { paths: string[]; limited: boolean; inspected: PiScanStamp[] };
-const identity = (s: { dev: number; ino: number }) => `${s.dev}:${s.ino}`;
+const identity = (s: { dev: number | bigint; ino: number | bigint }) => `${s.dev}:${s.ino}`;
 const digestOf = (hash: ReturnType<typeof createHash>) => hash.digest('hex');
 const readChunk = 1024 * 1024;
 const fullVerificationInterval = 24 * 60 * 60 * 1000;
@@ -217,18 +217,19 @@ async function snapshot(
   isCancelled?: () => boolean,
 ): Promise<Snapshot> {
   if (isCancelled?.()) throw new Error('Snapshot job disconnected');
-  const before = await lstat(job.path);
+  const before = await lstat(job.path, { bigint: true });
+  const beforeSize = Number(before.size);
   if (!before.isFile()) throw new Error('File is not a regular file');
-  if (before.size > job.maxBytes)
+  if (beforeSize > job.maxBytes)
     throw new Error(
-      `File exceeds limit (${formatByteSize(before.size)} > ${formatByteSize(job.maxBytes)})`,
+      `File exceeds limit (${formatByteSize(beforeSize)} > ${formatByteSize(job.maxBytes)})`,
     );
   const handle = await open(job.path, openFlags);
   let parser = new PiHistoryParser(undefined, { rawOnly: true });
-  const buffer = Buffer.allocUnsafe(Math.min(readChunk, Math.max(1, before.size)));
+  const buffer = Buffer.allocUnsafe(Math.min(readChunk, Math.max(1, beforeSize)));
   let position = 0;
   const readHash = createHash('sha256');
-  const size = job.limitBytes ?? before.size;
+  const size = job.limitBytes ?? beforeSize;
   let parsedBytes = 0;
   let sessionName = job.resumeOffset ? job.sessionName : undefined;
   let batchOffset = job.resumeOffset ?? 0;
@@ -240,9 +241,9 @@ async function snapshot(
     // unresolved root would reject every file.
     const [resolved, root] = await Promise.all([openedPath(handle, job.path), realpath(job.root)]);
     if (!isInsideSyncRoot(root, resolved)) throw new Error('File outside sync root');
-    const opened = await handle.stat();
+    const opened = await handle.stat({ bigint: true });
     if (identity(opened) !== identity(before) || !opened.isFile()) throw new Error('File replaced');
-    if (!Number.isSafeInteger(size) || size < 0 || size > before.size)
+    if (!Number.isSafeInteger(size) || size < 0 || size > beforeSize)
       throw new Error('Invalid snapshot size');
     const resumeOffset = job.resumeOffset ?? 0;
     if (!Number.isSafeInteger(resumeOffset) || resumeOffset < 0 || resumeOffset > size)
@@ -377,7 +378,7 @@ async function snapshot(
     const segmentsValid = job.verifyCheckpoint
       ? await verifySegments(handle, job.verifyCheckpoint.segments, job.verifyCheckpoint.offset)
       : undefined;
-    const after = await handle.stat();
+    const after = await handle.stat({ bigint: true });
     const sessionId = parser.sessionId;
     const header = finished.header;
     if (
@@ -1065,7 +1066,7 @@ export class PiSync {
     }
     if (!configuredRoot) return undefined;
     try {
-      const info = await lstat(filePath);
+      const info = await lstat(filePath, { bigint: true });
       if (!info.isFile()) return undefined;
       const actualPath = await realpath(filePath);
       const inside = relative(resolvedRoot, actualPath);
@@ -1512,20 +1513,21 @@ export class PiSync {
           if (this.stopped) return;
           let handle: Awaited<ReturnType<typeof open>> | undefined;
           try {
-            const before = await lstat(path);
+            const before = await lstat(path, { bigint: true });
             if (!before.isFile()) return;
             handle = await open(
               path,
               constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
             );
-            const file = await handle.stat();
+            const file = await handle.stat({ bigint: true });
+            const fileSize = Number(file.size);
             if (!file.isFile() || identity(before) !== identity(file)) return;
             if (!isInsideSyncRoot(resolvedRoot, await openedPath(handle, path))) return;
-            const bytes = Buffer.allocUnsafe(Math.min(file.size, 64 * 1024));
+            const bytes = Buffer.allocUnsafe(Math.min(fileSize, 64 * 1024));
             const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
             const newline = bytes.indexOf(10, 0);
             if (newline < 0 || newline >= bytesRead) {
-              if (file.size > bytesRead) return;
+              if (fileSize > bytesRead) return;
               continue; // An incomplete first line cannot yet identify a session.
             }
             try {
@@ -1596,7 +1598,7 @@ export class PiSync {
               retryPathsForRoot.add(await canonicalTargetPath(item.path, configured, root));
             }
           }
-          const rootIdentity = identity(await stat(root));
+          const rootIdentity = identity(await stat(root, { bigint: true }));
           const rootBinding = await this.storage.bindPiRoot(root, rootIdentity, false);
           if (!rootBinding || (verification && rootBinding !== true))
             throw new Error('Sync root identity changed');
@@ -1695,19 +1697,20 @@ export class PiSync {
                 active?.checkpoint?.header?.version === 2 ||
                 active?.checkpoint?.header?.version === 3;
               const job = { path, root, maxBytes: this.maxFileBytes, metadataOnly: true };
-              const before = await lstat(path);
+              const before = await lstat(path, { bigint: true });
+              const beforeSize = Number(before.size);
               if (!before.isFile()) throw new Error('File is not a regular file');
-              if (before.size > this.maxFileBytes)
+              if (beforeSize > this.maxFileBytes)
                 throw new Error(
-                  `File exceeds limit (${formatByteSize(before.size)} > ${formatByteSize(this.maxFileBytes)})`,
+                  `File exceeds limit (${formatByteSize(beforeSize)} > ${formatByteSize(this.maxFileBytes)})`,
                 );
               if (!isInsideSyncRoot(root, await realpath(path)))
                 throw new Error('File is outside sync root');
               const signature = {
                 identity: identity(before),
-                size: before.size,
-                mtimeMs: before.mtimeMs,
-                ctimeMs: before.ctimeMs,
+                size: beforeSize,
+                mtimeMs: Number(before.mtimeMs),
+                ctimeMs: Number(before.ctimeMs),
               };
               let verified = this.verifiedFiles.get(path);
               const persisted = active?.checkpoint?.verifiedFile as typeof verified;
@@ -1823,12 +1826,12 @@ export class PiSync {
                 value = await read(job);
               }
               if (value !== verified?.snapshot) {
-                const after = await lstat(path);
+                const after = await lstat(path, { bigint: true });
                 const end = {
                   identity: identity(after),
-                  size: after.size,
-                  mtimeMs: after.mtimeMs,
-                  ctimeMs: after.ctimeMs,
+                  size: Number(after.size),
+                  mtimeMs: Number(after.mtimeMs),
+                  ctimeMs: Number(after.ctimeMs),
                 };
                 if (
                   !after.isFile() ||
@@ -1864,7 +1867,7 @@ export class PiSync {
                   path,
                   root,
                   configured,
-                  mtimeMs: before.mtimeMs,
+                  mtimeMs: Number(before.mtimeMs),
                   ...(fast ? { fast } : {}),
                   snapshot: {
                     sessionId: value.sessionId,
@@ -1889,7 +1892,10 @@ export class PiSync {
               fail(configured, path, error);
             }
           }
-          if (identity(await stat(root)) !== rootIdentity || (await realpath(configured)) !== root)
+          if (
+            identity(await stat(root, { bigint: true })) !== rootIdentity ||
+            (await realpath(configured)) !== root
+          )
             throw new Error('Sync root changed during scan');
           // A scan used to authorize cleanup must never accept a replacement binding.
           if (

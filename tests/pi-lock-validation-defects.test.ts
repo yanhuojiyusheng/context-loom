@@ -353,7 +353,7 @@ test('batch restore orders captured and Pi trash so archived files survive colli
       'utf8',
     );
     const identity = (path: string) => {
-      const info = statSync(path);
+      const info = statSync(path, { bigint: true });
       return `${info.dev}:${info.ino}`;
     };
     for (const [id, path] of [

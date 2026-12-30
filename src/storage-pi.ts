@@ -1345,7 +1345,7 @@ function matchesPiCleanupDiscovery(ctx: StoragePiContext, proof: PiCleanupProof)
           root.identity
       )
         return false;
-      const info = statSync(root.path);
+      const info = statSync(root.path, { bigint: true });
       if (!info.isDirectory() || `${info.dev}:${info.ino}` !== root.identity) return false;
     }
     return !lstatSync(proof.sourcePath, { throwIfNoEntry: false });

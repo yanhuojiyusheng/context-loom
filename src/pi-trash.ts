@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { type BigIntStats, createReadStream, createWriteStream } from 'node:fs';
 import { link, lstat, mkdir, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Transform } from 'node:stream';
@@ -24,7 +24,7 @@ export class PreservedPiArchiveError extends Error {
 
 const ARCHIVE_NAME_RE = /^[a-f0-9-]{36}\.jsonl\.gz$/;
 
-function fileIdentity(info: { dev: number; ino: number }): string {
+function fileIdentity(info: { dev: number | bigint; ino: number | bigint }): string {
   return `${info.dev}:${info.ino}`;
 }
 
@@ -81,9 +81,9 @@ export async function archiveAndRemovePiFile(options: {
   if (!filePath.toLowerCase().endsWith('.jsonl')) {
     throw new Error('Target is not a Pi .jsonl session file; refusing to delete');
   }
-  let beforeStat: Awaited<ReturnType<typeof lstat>>;
+  let beforeStat: BigIntStats;
   try {
-    beforeStat = await lstat(filePath);
+    beforeStat = await lstat(filePath, { bigint: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') throw new Error('Pi session file no longer exists');
@@ -119,11 +119,11 @@ export async function archiveAndRemovePiFile(options: {
 
   const unchanged = (info: {
     isFile(): boolean;
-    dev: number;
-    ino: number;
-    size: number;
-    mtimeMs: number;
-    ctimeMs: number;
+    dev: bigint;
+    ino: bigint;
+    size: bigint;
+    mtimeMs: bigint;
+    ctimeMs: bigint;
   }) =>
     info.isFile() &&
     fileIdentity(info) === beforeIdentity &&
@@ -133,7 +133,7 @@ export async function archiveAndRemovePiFile(options: {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(actualPath, 'r');
-    if (!unchanged(await handle.stat())) {
+    if (!unchanged(await handle.stat({ bigint: true }))) {
       throw new Error('Pi session file changed during archiving; removal cancelled');
     }
     await pipeline(
@@ -142,9 +142,13 @@ export async function archiveAndRemovePiFile(options: {
       createGzip({ level: 6 }),
       createWriteStream(tmpPath, { flags: 'wx' }),
     );
-    const afterHandleStat = await handle.stat();
-    const afterStat = await lstat(actualPath);
-    if (originalBytes !== beforeStat.size || !unchanged(afterHandleStat) || !unchanged(afterStat)) {
+    const afterHandleStat = await handle.stat({ bigint: true });
+    const afterStat = await lstat(actualPath, { bigint: true });
+    if (
+      BigInt(originalBytes) !== beforeStat.size ||
+      !unchanged(afterHandleStat) ||
+      !unchanged(afterStat)
+    ) {
       throw new Error('Pi session file changed during archiving; removal cancelled');
     }
     const tmpStat = await stat(tmpPath);
@@ -162,7 +166,7 @@ export async function archiveAndRemovePiFile(options: {
       throw error;
     }
     // unlink itself updates ctime, so only content-changing fields are compared here.
-    const postStat = await handle.stat();
+    const postStat = await handle.stat({ bigint: true });
     const archiveMeta: ArchivedPiFileMeta = {
       archiveName,
       sha256: hash.digest('hex'),
@@ -325,7 +329,7 @@ export async function restoreArchivedPiFile(options: {
     } finally {
       await rm(tmpPath, { force: true }).catch(() => {});
     }
-    const finalStat = await lstat(resolvedTarget);
+    const finalStat = await lstat(resolvedTarget, { bigint: true });
     return {
       configuredRoot: matchedRoot.configuredRoot,
       identity: fileIdentity(finalStat),
