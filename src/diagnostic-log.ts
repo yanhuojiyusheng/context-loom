@@ -100,7 +100,10 @@ const eventReasons: Record<DiagnosticEventName, ReadonlySet<string>> = {
   replay_pass_failed: new Set([
     'storage_failed',
     'journal_read_failed',
+    'journal_write_failed',
     'journal_cleanup_failed',
+    'replay_timeout',
+    'send_failed',
     'replay_pass_error',
   ]),
   replay_saved: new Set(['complete', 'error', 'interrupted']),
@@ -126,6 +129,8 @@ const stages: ReadonlySet<string> = new Set([
   'pi_payload',
   'directory',
   'read',
+  'write',
+  'terminal',
   'send',
   'cleanup',
 ]);
@@ -177,7 +182,15 @@ const eventFields: Record<DiagnosticEventName, ReadonlySet<keyof DiagnosticEvent
   slow_storage_job: new Set(['reason', 'method', 'priority', 'elapsedMs']),
   queue_drain_failed: new Set(['reason', 'error']),
   request_bypassed: new Set(['reason', 'piRequestId', 'directoryKey']),
-  replay_pass_failed: new Set(['reason', 'stage', 'recordId', 'piRequestId', 'error']),
+  replay_pass_failed: new Set([
+    'reason',
+    'stage',
+    'recordId',
+    'piRequestId',
+    'directoryKey',
+    'count',
+    'error',
+  ]),
   replay_saved: new Set(['reason', 'recordId', 'piRequestId']),
   log_dropped: new Set(['count']),
 };

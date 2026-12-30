@@ -508,11 +508,13 @@ test('shared recovery wakes sibling sessions in the same process', async () => {
 
 test('repeated journal warnings reset their count after each reporting window', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-warning-window-'));
+  const savedDir = process.env.LOOM_DATA_DIR;
   const fetch = localTransport.fetch;
   const error = console.error;
   const clock = Date.now;
   let now = 200_000;
   const warnings: string[] = [];
+  process.env.LOOM_DATA_DIR = dir;
   localTransport.fetch = async () => new Response('{}');
   console.error = (...args) => {
     warnings.push(args.join(' '));
@@ -521,6 +523,21 @@ test('repeated journal warnings reset their count after each reporting window', 
   const journal = new PiRequestJournal(dir, async () => {
     throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
   });
+  const readReplayEvents = async () =>
+    (await readFile(join(dir, 'startup.jsonl'), 'utf8').catch(() => ''))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === 'replay_pass_failed');
+  const waitForEvents = async (expected: number) => {
+    for (let n = 0; n < 200; n++) {
+      const events = await readReplayEvents();
+      if (events.length >= expected) return events;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return readReplayEvents();
+  };
   const fixture = piProviderFixture({ journal: { journal } });
   const attempt = async () => {
     await fixture.request(
@@ -532,17 +549,25 @@ test('repeated journal warnings reset their count after each reporting window', 
   try {
     await fixture.start();
     for (let n = 0; n < 3; n++) await attempt();
-    assert.equal(warnings.length, 1);
+    let events = await waitForEvents(1);
+    assert.equal(warnings.length, 0);
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.count, undefined);
     now += 30_001;
     await attempt();
-    assert.equal(warnings.length, 2);
-    assert.match(warnings[1] ?? '', /4 times in 30s/);
+    events = await waitForEvents(2);
+    assert.equal(events.length, 2);
+    assert.equal(events[1]?.count, 4);
     now += 30_001;
     await attempt();
-    assert.equal(warnings.length, 3);
-    assert.match(warnings[2] ?? '', /2 times in 30s/);
+    events = await waitForEvents(3);
+    assert.equal(events.length, 3);
+    assert.equal(events[2]?.count, 2);
+    assert.equal(warnings.length, 0);
   } finally {
     await fixture.shutdown();
+    if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;
+    else process.env.LOOM_DATA_DIR = savedDir;
     localTransport.fetch = fetch;
     console.error = error;
     Date.now = clock;

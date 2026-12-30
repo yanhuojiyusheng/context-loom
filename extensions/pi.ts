@@ -272,7 +272,19 @@ export function createPiProxyExtension(
   }
   const replayAbort = sharedJournal ? sharedJournal.abort : new AbortController();
   const journalWarnings = new Map<string, { count: number; reportedAt: number }>();
-  const warnJournal = (kind: string, text: string) => {
+  const isTimeoutError = (error: unknown) =>
+    error instanceof Error && error.name === 'TimeoutError';
+  // Keep offline spool retries out of Pi's terminal UI; record structured events in the
+  // diagnostic log (`loom logs --source replay`) with the same 30s burst collapsing.
+  const recordJournalDiagnostic = (
+    kind: string,
+    entry: {
+      reason: string;
+      stage?: string;
+      piRequestId?: string;
+      error?: unknown;
+    },
+  ) => {
     const now = Date.now();
     const state = journalWarnings.get(kind);
     const count = state ? state.count + 1 : 1;
@@ -287,55 +299,70 @@ export function createPiProxyExtension(
       if (oldest === undefined) break;
       journalWarnings.delete(oldest);
     }
-    console.error(`[context-loom] ${text}${count > 1 ? ` (${count} times in 30s)` : ''}`);
+    diagnostics.writeDiagnostic({
+      event: 'replay_pass_failed',
+      reason: entry.reason,
+      ...(entry.stage ? { stage: entry.stage } : {}),
+      ...(entry.piRequestId ? { piRequestId: entry.piRequestId } : {}),
+      directoryKey: directoryKey(config.dataDir),
+      ...(count > 1 ? { count } : {}),
+      ...(entry.error !== undefined ? { error: entry.error } : {}),
+    });
   };
   const reasonOf = (error: unknown) => {
-    if (error instanceof Error && error.name === 'TimeoutError')
+    if (isTimeoutError(error))
       return 'Replay confirmation timed out (this can also happen when the service is busy)';
     return error instanceof Error ? error.message : String(error);
   };
   const reportJournalError = (error: unknown) => {
     const cancelled = (cause: unknown) =>
       replayAbort.signal.aborted && cause instanceof Error && cause.name === 'AbortError';
-    // The replay pass reports one failure per operation, so the terminal hint stays truthful.
+    // The replay pass reports one failure per operation, so diagnostics stay truthful.
     const failures = error instanceof PiJournalReplayError ? error.failures : [];
     if (!failures.length) {
       if (cancelled(error)) return;
-      const reason = reasonOf(error);
-      warnJournal(`pass|${reason}`, `Offline spool not replayed yet; file kept: ${reason}`);
+      const reason = isTimeoutError(error) ? 'replay_timeout' : 'replay_pass_error';
+      recordJournalDiagnostic(`pass|${reason}`, { reason, error });
       return;
     }
     const seen = new Set<string>();
     for (const failure of failures) {
       if (cancelled(failure.cause)) continue;
-      const reason = reasonOf(failure.cause);
+      const reason =
+        failure.stage === 'cleanup'
+          ? 'journal_cleanup_failed'
+          : failure.stage === 'send'
+            ? isTimeoutError(failure.cause)
+              ? 'replay_timeout'
+              : 'send_failed'
+            : 'journal_read_failed';
       const kind = `${failure.stage}|${reason}`;
       // One replay reports every failing archive; count each kind once per replay.
       if (seen.has(kind)) continue;
       seen.add(kind);
-      const text =
-        failure.stage === 'cleanup'
-          ? `Replay confirmed, but cleaning up the temporary file failed; will retry on the next scan: ${reason}`
-          : failure.stage === 'send'
-            ? `Offline spool confirmation not received; file kept: ${reason}`
-            : failure.stage === 'directory'
-              ? `Failed to read the offline spool directory; file kept: ${reason}`
-              : `Failed to read the offline spool; file kept: ${reason}`;
-      warnJournal(kind, text);
+      recordJournalDiagnostic(kind, {
+        reason,
+        stage: failure.stage,
+        ...(failure.piRequestId ? { piRequestId: failure.piRequestId } : {}),
+        error: failure.cause,
+      });
     }
   };
   const reportJournalWriteError = (error: unknown) => {
-    const reason = reasonOf(error);
-    warnJournal(`write|${reason}`, `Failed to write the offline spool: ${reason}`);
+    recordJournalDiagnostic('write|journal_write_failed', {
+      reason: 'journal_write_failed',
+      stage: 'write',
+      error,
+    });
   };
   // Used when only the terminal marker could not be written: the archive stays and the next scan
   // still sees a live owner, so the failure must stay visible in diagnostics.
   const reportAbandonError = (error: unknown) => {
-    const reason = reasonOf(error);
-    warnJournal(
-      `terminal|${reason}`,
-      `Failed to write the offline spool terminal marker; file kept: ${reason}`,
-    );
+    recordJournalDiagnostic('terminal|journal_write_failed', {
+      reason: 'journal_write_failed',
+      stage: 'terminal',
+      error,
+    });
   };
   const sharedMember: SharedJournalMember | undefined = sharedJournal
     ? { ready: () => ready && !stopped, reportError: reportJournalError }
@@ -864,7 +891,8 @@ export function createPiProxyExtension(
       else registration.deactivate?.();
     }
     providers.clear();
-    await Promise.all([stopJournal, diagnostics.flush(500)]);
+    await stopJournal;
+    await diagnostics.flush(500);
   });
   for (const event of [
     'message_end',

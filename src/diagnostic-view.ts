@@ -206,6 +206,9 @@ function writeMessage(event: Record<string, unknown>, reason: string | undefined
 }
 
 function replayPassMessage(reason: string | undefined): string {
+  if (reason === 'replay_timeout') return 'Replay confirmation timed out; offline spool file kept';
+  if (reason === 'send_failed') return 'Offline spool confirmation not received; file kept';
+  if (reason === 'journal_write_failed') return 'Failed to write offline spool';
   if (reason === 'journal_read_failed') return 'Failed to read replay spool';
   if (reason === 'journal_cleanup_failed')
     return 'Replay confirmed; failed to clean up temporary file';
@@ -309,11 +312,18 @@ export function shortLine(event: Record<string, unknown>, order = 0): string {
   const dirless = order === 2 && !text(event.directoryKey);
   const note = dirless ? '  fallback log, data directory unknown' : '';
   const stage = diagnosticStage(event.stage);
+  const repeat =
+    event.event === 'replay_pass_failed' &&
+    typeof event.count === 'number' &&
+    Number.isSafeInteger(event.count) &&
+    event.count > 1
+      ? ` (${event.count} times in 30s)`
+      : '';
   const probe =
     event.event === 'startup_failed' && event.listenProbe === 'timeout'
       ? '  TCP probe timed out'
       : '';
-  return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${stage ? ` [${stage}]` : ''}${probe}${ids}${note}`;
+  return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${stage ? ` [${stage}]` : ''}${repeat}${probe}${ids}${note}`;
 }
 
 export function matchesFilters(

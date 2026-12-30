@@ -1,7 +1,7 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -93,13 +93,15 @@ test('a healthy HTTP service confirms committed archives while its writer is blo
   }
 });
 
-test('Pi merges repeated confirmation timeouts and reports their cumulative count', async () => {
+test('Pi logs repeated confirmation timeouts to diagnostics without printing to stderr', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-journal-warning-'));
+  const savedDir = process.env.LOOM_DATA_DIR;
   const fetch = localTransport.fetch;
   const error = console.error;
   const clock = Date.now;
   let now = 100_000;
   const warnings: string[] = [];
+  process.env.LOOM_DATA_DIR = dir;
   localTransport.fetch = async () => new Response('{}');
   console.error = (...args) => {
     warnings.push(args.join(' '));
@@ -108,6 +110,21 @@ test('Pi merges repeated confirmation timeouts and reports their cumulative coun
   const journal = new PiRequestJournal(dir, async () => {
     throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
   });
+  const readReplayEvents = async () =>
+    (await readFile(join(dir, 'startup.jsonl'), 'utf8').catch(() => ''))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === 'replay_pass_failed');
+  const waitForEvents = async (expected: number) => {
+    for (let n = 0; n < 200; n++) {
+      const events = await readReplayEvents();
+      if (events.length >= expected) return events;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return readReplayEvents();
+  };
   const fixture = piProviderFixture({ journal: { journal } });
   try {
     await fixture.start();
@@ -115,15 +132,25 @@ test('Pi merges repeated confirmation timeouts and reports their cumulative coun
       await completeAttempt(fixture);
       await journal.replay().catch(() => undefined);
     }
-    assert.equal(warnings.length, 1, 'identical retries must not print a line every time');
+    let events = await waitForEvents(1);
+    assert.equal(warnings.length, 0, 'offline spool retries must not print to Pi stderr');
+    assert.equal(events.length, 1, 'identical retries must not log a line every time');
+    assert.equal(events[0]?.reason, 'replay_timeout');
+    assert.equal(events[0]?.stage, 'send');
+    assert.equal(events[0]?.count, undefined);
     now += 30_001;
     await completeAttempt(fixture);
     await journal.replay().catch(() => undefined);
-    assert.equal(warnings.length, 2);
-    assert.match(warnings[1] ?? '', /4 times in 30s/);
-    assert.equal((await readdir(dir)).length, 8, 'unconfirmed archives must remain on disk');
+    events = await waitForEvents(2);
+    assert.equal(warnings.length, 0);
+    assert.equal(events.length, 2);
+    assert.equal(events[1]?.reason, 'replay_timeout');
+    assert.equal(events[1]?.count, 4);
+    assert.equal((await readdir(dir)).filter((name) => name.endsWith('.json')).length, 8);
   } finally {
     await fixture.shutdown();
+    if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;
+    else process.env.LOOM_DATA_DIR = savedDir;
     localTransport.fetch = fetch;
     console.error = error;
     Date.now = clock;
@@ -198,15 +225,25 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     return new Response(JSON.stringify({ persisted: true }));
   };
   const fixture = piProviderFixture({ journal: {} });
+  const readCleanupEvents = async () =>
+    (await readFile(join(dir, 'startup.jsonl'), 'utf8').catch(() => ''))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === 'replay_pass_failed');
   const settle = async (ready: () => Promise<boolean>) => {
     for (let n = 0; n < 300 && !(await ready()); n++) await new Promise((r) => setTimeout(r, 10));
   };
   try {
     await fixture.start();
     await completeAttempt(fixture);
-    await settle(async () => warnings.length > 0);
-    assert.equal(warnings.length, 1, 'one operation reports one hint');
-    assert.match(warnings[0] ?? '', /Replay confirmed, but cleaning up the temporary file failed/);
+    await settle(async () => (await readCleanupEvents()).length > 0);
+    const events = await readCleanupEvents();
+    assert.equal(warnings.length, 0, 'cleanup failure must stay in diagnostic log, not Pi stderr');
+    assert.equal(events.length, 1, 'one operation logs one diagnostic');
+    assert.equal(events[0]?.reason, 'journal_cleanup_failed');
+    assert.equal(events[0]?.stage, 'cleanup');
     assert.equal(replayCalls, 1, 'the archive was confirmed once');
     assert.ok(confirmed, 'the fixture must observe the ACK');
     assert.deepEqual((await readdir(pending)).sort(), [
@@ -220,11 +257,8 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     await settle(async () => (await readdir(pending)).length === 0);
     assert.deepEqual(await readdir(pending), []);
     assert.equal(replayCalls, 1, 'cleanup retry never re-sends the archive');
-    assert.equal(warnings.length, 1, 'a repaired cleanup is silent');
-    assert.equal(
-      warnings.some((line) => line.includes('not replayed yet')),
-      false,
-    );
+    assert.equal((await readCleanupEvents()).length, 1, 'a repaired cleanup is silent');
+    assert.equal(warnings.length, 0);
   } finally {
     await fixture.shutdown();
     if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;

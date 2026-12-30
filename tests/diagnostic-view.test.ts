@@ -211,6 +211,16 @@ test('renders legacy and current events as bounded short lines with safe IDs', (
     shortLine({ event: 'replay_pass_failed', reason: 'journal_cleanup_failed' }),
     /Replay confirmed; failed to clean up temporary file/u,
   );
+  assert.equal(
+    shortLine({
+      event: 'replay_pass_failed',
+      reason: 'replay_timeout',
+      stage: 'send',
+      count: 4,
+      piRequestId: pi,
+    }),
+    `unknown time WARN  replay  Replay confirmation timed out; offline spool file kept [send] (4 times in 30s)  pi=${pi}`,
+  );
   assert.match(shortLine({ event: 'replay_saved', status: 'error' }), /Replayed error record/u);
   assert.match(
     shortLine({ event: 'replay_saved', reason: 'interrupted' }),

@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Pi extension offline spool retry/cleanup failures (such as `Replay confirmation timed out`) are now written as structured `replay_pass_failed` events to the diagnostic log (`loom logs --source replay`) instead of printing `[context-loom] Offline spool ...` lines to Pi's terminal UI.
 - Visual polish across the web UI: Home session titles use a lighter weight so the table reads less heavy, dark-theme context token map tiles are brighter with subtle category outlines, Request Usage cards drop the trailing colon from their labels (plain text and screen readers still read "Input Tokens: 100"), and stray font sizes, corner radii, and transition timings now follow the shared design tokens.
 
 ### Fixed
