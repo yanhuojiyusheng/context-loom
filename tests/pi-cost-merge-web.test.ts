@@ -150,3 +150,111 @@ test('web chart preserves independent non-Pi complete replies and pi-history dup
   assert.equal(charts.mergeCostRecords(twoHistory, []).length, 2);
   assert.equal(reconcileSessionRecords([], twoHistory).length, 2);
 });
+
+test('web chart pairs missing responseId offline/history copies with matching tokens and time', async () => {
+  const charts = await loadCharts();
+  const base = {
+    sessionId: '[REDACTED]',
+    complete: true,
+    branchId: 'u1',
+    createdAt: '2026-11-14T00:00:10Z',
+    model: 'deepseek-chat',
+    provider: 'deepseek',
+    usage: { prompt_tokens: 100, cached_tokens: 20, completion_tokens: 5 },
+  };
+  const offline = {
+    ...base,
+    id: 'off',
+    source: 'pi-offline',
+    cost: { amount: 3 },
+  } as unknown as Summary;
+  const imported = {
+    ...base,
+    id: 'imp',
+    source: 'pi-history',
+    createdAt: '2026-11-14T00:00:11Z',
+    cost: { amount: 1 },
+  } as unknown as Summary;
+  for (const actual of [
+    [offline, imported],
+    [imported, offline],
+  ]) {
+    const merged = charts.mergeCostRecords(actual, []);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0]?.source, 'pi-offline');
+    assert.deepEqual(merged[0]?.cost, { amount: 3 });
+    const backend = reconcileSessionRecords([], actual);
+    assert.equal(backend.length, 1);
+    assert.equal(backend[0]?.source, 'pi-offline');
+    assert.deepEqual(backend[0]?.cost, { amount: 3 });
+  }
+  for (const conflict of [
+    { ...imported, responseId: 'other' },
+    { ...offline, responseId: 'known' },
+    { ...imported, model: 'other-model' },
+    { ...imported, provider: 'openrouter' },
+    { ...imported, createdAt: '2026-11-14T00:00:09Z' },
+    { ...imported, createdAt: 'bad' },
+    { ...imported, complete: false },
+    { ...imported, branchId: 'u2' },
+    { ...imported, createdAt: undefined },
+  ] as unknown as Summary[]) {
+    assert.equal(charts.mergeCostRecords([offline, conflict], []).length, 2);
+    assert.equal(reconcileSessionRecords([], [offline, conflict]).length, 2);
+  }
+  const secondOffline = { ...offline, id: 'off-2' };
+  assert.equal(charts.mergeCostRecords([offline, secondOffline, imported], []).length, 3);
+  assert.equal(reconcileSessionRecords([], [offline, secondOffline, imported]).length, 3);
+});
+
+test('web chart allows missing responseId routing/response model aliases without pricing provider fallback', async () => {
+  const charts = await loadCharts();
+  const usage = { prompt_tokens: 100, cached_tokens: 20, completion_tokens: 5 };
+  const offline = {
+    sessionId: '[REDACTED]',
+    complete: true,
+    branchId: 'u1',
+    createdAt: '2026-11-14T00:00:10Z',
+    model: 'workbuddy/deepseek-v4.1-flash',
+    responseModel: 'deepseek/deepseek-v4.1-flash',
+    usage,
+    id: 'off',
+    source: 'pi-offline',
+    cost: { amount: 3, provider: 'deepseek' },
+  } as unknown as Summary;
+  const imported = {
+    sessionId: '[REDACTED]',
+    complete: true,
+    branchId: 'u1',
+    createdAt: '2026-11-14T00:00:11Z',
+    provider: 'workbuddy',
+    responseModel: 'workbuddy/deepseek-v4.1-flash',
+    usage,
+    id: 'imp',
+    source: 'pi-history',
+    cost: { amount: 1 },
+  } as unknown as Summary;
+  for (const actual of [
+    [offline, imported],
+    [imported, offline],
+  ]) {
+    assert.equal(charts.mergeCostRecords(actual, []).length, 1);
+    assert.equal(charts.mergeCostRecords(actual, [])[0]?.source, 'pi-offline');
+    assert.equal(reconcileSessionRecords([], actual).length, 1);
+  }
+  const independent = {
+    ...imported,
+    id: 'imp-2',
+    responseModel: 'other/model',
+    provider: undefined,
+  } as unknown as Summary;
+  assert.equal(charts.mergeCostRecords([offline, independent], []).length, 2);
+  assert.equal(reconcileSessionRecords([], [offline, independent]).length, 2);
+  const providerConflict = {
+    ...offline,
+    id: 'off-2',
+    provider: 'openrouter',
+  } as unknown as Summary;
+  assert.equal(charts.mergeCostRecords([providerConflict, imported], []).length, 2);
+  assert.equal(reconcileSessionRecords([], [providerConflict, imported]).length, 2);
+});

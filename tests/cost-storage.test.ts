@@ -2788,6 +2788,105 @@ test('repeated Loom deletion keeps new Pi history after offline pair dedupe', ()
   }
 });
 
+test('missing responseId Pi offline/history/source copies count once', () => {
+  const storage = new Storage(':memory:');
+  const timestamp = '2026-11-01T00:00:00Z';
+  const model = 'workbuddy/deepseek-v4.1-flash';
+  const responseModel = 'deepseek/deepseek-v4.1-flash';
+  const single = 0.15;
+  const usage = {
+    input: 1_000_000,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 1_000_000,
+  };
+  const raw = {
+    type: 'message',
+    message: {
+      role: 'assistant',
+      model,
+      responseModel,
+      usage,
+      content: [{ type: 'text', text: 'R1' }],
+    },
+  };
+  const source = {
+    id: 'p1',
+    sessionId: 'pi-noid',
+    path: '/p1',
+    root: '/',
+    identity: 'p1',
+    status: 'missing' as const,
+  };
+  try {
+    storage.putPiSource(source);
+    storage.commitPiBatch({
+      sourceId: 'p1',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 2,
+      entries: [
+        {
+          id: 'u1',
+          parentId: null,
+          type: 'message',
+          timestamp,
+          offset: 0,
+          raw: { type: 'message', message: { role: 'user', content: 'R1' } },
+        },
+        { id: 'h1', parentId: 'u1', type: 'message', timestamp, offset: 1, raw },
+      ],
+    });
+    assert.equal(
+      storage.replayPiRequestOutcome({
+        id: '11111111-1111-4111-8111-111111111111',
+        sessionId: 'pi-noid',
+        branchId: 'u1',
+        createdAt: timestamp,
+        request: { model, messages: [{ role: 'user', content: 'R1' }] },
+        assistant: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'R1' }],
+          model,
+          responseModel,
+          stopReason: 'stop',
+          usage,
+        },
+      }).kind,
+      'saved',
+    );
+    const parsed = parsePiHistory(
+      Buffer.from(
+        `${[
+          { type: 'session', version: 3, id: 'a' },
+          {
+            type: 'message',
+            id: 'u1',
+            parentId: null,
+            timestamp,
+            message: { role: 'user', content: 'R1' },
+          },
+          { ...raw, id: 'h1', parentId: 'u1', timestamp },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join('\n')}\n`,
+      ),
+    );
+    const [imported] = [...reconstructPiRequests(source, parsed.entries)];
+    assert(imported);
+    assert.equal(storage.importPiRequest(imported), 'imported');
+    const totals = storage.listSessionCostTotals();
+    assert.equal(totals.length, 1);
+    assert.equal(totals[0]?.count, 1);
+    assert.equal(totals[0]?.covered, 1);
+    assert.equal(totals[0]?.inputTokens, 1_000_000);
+    assert.ok(Math.abs((totals[0]?.amount ?? 0) - single) < 1e-9);
+  } finally {
+    storage.close();
+  }
+});
+
 test('deleting an active Pi source next to a Loom snapshot preserves the Loom row and its records', () => {
   const {
     storage,

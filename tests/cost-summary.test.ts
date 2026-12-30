@@ -474,3 +474,86 @@ test('reconcile preserves independent non-Pi complete replies with the same resp
   ];
   assert.equal(reconcileSessionRecords([], twoHistory).length, 2);
 });
+
+test('missing responseId pi pairs require unambiguous matching tokens, time, model and provider', () => {
+  const base = {
+    branchId: 'u1',
+    complete: true,
+    source: 'pi-history',
+    createdAt: '2026-11-01T00:00:01Z',
+    model: 'deepseek-chat',
+    provider: 'deepseek',
+    usage: { prompt_tokens: 100, cached_tokens: 20, completion_tokens: 5 },
+    cost: { amount: 1 },
+  };
+  const offline = {
+    ...base,
+    source: 'pi-offline',
+    createdAt: '2026-11-01T00:00:00Z',
+    cost: { amount: 3 },
+  };
+  for (const actual of [
+    [offline, { ...base }],
+    [{ ...base }, offline],
+  ]) {
+    assert.equal(reconcileSessionRecords([], actual).length, 1);
+    assert.equal(reconcileSessionRecords([], actual)[0]?.source, 'pi-offline');
+    assert.deepEqual(sumSessionCosts([], actual), { amount: 3, covered: 1, count: 1 });
+  }
+  for (const conflict of [
+    { ...base, responseId: 'other' },
+    { ...offline, responseId: 'known' },
+    { ...base, model: 'other-model' },
+    { ...base, provider: 'openrouter' },
+    { ...base, createdAt: '2026-10-01T00:00:00Z' },
+    { ...base, createdAt: 'bad' },
+    { ...base, complete: false },
+    { ...base, branchId: 'u2' },
+    { ...base, branchId: null },
+    { ...base, usage: { prompt_tokens: 100, cached_tokens: 20 } },
+    { ...base, createdAt: undefined },
+  ]) {
+    assert.equal(reconcileSessionRecords([], [offline, conflict]).length, 2);
+  }
+  const secondHistory = { ...base, cost: { amount: 2 } };
+  assert.equal(reconcileSessionRecords([], [offline, secondHistory, { ...base }]).length, 3);
+});
+
+test('missing responseId pi pairs allow routing/response model aliases without pricing provider fallback', () => {
+  const usage = { prompt_tokens: 100, cached_tokens: 20, completion_tokens: 5 };
+  const offline = {
+    branchId: 'u1',
+    complete: true,
+    source: 'pi-offline',
+    createdAt: '2026-11-01T00:00:00Z',
+    model: 'workbuddy/deepseek-v4.1-flash',
+    responseModel: 'deepseek/deepseek-v4.1-flash',
+    usage,
+    cost: { amount: 3, provider: 'deepseek' },
+  };
+  const history = {
+    branchId: 'u1',
+    complete: true,
+    source: 'pi-history',
+    createdAt: '2026-11-01T00:00:01Z',
+    provider: 'workbuddy',
+    responseModel: 'workbuddy/deepseek-v4.1-flash',
+    usage,
+    cost: { amount: 1 },
+  };
+  for (const actual of [
+    [offline, history],
+    [history, offline],
+  ]) {
+    assert.equal(reconcileSessionRecords([], actual).length, 1);
+    assert.equal(reconcileSessionRecords([], actual)[0]?.source, 'pi-offline');
+  }
+  assert.equal(
+    reconcileSessionRecords([], [offline, { ...history, responseModel: 'other/model' }]).length,
+    2,
+  );
+  assert.equal(
+    reconcileSessionRecords([], [{ ...offline, provider: 'openrouter' }, history]).length,
+    2,
+  );
+});

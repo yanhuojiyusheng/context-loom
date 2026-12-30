@@ -104,18 +104,63 @@ function matches(history: CostRecord, actual: CostRecord): boolean {
     left.every((x, i) => x !== undefined && x === right[i])
   );
 }
+function responseIdOf(record: CostRecord): string | undefined {
+  return typeof record.responseId === 'string' && record.responseId ? record.responseId : undefined;
+}
+function replyModels(record: CostRecord): string[] {
+  return [
+    ...new Set(
+      [nonEmptyString(record.model), nonEmptyString(record.responseModel)].filter(
+        (value): value is string => value !== undefined,
+      ),
+    ),
+  ];
+}
+function replyProvider(record: CostRecord): string | undefined {
+  return nonEmptyString(record.provider);
+}
+function unknownResponseIdPairCompatible(offline: CostRecord, history: CostRecord): boolean {
+  const actualTime = Date.parse(String(offline.createdAt ?? '')),
+    historyTime = Date.parse(String(history.createdAt ?? ''));
+  if (!Number.isFinite(actualTime) || !Number.isFinite(historyTime) || historyTime < actualTime)
+    return false;
+  const offlineModels = replyModels(offline),
+    historyModels = replyModels(history);
+  if (
+    offlineModels.length &&
+    historyModels.length &&
+    !offlineModels.some((model) => historyModels.includes(model))
+  )
+    return false;
+  const offlineProvider = replyProvider(offline),
+    historyProvider = replyProvider(history);
+  return !(offlineProvider && historyProvider && offlineProvider !== historyProvider);
+}
 /**
  * Keep the captured offline archive when one reply has exactly one complete
  * pi-offline copy and one complete pi-history copy on the same branch.
- * Other duplicate shapes stay untouched for the conservative matcher below.
+ * Missing response IDs pair only on identical complete token usage, and stay
+ * ambiguous unless time and model/provider evidence is compatible too.
  */
 function dedupePiOfflineHistoryPairs(actual: CostRecord[]): CostRecord[] {
   const groups = new Map<string, number[]>();
   actual.forEach((record, index) => {
     if (record.complete !== true) return;
-    if (typeof record.responseId !== 'string' || !record.responseId) return;
     if (record.source !== 'pi-offline' && record.source !== 'pi-history') return;
-    const key = JSON.stringify([record.responseId, record.branchId ?? null]);
+    const responseId = responseIdOf(record);
+    let key: string | undefined;
+    if (responseId) key = JSON.stringify(['id', responseId, record.branchId ?? null]);
+    else if (
+      record.responseId === undefined ||
+      record.responseId === null ||
+      record.responseId === ''
+    ) {
+      const branch = nonEmptyString(record.branchId),
+        parts = tokens(record.usage);
+      if (branch && parts.every((value) => value !== undefined))
+        key = JSON.stringify(['reply', branch, ...parts]);
+    }
+    if (!key) return;
     const group = groups.get(key);
     if (group) group.push(index);
     else groups.set(key, [index]);
@@ -124,9 +169,15 @@ function dedupePiOfflineHistoryPairs(actual: CostRecord[]): CostRecord[] {
   for (const group of groups.values()) {
     const offline = group.filter((i) => actual[i]?.source === 'pi-offline');
     const history = group.filter((i) => actual[i]?.source === 'pi-history');
-    const historyIndex = history[0];
-    if (offline.length === 1 && history.length === 1 && historyIndex !== undefined)
-      skipped.add(historyIndex);
+    const offlineIndex = offline[0],
+      historyIndex = history[0];
+    if (offline.length !== 1 || history.length !== 1) continue;
+    if (offlineIndex === undefined || historyIndex === undefined) continue;
+    const off = actual[offlineIndex],
+      hist = actual[historyIndex];
+    if (!off || !hist) continue;
+    if (!responseIdOf(off) && !unknownResponseIdPairCompatible(off, hist)) continue;
+    skipped.add(historyIndex);
   }
   return skipped.size ? actual.filter((_, i) => !skipped.has(i)) : actual;
 }
