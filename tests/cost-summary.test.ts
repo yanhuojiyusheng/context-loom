@@ -5,6 +5,7 @@ import {
   modelUsageByDay,
   providerLabel,
   reconcileSessionRecords,
+  reconcileSessionRecordsWithUnmatched,
   sumSessionCosts,
 } from '../src/cost-summary.ts';
 
@@ -375,6 +376,40 @@ test('exact complete pi-offline/pi-history pair merges once and keeps the offlin
         count: 1,
       });
     }
+  }
+});
+
+test('reconcile reports unmatched history separately after offline pair dedupe', () => {
+  const base = {
+    responseId: 'R1',
+    branchId: 'user',
+    complete: true,
+    usage: { prompt_tokens: 135, cached_tokens: 30, completion_tokens: 20 },
+  };
+  const history = [
+    { ...base, history: true, historyParentId: 'user', cost: { amount: 1 } },
+    {
+      ...base,
+      responseId: 'R2',
+      history: true,
+      historyParentId: 'h1',
+      cost: { amount: 1 },
+    },
+  ];
+  const actual = [
+    { ...base, source: 'pi-offline', cost: { amount: 1 } },
+    { ...base, source: 'pi-history', cost: { amount: 1 } },
+  ];
+  for (const order of [actual, [...actual].reverse()]) {
+    const result = reconcileSessionRecordsWithUnmatched(history, order);
+    assert.deepEqual(
+      result.unmatchedHistory.map((record) => record.responseId),
+      ['R2'],
+    );
+    assert.equal(result.records.length, 2);
+    assert.equal(result.records[0]?.responseId, 'R2');
+    assert.equal(result.records[1]?.responseId, 'R1');
+    assert.equal(result.records[1]?.source, 'pi-offline');
   }
 });
 

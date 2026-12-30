@@ -131,12 +131,27 @@ function dedupePiOfflineHistoryPairs(actual: CostRecord[]): CostRecord[] {
   return skipped.size ? actual.filter((_, i) => !skipped.has(i)) : actual;
 }
 
+export type ReconciledSessionRecords = {
+  records: CostRecord[];
+  unmatchedHistory: CostRecord[];
+};
+
 /** Count a reply once only when both sides have exactly one matching candidate. */
 export function reconcileSessionRecords(history: CostRecord[], actual: CostRecord[]): CostRecord[] {
+  return reconcileSessionRecordsWithUnmatched(history, actual).records;
+}
+
+export function reconcileSessionRecordsWithUnmatched(
+  history: CostRecord[],
+  actual: CostRecord[],
+): ReconciledSessionRecords {
   return reconcileUniqueSessionRecords(history, dedupePiOfflineHistoryPairs(actual));
 }
 
-function reconcileUniqueSessionRecords(history: CostRecord[], actual: CostRecord[]): CostRecord[] {
+function reconcileUniqueSessionRecords(
+  history: CostRecord[],
+  actual: CostRecord[],
+): ReconciledSessionRecords {
   const key = (item: CostRecord, isHistory: boolean) => {
     const branch = isHistory ? item.historyParentId : item.branchId;
     const parts = tokens(item.usage);
@@ -177,10 +192,12 @@ function reconcileUniqueSessionRecords(history: CostRecord[], actual: CostRecord
   const historyMatches = history.map((item) => candidates(item, true));
   const actualMatches = actual.map((item) => candidates(item, false));
   const values: CostRecord[] = [];
+  const unmatchedHistory: CostRecord[] = [];
   for (const [i, item] of history.entries()) {
     const target = historyMatches[i];
     const only = target?.length === 1 ? target[0] : undefined;
     if (only !== undefined && actualMatches[only]?.length === 1) continue;
+    unmatchedHistory.push(item);
     values.push(item);
   }
   for (const [i, item] of actual.entries()) {
@@ -205,7 +222,7 @@ function reconcileUniqueSessionRecords(history: CostRecord[], actual: CostRecord
       cost,
     });
   }
-  return values;
+  return { records: values, unmatchedHistory };
 }
 
 function nonEmptyString(value: unknown): string | undefined {

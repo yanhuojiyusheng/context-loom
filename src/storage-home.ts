@@ -9,6 +9,7 @@ import {
   modelLabel,
   providerLabel,
   reconcileSessionRecords,
+  reconcileSessionRecordsWithUnmatched,
   sumSessionCosts,
   sumUsage,
 } from './cost-summary.ts';
@@ -1576,11 +1577,10 @@ export function deleteHomeSessions(
                     createdAt: record.createdAt,
                   }));
                 if (oldActual.length > 0) {
-                  const reconciled = reconcileSessionRecords(providedHistory, oldActual);
-                  const unmatchedHistory = Math.max(0, reconciled.length - oldActual.length);
-                  historyForSnapshot = reconciled.slice(0, unmatchedHistory) as Array<
-                    Record<string, unknown>
-                  >;
+                  historyForSnapshot = reconcileSessionRecordsWithUnmatched(
+                    providedHistory,
+                    oldActual,
+                  ).unmatchedHistory as Array<Record<string, unknown>>;
                 }
               }
               clearCostTotals(sessionId);

@@ -8,6 +8,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { costCacheVersion } from '../src/cost.ts';
+import { parsePiHistory } from '../src/pi-history.ts';
+import { reconstructPiRequests } from '../src/pi-reconstructed.ts';
 import { Storage } from '../src/storage.ts';
 
 /** Counts capture reads (the joined records query) without changing what the query returns. */
@@ -2651,6 +2653,136 @@ test('missing Pi source with Loom snapshot keeps repeated-delete and post-snapsh
     assert.equal(storage.list(['a']).length, 0);
     near(overview(), 3 * single);
     near(lineSum(), 0);
+  } finally {
+    storage.close();
+  }
+});
+
+test('repeated Loom deletion keeps new Pi history after offline pair dedupe', () => {
+  const storage = new Storage(':memory:');
+  const timestamp = '2026-11-01T00:00:00Z';
+  const model = 'workbuddy/deepseek-v4.1-flash';
+  const single = 0.15;
+  const raw = (responseId: string) => ({
+    type: 'message',
+    message: {
+      role: 'assistant',
+      model,
+      responseModel: model,
+      responseId,
+      usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      content: [{ type: 'text', text: responseId }],
+    },
+  });
+  const drain = () => {
+    for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+    assert.fail('home cache did not drain');
+  };
+  const overview = () =>
+    storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+  const trashRow = () =>
+    storage
+      .homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash')
+      .rows.find((row) => row.key === 'session:a');
+  const near = (actual: number, expected: number) =>
+    assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+  const addPiHistory = (
+    entries: Array<{ id: string; parentId: string | null; responseId: string }>,
+    expectedOffset: number,
+  ) =>
+    storage.commitPiBatch({
+      sourceId: 'p1',
+      generation: 0,
+      expectedOffset,
+      offset: expectedOffset + entries.length,
+      entries: entries.map((entry, index) => ({
+        id: entry.id,
+        parentId: entry.parentId,
+        type: 'message' as const,
+        timestamp,
+        offset: expectedOffset + index,
+        raw: raw(entry.responseId),
+      })),
+    });
+  try {
+    const source = {
+      id: 'p1',
+      sessionId: 'a',
+      path: '/p1',
+      root: '/',
+      identity: 'p1',
+      status: 'missing' as const,
+    };
+    storage.putPiSource(source);
+    const request = { model, messages: [{ role: 'user', content: 'R1' }] };
+    assert.equal(
+      storage.replayPiRequestOutcome({
+        id: '11111111-1111-4111-8111-111111111111',
+        sessionId: 'a',
+        branchId: 'u1',
+        createdAt: timestamp,
+        request,
+        assistant: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'R1' }],
+          model,
+          responseModel: model,
+          stopReason: 'stop',
+          responseId: 'R1',
+          usage: {
+            input: 1_000_000,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 1_000_000,
+          },
+        },
+      }).kind,
+      'saved',
+    );
+    const parsed = parsePiHistory(
+      Buffer.from(
+        `${[
+          { type: 'session', version: 3, id: 'a' },
+          {
+            type: 'message',
+            id: 'u1',
+            parentId: null,
+            timestamp,
+            message: { role: 'user', content: 'R1' },
+          },
+          { ...raw('R1'), id: 'h1', parentId: 'u1', timestamp },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join('\n')}\n`,
+      ),
+    );
+    const [imported] = [...reconstructPiRequests(source, parsed.entries)];
+    assert(imported);
+    assert.equal(storage.importPiRequest(imported), 'imported');
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), single);
+    addPiHistory(
+      [
+        { id: 'h1', parentId: null, responseId: 'R1' },
+        { id: 'h2', parentId: 'h1', responseId: 'R2' },
+      ],
+      0,
+    );
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    assert.equal(trashRow()?.cost.count, 2);
+    assert.equal(trashRow()?.cost.covered, 2);
+    near(Number(trashRow()?.cost.amount ?? -1), 2 * single);
+    near(overview(), 2 * single);
+    addPiHistory([{ id: 'h3', parentId: 'h2', responseId: 'R3' }], 2);
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    assert.equal(trashRow()?.cost.count, 3);
+    assert.equal(trashRow()?.cost.covered, 3);
+    near(Number(trashRow()?.cost.amount ?? -1), 3 * single);
+    near(overview(), 3 * single);
   } finally {
     storage.close();
   }
