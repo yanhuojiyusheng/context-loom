@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  type ContextAnchor,
   type ContextEditPlan,
   previewContextEdit,
   rewriteRequestPayload,
@@ -17,6 +18,17 @@ function assertPreviewMatchesRewrite(
   assert.equal(preview.strippedReasoningCount, rewritten.summary.strippedReasoningCount);
   assert.equal(preview.unmatchedOps, rewritten.summary.unmatchedOps);
   assert.equal(preview.earliestChangedIndex, rewritten.summary.earliestChangedIndex);
+}
+
+function assertLegacyPreviewMatchesRewrite(
+  preview: ReturnType<typeof previewContextEdit>,
+  rewritten: ReturnType<typeof rewriteRequestPayload>,
+) {
+  assert.equal(preview.deletedCount, rewritten.summary.deletedCount);
+  assert.equal(preview.modifiedCount, rewritten.summary.modifiedCount);
+  assert.equal(preview.placeholderCount, rewritten.summary.placeholderCount);
+  assert.equal(preview.strippedReasoningCount, rewritten.summary.strippedReasoningCount);
+  assert.equal(preview.unmatchedOps, rewritten.summary.unmatchedOps);
 }
 
 test('Responses Pi current grouped rewrite applies multi-op edits to split reasoning/text/function_call items', () => {
@@ -184,6 +196,187 @@ test('Responses Pi current block delete removes a text-less assistant call and i
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
   ]);
   assert.equal(rewritten.payload.instructions, 'sys');
+});
+
+test('Responses legacy per-item single tool_call anchor pairs its tool result in preview and rewrite', () => {
+  const canonical: Record<string, unknown>[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [],
+      tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'bash', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_a', name: 'bash', content: 'out a' },
+  ];
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'function_call', id: 'fc_a', call_id: 'call_a', name: 'bash', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_a', output: 'out a' },
+    ],
+  };
+  const legacyPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'delete-a',
+        op: 'delete',
+        anchor: {
+          kind: 'tool_call',
+          callId: 'call_a',
+          baseline: undefined,
+        } as unknown as ContextAnchor,
+      },
+    ],
+  };
+  const preview = previewContextEdit(canonical, legacyPlan, {
+    baselineSource: 'pi-current',
+    legacyResponsesPerItem: true,
+  });
+  const rewritten = rewriteRequestPayload(payload, legacyPlan, { appliedRevision: 1 });
+  assert.equal(preview.deletedCount, 2);
+  assert.equal(preview.modifiedCount, 0);
+  assert.equal(preview.deletedCount, rewritten.summary.deletedCount);
+  assert.equal(preview.modifiedCount, rewritten.summary.modifiedCount);
+  assert.equal(preview.unmatchedOps, 0);
+  assert.deepEqual(
+    preview.items.map((item) => item.status),
+    ['unchanged', 'unchanged', 'paired-deleted', 'paired-deleted'],
+  );
+  assert.deepEqual(rewritten.payload.input, [payload.input[0]]);
+});
+
+test('Responses legacy per-item tool_call anchors pair single and parallel tool results in preview', () => {
+  const canonical: Record<string, unknown>[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [],
+      tool_calls: [
+        { id: 'call_a', type: 'function', function: { name: 'bash', arguments: '{}' } },
+        { id: 'call_b', type: 'function', function: { name: 'read', arguments: '{}' } },
+      ],
+    },
+    { role: 'tool', tool_call_id: 'call_a', name: 'bash', content: 'out a' },
+    { role: 'tool', tool_call_id: 'call_b', name: 'read', content: 'out b' },
+  ];
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      {
+        type: 'function_call',
+        id: 'fc_a',
+        call_id: 'call_a',
+        name: 'bash',
+        arguments: '{}',
+      },
+      {
+        type: 'function_call',
+        id: 'fc_b',
+        call_id: 'call_b',
+        name: 'read',
+        arguments: '{}',
+      },
+      { type: 'function_call_output', call_id: 'call_a', output: 'out a' },
+      { type: 'function_call_output', call_id: 'call_b', output: 'out b' },
+    ],
+  };
+  const cases: Array<{
+    name: string;
+    ops: ContextEditPlan['ops'];
+    statuses: string[];
+    expectedDeleted: number;
+    expectedModified: number;
+    expectedInput: string[];
+  }> = [
+    {
+      name: 'parallel first call',
+      ops: [
+        {
+          id: 'delete-a',
+          op: 'delete',
+          anchor: { kind: 'tool_call', callId: 'call_a', baseline: 'pi-current' },
+        },
+      ],
+      statuses: ['unchanged', 'unchanged', 'modified', 'paired-deleted', 'unchanged'],
+      expectedDeleted: 2,
+      expectedModified: 0,
+      expectedInput: ['message:user', 'function_call:call_b', 'function_call_output:call_b'],
+    },
+    {
+      name: 'parallel call',
+      ops: [
+        {
+          id: 'delete-b',
+          op: 'delete',
+          anchor: { kind: 'tool_call', callId: 'call_b', baseline: 'pi-current' },
+        },
+      ],
+      statuses: ['unchanged', 'unchanged', 'modified', 'unchanged', 'paired-deleted'],
+      expectedDeleted: 2,
+      expectedModified: 0,
+      expectedInput: ['message:user', 'function_call:call_a', 'function_call_output:call_a'],
+    },
+    {
+      name: 'all parallel calls',
+      ops: [
+        {
+          id: 'delete-a',
+          op: 'delete',
+          anchor: { kind: 'tool_call', callId: 'call_a', baseline: 'pi-current' },
+        },
+        {
+          id: 'delete-b',
+          op: 'delete',
+          anchor: { kind: 'tool_call', callId: 'call_b', baseline: 'pi-current' },
+        },
+      ],
+      statuses: ['unchanged', 'unchanged', 'paired-deleted', 'paired-deleted', 'paired-deleted'],
+      expectedDeleted: 4,
+      expectedModified: 0,
+      expectedInput: ['message:user'],
+    },
+  ];
+  for (const testCase of cases) {
+    const legacyPlan: ContextEditPlan = {
+      presetIds: [],
+      ops: testCase.ops.map((op) => ({
+        ...op,
+        anchor: { ...op.anchor, baseline: undefined },
+      })) as ContextEditPlan['ops'],
+    };
+    const preview = previewContextEdit(canonical, legacyPlan, {
+      baselineSource: 'pi-current',
+      legacyResponsesPerItem: true,
+    });
+    const rewritten = rewriteRequestPayload(payload, legacyPlan, { appliedRevision: 1 });
+    assert.equal(preview.deletedCount, testCase.expectedDeleted, testCase.name);
+    assert.equal(preview.modifiedCount, testCase.expectedModified, testCase.name);
+    assert.equal(preview.deletedCount, rewritten.summary.deletedCount, testCase.name);
+    assert.equal(preview.modifiedCount, rewritten.summary.modifiedCount, testCase.name);
+    assert.equal(preview.unmatchedOps, rewritten.summary.unmatchedOps, testCase.name);
+    assert.deepEqual(
+      preview.items.map((item) => item.status),
+      testCase.statuses,
+      testCase.name,
+    );
+    const input = rewritten.payload.input as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      input.map((item) =>
+        item.type === 'function_call' || item.type === 'function_call_output'
+          ? `${String(item.type)}:${String(item.call_id)}`
+          : `${String(item.type)}:${String(item.role)}`,
+      ),
+      testCase.expectedInput,
+      testCase.name,
+    );
+  }
 });
 
 test('Anthropic Pi current merged parallel tool_result preview and rewrite agree across block deletes and edits', () => {
@@ -834,4 +1027,234 @@ test('Responses Pi current baseline still groups split items for a single merged
   );
   const assistant = input[2] as { content?: Array<{ text?: string }> };
   assert.equal(assistant.content?.[0]?.text, 'edited');
+});
+
+test('Responses legacy per-item deleting a tool_call keeps retained reasoning in preview', () => {
+  const canonical: Record<string, unknown>[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [],
+      reasoning_content: 'secret plan',
+      tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'bash', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_a', name: 'bash', content: 'out a' },
+  ];
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'secret plan' }] },
+      { type: 'function_call', id: 'fc_a', call_id: 'call_a', name: 'bash', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_a', output: 'out a' },
+    ],
+  };
+  const legacyPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'delete-a',
+        op: 'delete',
+        anchor: { kind: 'tool_call', callId: 'call_a' } as unknown as ContextAnchor,
+      },
+    ],
+  };
+  const preview = previewContextEdit(canonical, legacyPlan, {
+    baselineSource: 'pi-current',
+    legacyResponsesPerItem: true,
+  });
+  const rewritten = rewriteRequestPayload(payload, legacyPlan, { appliedRevision: 1 });
+  assertLegacyPreviewMatchesRewrite(preview, rewritten);
+  const assistant = preview.items[2]!;
+  assert.equal(assistant.status, 'modified');
+  assert.ok(assistant.effectiveTokens > 0);
+  assert.deepEqual(assistant.deletedCallIds, ['call_a']);
+  assert.deepEqual(
+    (rewritten.payload.input as Array<Record<string, unknown>>).map((item) => String(item.type)),
+    ['message', 'reasoning'],
+  );
+});
+
+test('Responses legacy per-item deleting an assistant message keeps remaining reasoning and tool calls', () => {
+  const canonical: Record<string, unknown>[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'hi' }],
+      reasoning_content: 'secret plan',
+      tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'bash', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_a', name: 'bash', content: 'out a' },
+  ];
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'secret plan' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] },
+      { type: 'function_call', id: 'fc_a', call_id: 'call_a', name: 'bash', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_a', output: 'out a' },
+    ],
+  };
+  const legacyPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'delete-message',
+        op: 'delete',
+        anchor: { kind: 'message', role: 'assistant', contentHash: 'hash', occurrence: 0 },
+      },
+    ],
+  };
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const assistantAnchor = { ...baseline.items[2]!.anchor } as Record<string, unknown>;
+  delete assistantAnchor.baseline;
+  legacyPlan.ops = [
+    { id: 'delete-message', op: 'delete', anchor: assistantAnchor as unknown as ContextAnchor },
+  ];
+  const preview = previewContextEdit(canonical, legacyPlan, {
+    baselineSource: 'pi-current',
+    legacyResponsesPerItem: true,
+  });
+  const rewritten = rewriteRequestPayload(payload, legacyPlan, { appliedRevision: 1 });
+  assertLegacyPreviewMatchesRewrite(preview, rewritten);
+  const assistant = preview.items[2]!;
+  assert.equal(assistant.status, 'modified');
+  assert.equal(assistant.textCleared, true);
+  assert.equal(assistant.effectiveText, '');
+  assert.ok(assistant.effectiveTokens > 0);
+  assert.equal(preview.items[3]!.status, 'unchanged');
+  assert.deepEqual(
+    (rewritten.payload.input as Array<Record<string, unknown>>).map((item) => String(item.type)),
+    ['message', 'reasoning', 'function_call', 'function_call_output'],
+  );
+});
+
+test('Responses legacy per-item deleting assistant text keeps reasoning when no tool calls exist', () => {
+  const canonical: Record<string, unknown>[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'hi' }],
+      reasoning_content: 'secret plan',
+    },
+  ];
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'secret plan' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] },
+    ],
+  };
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const assistantAnchor = { ...baseline.items[2]!.anchor } as Record<string, unknown>;
+  delete assistantAnchor.baseline;
+  const legacyPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'delete-message', op: 'delete', anchor: assistantAnchor as unknown as ContextAnchor },
+    ],
+  };
+  const preview = previewContextEdit(canonical, legacyPlan, {
+    baselineSource: 'pi-current',
+    legacyResponsesPerItem: true,
+  });
+  const rewritten = rewriteRequestPayload(payload, legacyPlan, { appliedRevision: 1 });
+  assertLegacyPreviewMatchesRewrite(preview, rewritten);
+  const assistant = preview.items[2]!;
+  assert.equal(assistant.status, 'modified');
+  assert.equal(assistant.textCleared, true);
+  assert.ok(assistant.effectiveTokens > 0);
+  assert.deepEqual(
+    (rewritten.payload.input as Array<Record<string, unknown>>).map((item) => String(item.type)),
+    ['message', 'reasoning'],
+  );
+});
+
+test('Responses legacy per-item strip reasoning counts stripped instead of deleted for manual and preset paths', () => {
+  const canonical: Record<string, unknown>[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    { role: 'assistant', content: [], reasoning_content: 'secret thoughts' },
+  ];
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      {
+        type: 'reasoning',
+        id: 'rs_1',
+        summary: [{ type: 'summary_text', text: 'secret thoughts' }],
+      },
+    ],
+  };
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const reasoningAnchor = { ...baseline.items[2]!.anchor } as Record<string, unknown>;
+  delete reasoningAnchor.baseline;
+  const manualPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'strip-reasoning',
+        op: 'strip_reasoning',
+        anchor: reasoningAnchor as unknown as ContextAnchor,
+      },
+    ],
+  };
+  const manualPreview = previewContextEdit(canonical, manualPlan, {
+    baselineSource: 'pi-current',
+    legacyResponsesPerItem: true,
+  });
+  const manualRewritten = rewriteRequestPayload(payload, manualPlan, { appliedRevision: 1 });
+  assertLegacyPreviewMatchesRewrite(manualPreview, manualRewritten);
+  assert.equal(manualPreview.strippedReasoningCount, 1);
+  assert.equal(manualPreview.deletedCount, 0);
+  assert.equal(manualPreview.items[2]!.status, 'reasoning-stripped');
+  assert.equal(manualPreview.items[2]!.effectiveTokens, 0);
+
+  const presetCanonical: Record<string, unknown>[] = [
+    ...canonical,
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+  ];
+  const presetPayload = {
+    ...payload,
+    input: [
+      ...payload.input,
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'next' }] },
+    ],
+  };
+  const presetPlan: ContextEditPlan = {
+    presetIds: ['builtin-strip-old-reasoning'],
+    ops: [],
+  };
+  const presetPreview = previewContextEdit(presetCanonical, presetPlan, {
+    baselineSource: 'pi-current',
+    legacyResponsesPerItem: true,
+  });
+  const presetRewritten = rewriteRequestPayload(presetPayload, presetPlan, { appliedRevision: 1 });
+  assertLegacyPreviewMatchesRewrite(presetPreview, presetRewritten);
+  assert.equal(presetPreview.strippedReasoningCount, 1);
+  assert.equal(presetPreview.deletedCount, 0);
+  assert.equal(presetPreview.items[2]!.status, 'reasoning-stripped');
+  assert.equal(presetPreview.items[2]!.effectiveTokens, 0);
 });

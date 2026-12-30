@@ -1875,3 +1875,596 @@ test('persisted legacy draft on Pi-current Responses stays consistent across pre
     await rm(piDir, { recursive: true, force: true });
   }
 });
+
+test('active legacy no-baseline Pi-current Responses preview matches conservative per-item forwarding and re-apply', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-active-legacy-pi-current-'));
+  const piDir = await realpath(await mkdtemp(join(tmpdir(), 'loom-active-legacy-pi-current-pi-')));
+  const sessionId = 'active-legacy-pi-current';
+  const piJsonl = (...items: unknown[]) =>
+    `${items.map((item) => JSON.stringify(item)).join('\n')}\n`;
+  await writeFile(
+    join(piDir, `${sessionId}.jsonl`),
+    piJsonl(
+      { type: 'session', version: 3, id: sessionId },
+      {
+        type: 'message',
+        id: 'u',
+        parentId: null,
+        message: { role: 'user', content: 'hello' },
+      },
+      {
+        type: 'message',
+        id: 'a',
+        parentId: 'u',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+            { type: 'text', text: 'running' },
+            { type: 'toolCall', id: 'call_a', name: 'bash', arguments: {} },
+          ],
+        },
+      },
+      {
+        type: 'message',
+        id: 't',
+        parentId: 'a',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'call_a',
+          toolName: 'bash',
+          content: [{ type: 'text', text: 'out a' }],
+        },
+      },
+    ),
+  );
+  const receivedBodies: Record<string, unknown>[] = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: `resp-${receivedBodies.length}`,
+          object: 'response',
+          model: 'test-model',
+          status: 'completed',
+          output: [groupedAssistant('ok')],
+          usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+        }),
+      );
+    });
+  });
+  let loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
+  try {
+    await loom.ready();
+    const upstreamBase = await listen(upstream);
+    let loomBase = await listen(loom);
+    const initialRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(initialRes.status, 200);
+    const initial = (await initialRes.json()) as {
+      preview: {
+        baselineSource: string;
+        items: Array<{ anchor: ContextAnchor; originalText: string }>;
+      };
+    };
+    assert.equal(initial.preview.baselineSource, 'pi-current');
+    const assistantItem = initial.preview.items.find(
+      (item) =>
+        item.anchor.kind === 'message' &&
+        item.anchor.role === 'assistant' &&
+        item.originalText === 'running',
+    );
+    assert(assistantItem);
+    const legacyAnchor = { ...assistantItem.anchor } as Record<string, unknown>;
+    delete legacyAnchor.baseline;
+    const legacyPlan = {
+      presetIds: [],
+      ops: [{ id: 'delete-legacy-assistant', op: 'delete', anchor: legacyAnchor }],
+    };
+
+    await closeLoom(loom);
+    const db = new DatabaseSync(join(dir, 'loom.sqlite'));
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO context_edits
+         (session_id, enabled, draft_json, active_json, draft_revision, active_revision, updated_at, applied_at)
+       VALUES (?, 1, ?, ?, 1, 1, ?, ?)`,
+    ).run(sessionId, JSON.stringify(legacyPlan), JSON.stringify(legacyPlan), now, now);
+    db.close();
+
+    loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
+    await loom.ready();
+    loomBase = await listen(loom);
+    const previewRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(previewRes.status, 200);
+    const before = (await previewRes.json()) as {
+      preview: {
+        baselineSource: string;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        unmatchedOps: number;
+        protocolUncertain?: boolean;
+        items: Array<{
+          index: number;
+          anchor: ContextAnchor;
+          status: string;
+          effectiveText?: string;
+          originalTokens?: number;
+          effectiveTokens?: number;
+          textCleared?: boolean;
+        }>;
+      };
+    };
+    assert.equal(before.preview.baselineSource, 'pi-current');
+    assert.equal(before.preview.deletedCount, 1);
+    assert.equal(before.preview.modifiedCount, 0);
+    assert.equal(before.preview.strippedReasoningCount, 0);
+    assert.equal(before.preview.unmatchedOps, 0);
+    assert.equal(before.preview.protocolUncertain, true);
+    assert.deepEqual(
+      before.preview.items.map((item) => item.index),
+      [0, 1, 2],
+    );
+    const beforeAssistant = before.preview.items.find(
+      (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+    );
+    assert.equal(beforeAssistant?.status, 'modified');
+    assert.equal(beforeAssistant?.textCleared, true);
+    assert.equal(beforeAssistant?.effectiveText, '');
+    assert((beforeAssistant?.originalTokens ?? 0) > (beforeAssistant?.effectiveTokens ?? 0));
+    assert((beforeAssistant?.effectiveTokens ?? 0) > 0);
+    assert.equal(
+      before.preview.items.find((item) => item.anchor.kind === 'tool_result')?.status,
+      'unchanged',
+    );
+
+    const payload = {
+      model: 'test-model',
+      stream: false,
+      instructions: 'sys',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+        { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'running' }] },
+        { type: 'function_call', id: 'fc_a', call_id: 'call_a', name: 'bash', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_a', output: 'out a' },
+      ],
+    };
+    const send = async () => {
+      const sendRes = await fetch(
+        `${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/responses`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+          body: JSON.stringify(payload),
+        },
+      );
+      assert.equal(sendRes.status, 200);
+      await sendRes.text();
+      const recordId = sendRes.headers.get('x-loom-record-id') ?? '';
+      assert.ok(recordId);
+      const detail = (await waitRecord(loomBase, recordId)) as {
+        forwardedSame: boolean;
+        contextEdit: {
+          changed: boolean;
+          deletedCount: number;
+          modifiedCount: number;
+          strippedReasoningCount: number;
+          unmatchedOps: number;
+        };
+      };
+      assert.equal(detail.forwardedSame, false);
+      assert.equal(detail.contextEdit.changed, true);
+      assert.equal(detail.contextEdit.deletedCount, before.preview.deletedCount);
+      assert.equal(detail.contextEdit.modifiedCount, before.preview.modifiedCount);
+      assert.equal(
+        detail.contextEdit.strippedReasoningCount,
+        before.preview.strippedReasoningCount,
+      );
+      assert.equal(detail.contextEdit.unmatchedOps, before.preview.unmatchedOps);
+      assert.deepEqual(receivedBodies.at(-1)?.input, [
+        payload.input[0],
+        payload.input[1],
+        payload.input[3],
+        payload.input[4],
+      ]);
+    };
+    await send();
+
+    const toggleRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(toggleRes.status, 200);
+    const toggled = (await toggleRes.json()) as {
+      state: {
+        enabled: boolean;
+        draft: { baselineSource?: string };
+        active: { baselineSource?: string };
+      };
+      preview: {
+        deletedCount: number;
+        modifiedCount: number;
+        protocolUncertain?: boolean;
+        items: Array<{ anchor: ContextAnchor; status: string }>;
+      };
+    };
+    assert.equal(toggled.state.enabled, false);
+    assert.equal(toggled.state.draft.baselineSource, undefined);
+    assert.equal(toggled.state.active.baselineSource, undefined);
+    assert.equal(toggled.preview.deletedCount, 1);
+    assert.equal(toggled.preview.modifiedCount, 0);
+    assert.equal(toggled.preview.protocolUncertain, undefined);
+    assert.equal(
+      toggled.preview.items.find((item) => item.anchor.kind === 'tool_result')?.status,
+      'unchanged',
+    );
+
+    const applyRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/apply`, {
+      method: 'POST',
+    });
+    assert.equal(applyRes.status, 200);
+    const applied = (await applyRes.json()) as {
+      state: {
+        draft: { baselineSource?: string };
+        active: { baselineSource?: string };
+      };
+      preview: { deletedCount: number; modifiedCount: number; strippedReasoningCount: number };
+    };
+    assert.equal(applied.state.draft.baselineSource, undefined);
+    assert.equal(applied.state.active.baselineSource, undefined);
+    assert.equal(applied.preview.deletedCount, 1);
+    assert.equal(applied.preview.modifiedCount, 0);
+    assert.equal(applied.preview.strippedReasoningCount, 0);
+    await send();
+  } finally {
+    await closeLoom(loom).catch(() => {});
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+    await rm(piDir, { recursive: true, force: true });
+  }
+});
+
+test('active legacy no-baseline Pi-current preview only uses conservative split for confirmed Responses', async () => {
+  for (const testCase of [
+    { api: 'openai-responses', expectedDeleted: 1, expectedUncertain: undefined },
+    { api: 'anthropic-messages', expectedDeleted: 2, expectedUncertain: undefined },
+    { api: undefined, expectedDeleted: 1, expectedUncertain: undefined },
+  ] as Array<{ api: string | undefined; expectedDeleted: number; expectedUncertain: undefined }>) {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-legacy-protocol-'));
+    const piDir = await realpath(await mkdtemp(join(tmpdir(), 'loom-legacy-protocol-pi-')));
+    const sessionId = 'legacy-protocol-session';
+    const piJsonl = (...items: unknown[]) =>
+      `${items.map((item) => JSON.stringify(item)).join('\n')}\n`;
+    await writeFile(
+      join(piDir, `${sessionId}.jsonl`),
+      piJsonl(
+        { type: 'session', version: 3, id: sessionId },
+        {
+          type: 'message',
+          id: 'u',
+          parentId: null,
+          message: { role: 'user', content: 'hello' },
+        },
+        {
+          type: 'message',
+          id: 'a',
+          parentId: 'u',
+          message: {
+            role: 'assistant',
+            model: 'test-model',
+            provider: 'test',
+            api: testCase.api,
+            content: [
+              { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+              { type: 'text', text: 'running' },
+              { type: 'toolCall', id: 'call_a', name: 'bash', arguments: {} },
+            ],
+          },
+        },
+        {
+          type: 'message',
+          id: 't',
+          parentId: 'a',
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call_a',
+            toolName: 'bash',
+            content: [{ type: 'text', text: 'out a' }],
+          },
+        },
+      ),
+    );
+    const upstream = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'resp-latest',
+            object: 'response',
+            model: 'test-model',
+            status: 'completed',
+            output: [groupedAssistant('ok')],
+            usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+          }),
+        );
+      });
+    });
+    let loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
+    try {
+      await loom.ready();
+      const upstreamBase = await listen(upstream);
+      let loomBase = await listen(loom);
+      const seedRes = await fetch(
+        `${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/responses`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+          body: JSON.stringify({
+            model: 'test-model',
+            stream: false,
+            instructions: 'sys',
+            input: [
+              { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+            ],
+          }),
+        },
+      );
+      assert.equal(seedRes.status, 200);
+      await seedRes.text();
+      const seedRecordId = seedRes.headers.get('x-loom-record-id') ?? '';
+      assert.ok(seedRecordId);
+      await waitRecord(loomBase, seedRecordId);
+      const initialRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+      assert.equal(initialRes.status, 200);
+      const initial = (await initialRes.json()) as {
+        preview: { items: Array<{ anchor: ContextAnchor; originalText: string }> };
+      };
+      const assistantItem = initial.preview.items.find(
+        (item) =>
+          item.anchor.kind === 'message' &&
+          item.anchor.role === 'assistant' &&
+          item.originalText === 'running',
+      );
+      assert(assistantItem);
+      const legacyAnchor = { ...assistantItem.anchor } as Record<string, unknown>;
+      delete legacyAnchor.baseline;
+      const legacyPlan = {
+        presetIds: [],
+        ops: [{ id: 'delete-legacy-assistant', op: 'delete', anchor: legacyAnchor }],
+      };
+      await closeLoom(loom);
+      const db = new DatabaseSync(join(dir, 'loom.sqlite'));
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO context_edits
+           (session_id, enabled, draft_json, active_json, draft_revision, active_revision, updated_at, applied_at)
+         VALUES (?, 1, ?, ?, 1, 1, ?, ?)`,
+      ).run(sessionId, JSON.stringify(legacyPlan), JSON.stringify(legacyPlan), now, now);
+      db.close();
+      loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
+      await loom.ready();
+      loomBase = await listen(loom);
+      const previewRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+      assert.equal(previewRes.status, 200);
+      const body = (await previewRes.json()) as {
+        preview: { deletedCount: number; protocolUncertain?: boolean };
+      };
+      assert.equal(body.preview.deletedCount, testCase.expectedDeleted);
+      assert.equal(body.preview.protocolUncertain, testCase.expectedUncertain);
+    } finally {
+      await closeLoom(loom).catch(() => {});
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+      await rm(piDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('active legacy no-baseline Pi-current reasoning-only strip preview matches per-item forwarding', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-legacy-pi-strip-'));
+  const piDir = await realpath(await mkdtemp(join(tmpdir(), 'loom-legacy-pi-strip-pi-')));
+  const sessionId = 'legacy-pi-strip-session';
+  const piJsonl = (...items: unknown[]) =>
+    `${items.map((item) => JSON.stringify(item)).join('\n')}\n`;
+  await writeFile(
+    join(piDir, `${sessionId}.jsonl`),
+    piJsonl(
+      { type: 'session', version: 3, id: sessionId },
+      {
+        type: 'message',
+        id: 'u',
+        parentId: null,
+        message: { role: 'user', content: 'hello' },
+      },
+      {
+        type: 'message',
+        id: 'a',
+        parentId: 'u',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'thinking', thinking: 'secret thoughts', thinkingSignature: 'sig' }],
+        },
+      },
+    ),
+  );
+  const receivedBodies: Record<string, unknown>[] = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: `resp-${receivedBodies.length}`,
+          object: 'response',
+          model: 'test-model',
+          status: 'completed',
+          output: [groupedAssistant('ok')],
+          usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+        }),
+      );
+    });
+  });
+  let loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
+  try {
+    await loom.ready();
+    const upstreamBase = await listen(upstream);
+    let loomBase = await listen(loom);
+    const initialRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(initialRes.status, 200);
+    const initial = (await initialRes.json()) as {
+      preview: {
+        baselineSource: string;
+        items: Array<{ anchor: ContextAnchor; originalText: string }>;
+      };
+    };
+    const assistantItem = initial.preview.items.find(
+      (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+    );
+    assert(assistantItem);
+    const legacyAnchor = { ...assistantItem.anchor } as Record<string, unknown>;
+    delete legacyAnchor.baseline;
+    const legacyPlan = {
+      presetIds: [],
+      ops: [{ id: 'strip-legacy-reasoning', op: 'strip_reasoning', anchor: legacyAnchor }],
+    };
+
+    await closeLoom(loom);
+    const db = new DatabaseSync(join(dir, 'loom.sqlite'));
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO context_edits
+         (session_id, enabled, draft_json, active_json, draft_revision, active_revision, updated_at, applied_at)
+       VALUES (?, 1, ?, ?, 1, 1, ?, ?)`,
+    ).run(sessionId, JSON.stringify(legacyPlan), JSON.stringify(legacyPlan), now, now);
+    db.close();
+
+    loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
+    await loom.ready();
+    loomBase = await listen(loom);
+    const previewRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(previewRes.status, 200);
+    const before = (await previewRes.json()) as {
+      preview: {
+        baselineSource: string;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        unmatchedOps: number;
+        protocolUncertain?: boolean;
+        items: Array<{
+          anchor: ContextAnchor;
+          status: string;
+          effectiveText?: string;
+          originalTokens?: number;
+          effectiveTokens?: number;
+        }>;
+      };
+    };
+    assert.equal(before.preview.baselineSource, 'pi-current');
+    assert.equal(before.preview.deletedCount, 0);
+    assert.equal(before.preview.modifiedCount, 0);
+    assert.equal(before.preview.strippedReasoningCount, 1);
+    assert.equal(before.preview.unmatchedOps, 0);
+    assert.equal(before.preview.protocolUncertain, true);
+    const previewAssistant = before.preview.items.find(
+      (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+    );
+    assert.equal(previewAssistant?.status, 'reasoning-stripped');
+    assert.equal(previewAssistant?.effectiveText, '');
+    assert((previewAssistant?.originalTokens ?? 0) > (previewAssistant?.effectiveTokens ?? 0));
+
+    const payload = {
+      model: 'test-model',
+      stream: false,
+      instructions: 'sys',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+        {
+          type: 'reasoning',
+          id: 'rs_1',
+          summary: [{ type: 'summary_text', text: 'secret thoughts' }],
+        },
+      ],
+    };
+    const send = async () => {
+      const sendRes = await fetch(
+        `${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/responses`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+          body: JSON.stringify(payload),
+        },
+      );
+      assert.equal(sendRes.status, 200);
+      await sendRes.text();
+      const recordId = sendRes.headers.get('x-loom-record-id') ?? '';
+      assert.ok(recordId);
+      const detail = (await waitRecord(loomBase, recordId)) as {
+        forwardedSame: boolean;
+        contextEdit: {
+          changed: boolean;
+          deletedCount: number;
+          modifiedCount: number;
+          strippedReasoningCount: number;
+          unmatchedOps: number;
+        };
+      };
+      assert.equal(detail.forwardedSame, false);
+      assert.equal(detail.contextEdit.changed, true);
+      assert.equal(detail.contextEdit.deletedCount, before.preview.deletedCount);
+      assert.equal(detail.contextEdit.modifiedCount, before.preview.modifiedCount);
+      assert.equal(
+        detail.contextEdit.strippedReasoningCount,
+        before.preview.strippedReasoningCount,
+      );
+      assert.equal(detail.contextEdit.unmatchedOps, before.preview.unmatchedOps);
+      assert.deepEqual(receivedBodies.at(-1)?.input, [payload.input[0]]);
+    };
+    await send();
+
+    const toggleRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(toggleRes.status, 200);
+    const toggled = (await toggleRes.json()) as {
+      preview: { deletedCount: number; strippedReasoningCount: number };
+    };
+    assert.equal(toggled.preview.deletedCount, 0);
+    assert.equal(toggled.preview.strippedReasoningCount, 1);
+    const applyRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/apply`, {
+      method: 'POST',
+    });
+    assert.equal(applyRes.status, 200);
+    const applied = (await applyRes.json()) as {
+      preview: {
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+      };
+    };
+    assert.equal(applied.preview.deletedCount, 0);
+    assert.equal(applied.preview.modifiedCount, 0);
+    assert.equal(applied.preview.strippedReasoningCount, 1);
+    await send();
+  } finally {
+    await closeLoom(loom).catch(() => {});
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+    await rm(piDir, { recursive: true, force: true });
+  }
+});

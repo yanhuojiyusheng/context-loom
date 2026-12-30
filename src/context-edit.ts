@@ -552,6 +552,7 @@ export function previewContextEdit(
     anchorBaselineSource?: ContextBaseline | 'none';
     baselineRecordId?: string;
     modelCandidates?: readonly (string | null | undefined)[];
+    legacyResponsesPerItem?: boolean;
     timestamp?: string;
   },
 ): ContextEditPreviewResult {
@@ -623,6 +624,7 @@ export function previewContextEdit(
     return undefined;
   };
   const deletedCallsByMsg = new Map<number, Set<string>>();
+  const legacyMessageTextDeletedByMsg = new Set<number>();
   const reasoningStrippedByMsg = new Set<number>();
   const itemActions: Array<{
     status: ContextEditPreviewItem['status'];
@@ -758,6 +760,7 @@ export function previewContextEdit(
         const emptyAfterStrip =
           !legacyCompositePi &&
           (!isResponsesReasoningMessage(msg) || groupedPiCurrent) &&
+          !(options.legacyResponsesPerItem && msg.role === 'assistant') &&
           isEmptyMessageContent(workingContents[i]) &&
           extractToolCallIds(msg).length === 0;
         if (emptyAfterStrip) {
@@ -927,12 +930,47 @@ export function previewContextEdit(
         reasoningStrippedByMsg.delete(i);
         itemActions[i] = { status: 'unchanged', opId: op.id, source: 'manual', kept: true };
       } else if (op.op === 'delete') {
+        if (
+          options.legacyResponsesPerItem &&
+          msg.role === 'assistant' &&
+          anchor.kind === 'tool_call'
+        ) {
+          recordPairedDelete(anchor.callId, op.id);
+          let set = deletedCallsByMsg.get(i);
+          if (!set) {
+            set = new Set();
+            deletedCallsByMsg.set(i, set);
+          }
+          set.add(anchor.callId);
+          continue;
+        }
+        if (options.legacyResponsesPerItem && msg.role === 'assistant') {
+          const visibleText = extractVisibleText(msg.content);
+          const keepsReasoning =
+            extractReasoningText(msg).trim().length > 0 && !reasoningStrippedByMsg.has(i);
+          if (visibleText.trim().length > 0 && (keepsReasoning || calls.length > 0)) {
+            // Legacy per-item Responses forwards assistant text as its own wire message item.
+            // Deleting that message anchor clears text only; reasoning and tool calls remain.
+            workingContents[i] = Array.isArray(workingContents[i]) ? [] : '';
+            blockChanged.add(i);
+            legacyMessageTextDeletedByMsg.add(i);
+            itemActions[i] = {
+              status: 'modified',
+              opId: op.id,
+              source: 'manual',
+              effectiveText: '',
+            };
+            continue;
+          }
+        }
         itemActions[i] = { status: 'deleted', opId: op.id, source: 'manual', effectiveText: '' };
-        if (anchor.kind === 'tool_result') recordPairedDelete(anchor.callId, op.id);
-        for (const callId of toolResultBlockIds(msg.content)) recordPairedDelete(callId, op.id);
-        for (const callId of toolResultBlockIds(workingContents[i]))
-          recordPairedDelete(callId, op.id);
-        for (const call of calls) recordPairedDelete(call.id, op.id);
+        if (!(options.legacyResponsesPerItem && msg.role === 'assistant')) {
+          if (anchor.kind === 'tool_result') recordPairedDelete(anchor.callId, op.id);
+          for (const callId of toolResultBlockIds(msg.content)) recordPairedDelete(callId, op.id);
+          for (const callId of toolResultBlockIds(workingContents[i]))
+            recordPairedDelete(callId, op.id);
+          for (const call of calls) recordPairedDelete(call.id, op.id);
+        }
       } else if (op.op === 'placeholder') {
         const contentNow = workingContents[i];
         if (hasToolResultContent(contentNow)) {
@@ -1015,7 +1053,11 @@ export function previewContextEdit(
           };
         }
       } else if (op.op === 'strip_reasoning') {
-        if (hasReasoningBlock(msg)) {
+        const perItemSkipsReasoning =
+          options.legacyResponsesPerItem &&
+          msg.role === 'assistant' &&
+          (extractVisibleText(msg.content).trim().length > 0 || calls.length > 0);
+        if (hasReasoningBlock(msg) && !perItemSkipsReasoning) {
           reasoningStrippedByMsg.add(i);
           let removedBlocks = false;
           if (Array.isArray(workingContents[i])) {
@@ -1033,6 +1075,7 @@ export function previewContextEdit(
           const emptyAfterStrip =
             !legacyCompositePi &&
             (!isResponsesReasoningMessage(msg) || groupedPiCurrent) &&
+            !(options.legacyResponsesPerItem && msg.role === 'assistant') &&
             isEmptyMessageContent(workingContents[i]) &&
             calls.length === 0;
           if (emptyAfterStrip) {
@@ -1164,7 +1207,12 @@ export function previewContextEdit(
         const effectiveTextNow = blockChanged.has(i)
           ? extractVisibleText(workingContents[i])
           : extractVisibleText(msg.content);
-        if (droppedHere.length === calls.length && !effectiveTextNow.trim()) {
+        const keepsReasoning =
+          options.legacyResponsesPerItem &&
+          msg.role === 'assistant' &&
+          !reasoningStrippedByMsg.has(i) &&
+          extractReasoningText(msg).trim().length > 0;
+        if (droppedHere.length === calls.length && !effectiveTextNow.trim() && !keepsReasoning) {
           const opId = opIdForPairedDelete(droppedHere.map((c) => c.id));
           itemActions[i] = {
             status: 'paired-deleted',
@@ -1232,7 +1280,19 @@ export function previewContextEdit(
     if (act.status === 'deleted' || act.status === 'paired-deleted') {
       effectiveText = '';
       effectiveTokens = 0;
-      deletedCount++;
+      if (options.legacyResponsesPerItem && msg.role === 'assistant') {
+        if (act.status === 'paired-deleted' && calls.length > 0) {
+          deletedCount += calls.length;
+        } else {
+          deletedCount++;
+          if (act.status === 'deleted' && calls.length > 0) {
+            deletedCount += calls.filter((call) => pairedDeleteCallIds.has(call.id)).length;
+          }
+        }
+        if (strippedReasoning) strippedReasoningCount++;
+      } else {
+        deletedCount++;
+      }
     } else {
       effectiveText = workingChanged
         ? computedEffectiveText
@@ -1253,7 +1313,16 @@ export function previewContextEdit(
           remainingCallTokens;
       }
       placeholderCount += placeholderContrib;
-      modifiedCount += modifiedContrib;
+      if (legacyMessageTextDeletedByMsg.has(i)) deletedCount++;
+      const legacyAssistantCallDeletes =
+        options.legacyResponsesPerItem && msg.role === 'assistant' && deletedCallIds.length > 0;
+      if (legacyAssistantCallDeletes) deletedCount += deletedCallIds.length;
+      const legacyCallDeletesOnly =
+        legacyAssistantCallDeletes &&
+        !workingChanged &&
+        placeholderContrib === 0 &&
+        !strippedReasoning;
+      if (!legacyCallDeletesOnly) modifiedCount += modifiedContrib;
       if (strippedReasoning) strippedReasoningCount++;
       if (
         effectiveStatus === 'unchanged' &&

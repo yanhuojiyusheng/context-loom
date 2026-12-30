@@ -275,6 +275,7 @@ export interface ContextEditPreviewResult {
   placeholderCount: number;
   strippedReasoningCount: number;
   unmatchedOps: number;
+  protocolUncertain?: boolean;
   cacheImpact: ContextCacheImpact;
   items: ContextEditPreviewItem[];
 }

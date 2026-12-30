@@ -1562,6 +1562,19 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
     );
   }
 
+  if (preview.protocolUncertain) {
+    statusGroup.append(
+      node(
+        'span',
+        t(
+          '无法确认当前请求协议，预览按逐项保守语义估算',
+          'Request protocol is uncertain; preview uses conservative per-item semantics',
+        ),
+        'editor-pill is-warn',
+      ),
+    );
+  }
+
   const deltaSign = preview.tokenDelta > 0 ? '+' : '';
   const deltaCls =
     preview.tokenDelta < 0

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   type AgentDetectionOptions,
   type AgentId,
@@ -167,7 +168,14 @@ export type EditRoutesDeps = {
   readCurrentRequest: (
     sessionId: string,
     signal?: AbortSignal,
-  ) => Promise<{ messages: Record<string, unknown>[]; modelCandidates?: string[] } | undefined>;
+  ) => Promise<
+    | {
+        messages: Record<string, unknown>[];
+        modelCandidates?: string[];
+        modelApi?: string | null;
+      }
+    | undefined
+  >;
   agentDetection?: AgentDetectionOptions;
 };
 
@@ -306,6 +314,18 @@ function projectLatestBaselineForGroupedPreview(
   return projected;
 }
 
+type LegacyPreviewProtocol = 'responses' | 'other' | 'unknown';
+
+function isActiveLegacyDraft(state: SessionContextEditState): boolean {
+  return needsApplyBaselineResolution(state.draft) && isDeepStrictEqual(state.draft, state.active);
+}
+
+function previewProtocolOfModelApi(modelApi: string | null | undefined): LegacyPreviewProtocol {
+  const api = typeof modelApi === 'string' ? modelApi.trim().toLowerCase() : '';
+  if (!api) return 'unknown';
+  return api.includes('responses') ? 'responses' : 'other';
+}
+
 export function createEditRoutes(deps: EditRoutesDeps) {
   const {
     storage,
@@ -328,10 +348,12 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     baselineSource: 'pi-current' | 'latest-request' | 'none';
     protocol: 'openai-responses' | 'other' | 'none';
     baselineRecordId?: string;
+    latestRecordId?: string;
     baselineModel?: string;
     baselineTools?: unknown[];
     modelCandidates: string[];
     messages: Record<string, unknown>[];
+    modelApi?: string | null;
     rawInput?: unknown;
   }> => {
     const latestPage = await storage.sessionRecordPage(sessionId, 1);
@@ -358,7 +380,9 @@ export function createEditRoutes(deps: EditRoutesDeps) {
           return {
             baselineSource: 'pi-current',
             protocol: 'other',
+            ...(latest ? { latestRecordId: latest.id } : {}),
             modelCandidates,
+            modelApi: current.modelApi ?? null,
             messages: current.messages,
           };
         }
@@ -410,6 +434,21 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     };
   };
 
+  const resolveActiveLegacyProtocol = async (baseline: {
+    latestRecordId?: string;
+    modelApi?: string | null;
+  }): Promise<LegacyPreviewProtocol> => {
+    const fromModelApi = previewProtocolOfModelApi(baseline.modelApi);
+    if (fromModelApi !== 'unknown') return fromModelApi;
+    if (baseline.latestRecordId) {
+      const latest = await storage.getDetail(baseline.latestRecordId);
+      if (latest) {
+        return isOpenAiResponsesRequestPayload(object(latest.request)) ? 'responses' : 'other';
+      }
+    }
+    return 'unknown';
+  };
+
   const buildEditPayload = async (
     sessionId: string,
     state: SessionContextEditState,
@@ -423,7 +462,10 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     ]);
     let previewDraft = state.draft;
     let anchorBaselineSource: 'pi-current' | 'latest-request' | 'none' | undefined;
-    if (
+    let activeLegacyProtocol: LegacyPreviewProtocol = 'other';
+    if (baseline.baselineSource === 'pi-current' && isActiveLegacyDraft(state)) {
+      activeLegacyProtocol = await resolveActiveLegacyProtocol(baseline);
+    } else if (
       baseline.baselineSource === 'latest-request' &&
       baseline.protocol === 'openai-responses' &&
       usesGroupedResponsesDraft(state.draft)
@@ -439,8 +481,12 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       baselineSource: baseline.baselineSource,
       ...(anchorBaselineSource !== undefined ? { anchorBaselineSource } : {}),
       ...(baseline.baselineRecordId ? { baselineRecordId: baseline.baselineRecordId } : {}),
+      ...(activeLegacyProtocol === 'responses' || activeLegacyProtocol === 'unknown'
+        ? { legacyResponsesPerItem: true }
+        : {}),
       modelCandidates: baseline.modelCandidates,
     });
+    if (activeLegacyProtocol === 'unknown') preview.protocolUncertain = true;
     return {
       state,
       settings,
@@ -813,7 +859,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     if (action === 'apply' && req.method === 'POST') {
       const current = await storage.getSessionContextEdit(sessionId);
       let baselineSource: 'pi-current' | undefined;
-      if (needsApplyBaselineResolution(current.draft)) {
+      if (!isActiveLegacyDraft(current) && needsApplyBaselineResolution(current.draft)) {
         const baseline = await loadBaseline(sessionId, preferredSource, signal);
         if (baseline.baselineSource === 'pi-current') baselineSource = 'pi-current';
       }
