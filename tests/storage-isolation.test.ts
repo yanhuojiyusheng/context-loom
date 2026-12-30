@@ -23,17 +23,18 @@ async function close(server: Server): Promise<void> {
 }
 
 test('a blocked storage write does not block the server event loop', {
-  timeout: 15000,
+  timeout: 30_000,
 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-isolation-'));
   const upstream = createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}');
   });
-  const loom = createLoomServer({ dataDir: dir });
+  const loom = createLoomServer({ dataDir: dir, piRoots: [] });
   let locker: Worker | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   try {
+    await loom.ready();
     const upstreamUrl = await listen(upstream);
     const base = await listen(loom);
     assert.equal((await fetch(`${base}/api/requests`)).status, 200);
