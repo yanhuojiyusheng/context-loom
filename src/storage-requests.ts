@@ -1111,7 +1111,8 @@ export function auditBranchId(
         ORDER BY created_at LIMIT 1`,
     )
     .get(sessionId, fingerprint);
-  return row ? String(row.branchId) : `${sessionId}:${createdAt}`;
+  // 首个请求尚未落盘时用指纹本身构造稳定 branch，避免并发请求按 createdAt 拆开或碰撞。
+  return row ? String(row.branchId) : `${sessionId}:${fingerprint}`;
 }
 
 function assignAudit(

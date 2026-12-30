@@ -29,6 +29,7 @@
 - JSON viewer's one-level fold/expand buttons (`−`/`+`) now operate only on currently visible nodes, never expand existing folded branches on `−` or collapse existing branches on `+`, preserve manual fold state across sibling branches, and keep disabled and ARIA states accurate in mixed fold states.
 - Multiline JSON folding now keeps nested regions that open on the same line foldable with matching summaries and counts, preserves sibling properties or other trailing text on a folded closing line instead of hiding or duplicating it, and keeps closing separators that are separated by whitespace (for example `] ,`) in the folded summary so no stray comma is left behind.
 - Folded JSON now clips only the folded region's columns on start and end rows, so sibling blocks or same-line content stay visible and level folding matches the configured depth.
+- Audit requests arriving concurrently before their first record is persisted now derive the initial branch ID from the prompt fingerprint instead of the millisecond timestamp, so one audit turn stays in one branch while different fingerprints no longer collide; existing branches and fingerprint-less legacy behavior stay unchanged.
 
 ## [0.2.1] - 2026-12-29
 

@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
-import { auditFingerprint, auditInfo } from '../src/audit-turns.ts';
+import { auditFingerprint, auditInfo, auditSessionId } from '../src/audit-turns.ts';
 import { createLoomServer } from '../src/server.ts';
+import { Storage } from '../src/storage.ts';
 
 async function listen(server: Server) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -71,6 +72,55 @@ test('同一次审核的提示词指纹相同，另一次审核不同', () => {
     content: '<acp tokens="1.3K">m00009</acp>\n<objective>另一个目标</objective>',
   };
   assert.notEqual(auditFingerprint(changed), auditFingerprint(injected('1')));
+});
+
+test('审核请求落盘前按提示词指纹稳定分配 branch，并复用已有 branch 与缺指纹旧逻辑', () => {
+  const storage = new Storage(':memory:');
+  const info = auditInfo(prompt('goal-one', '修复断言'));
+  assert(info);
+  const fingerprint = auditFingerprint(prompt('goal-one', '修复断言'));
+  assert(fingerprint);
+  info.fingerprint = fingerprint;
+  const sessionId = auditSessionId(info);
+  // 并发请求都还没落盘时，同一个指纹即使 createdAt 毫秒不同也落到同一 branch。
+  const sameA = storage.auditBranchId(sessionId, info, '2026-01-01T00:00:00.001Z');
+  const sameB = storage.auditBranchId(sessionId, info, '2026-01-01T00:00:00.999Z');
+  assert.equal(sameA, `${sessionId}:${fingerprint}`);
+  assert.equal(sameB, sameA);
+  // 不同指纹即使同一毫秒也不能合并成同一个 branch。
+  const otherFingerprint = auditFingerprint(prompt('goal-one', '另一个目标'));
+  assert(otherFingerprint);
+  const other = { ...info, fingerprint: otherFingerprint };
+  assert.notEqual(storage.auditBranchId(sessionId, other, '2026-01-01T00:00:00.001Z'), sameA);
+  // 缺指纹保持旧逻辑：只用 sessionId + createdAt，不受已有指纹行影响。
+  const legacyFallback = `${sessionId}:2026-01-01T00:00:01.000Z`;
+  assert.equal(
+    storage.auditBranchId(
+      sessionId,
+      { goalId: info.goalId, objective: info.objective },
+      '2026-01-01T00:00:01.000Z',
+    ),
+    legacyFallback,
+  );
+  // 已有行（包括旧 createdAt 格式的 branch）继续复用，不迁移旧数据。
+  const legacyBranch = `${sessionId}:2025-11-11T00:00:00.000Z`;
+  storage.create({
+    id: 'legacy-audit',
+    sessionId,
+    branchId: legacyBranch,
+    createdAt: '2025-11-11T00:00:00.000Z',
+    request: {},
+    question: info,
+  });
+  assert.equal(storage.auditBranchId(sessionId, info, '2026-01-01T00:00:02.000Z'), legacyBranch);
+  assert.equal(
+    storage.auditBranchId(
+      sessionId,
+      { goalId: info.goalId, objective: info.objective },
+      '2026-01-01T00:00:02.000Z',
+    ),
+    `${sessionId}:2026-01-01T00:00:02.000Z`,
+  );
 });
 
 test('audit attribution failure warns but still forwards the original request and response', async () => {
