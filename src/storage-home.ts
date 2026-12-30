@@ -56,6 +56,7 @@ import {
   summarizeCostRecords,
 } from './storage-costs.ts';
 import {
+  classifyAgentTrashOwnedRecords,
   dshTrashRecordIds,
   loomTrashOwnedRecordIds,
   loomTrashRecordIds,
@@ -3016,16 +3017,16 @@ function purgeTrashEntriesInTransaction(
         ctx.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
       }
     } else if (kind === 'dsh' || kind === 'agent') {
-      const owned = new Set<string>();
-      if (!sourceRevived && item.recordIds) {
-        try {
-          const parsed = JSON.parse(item.recordIds);
-          if (Array.isArray(parsed)) for (const id of parsed) owned.add(String(id));
-        } catch {
-          /* Ignore malformed values. */
-        }
-      }
-      if (!sourceRevived && owned.size > 0) {
+      const owned = new Set(
+        classifyAgentTrashOwnedRecords(ctx.db, {
+          key,
+          session_id: sessionId,
+          source_id: sourceId ?? null,
+          record_ids: item.recordIds,
+          deleted_at: item.deletedAt,
+        }).hidden,
+      );
+      if (owned.size > 0) {
         const ownedJson = JSON.stringify([...owned]);
         ctx.db
           .prepare(

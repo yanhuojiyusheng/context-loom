@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Antigravity recycle-bin revives across roots and in multi-root sessions now attribute each trashed projection to its own source id, so stale cleaned or unavailable-root records stay hidden and are purged without leaking into active views or persisted cost totals, while non-revived roots remain stored for restore until purge and unmarked legacy records, zero-reply/partial scans, and unchanged trash protections are preserved.
 - CLI offline storage commands (`loom compact`, `loom storage compact`, `loom prune --confirm`, and `loom backup`) now report an incomplete storage migration and direct users to `loom storage recover` when a pending marker remains with a missing database, instead of misleadingly reporting a missing record database or creating files.
 - Mixed `responseId` forms (missing, empty string, or populated) of the same complete Pi reply now count once across session cost totals, charts, and trash snapshots: empty-string IDs normalize to missing at capture and reconstruction time, mixed offline/history copies pair only when a matching Pi history record confirms the reply and pairing stays uniquely reciprocal, while raw records are preserved and different branches, providers, requests, or ambiguous candidates remain separate.
 - Stabilized Home index warming deadline coverage so full-suite concurrency no longer turns cold worker startup into false consecutive-timeout warnings, and added deterministic checks for per-batch yielding and the three-timeout warning threshold.

@@ -828,9 +828,132 @@ function summarizeRecordRow(row: Row): RecordSummary {
 type TrashOwnershipRow = {
   key?: unknown;
   session_id?: unknown;
+  source_id?: unknown;
   record_ids?: unknown;
   deleted_at?: unknown;
 };
+
+function parseTrashRecordIds(raw: unknown): string[] {
+  if (raw == null) return [];
+  try {
+    const parsed = JSON.parse(String(raw));
+    return Array.isArray(parsed) ? parsed.map((id) => String(id)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordSummaryObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  return raw != null && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+}
+
+function recordAgentSourceId(summary: Record<string, unknown>): string | null {
+  const direct = summary.antigravitySourceId ?? summary.sourceId;
+  if (typeof direct === 'string' && direct) return direct;
+  for (const key of ['dshHistory', 'agentHistory', 'piHistory']) {
+    const nested = summary[key];
+    if (nested == null || typeof nested !== 'object' || Array.isArray(nested)) continue;
+    const sourceId = (nested as Record<string, unknown>).sourceId;
+    if (typeof sourceId === 'string' && sourceId) return sourceId;
+  }
+  return null;
+}
+
+export type AgentTrashRecordAttribution = {
+  hidden: string[];
+  revived: string[];
+};
+
+/**
+ * Split a DSH/agent trash snapshot's records by their own source attribution.
+ * A session can hold projections from multiple roots/source ids; reviving one source must not
+ * release stale projections owned by a cleaned or unavailable sibling source.
+ */
+export function classifyAgentTrashOwnedRecords(
+  db: DatabaseSync,
+  row: TrashOwnershipRow,
+): AgentTrashRecordAttribution {
+  const ids = parseTrashRecordIds(row.record_ids);
+  if (ids.length === 0) return { hidden: [], revived: [] };
+  if (!hasTable(db, 'agent_sources') || !hasTable(db, 'records')) {
+    return { hidden: ids, revived: [] };
+  }
+  const sessionId = row.session_id == null ? '' : String(row.session_id);
+  const sourceRows = db
+    .prepare('SELECT id, agent, status FROM agent_sources WHERE session_id=?')
+    .all(sessionId) as Array<{ id?: unknown; agent?: unknown; status?: unknown }>;
+  const sources = sourceRows
+    .filter((source) => typeof source.id === 'string' && source.id)
+    .map((source) => ({
+      id: String(source.id),
+      agent: typeof source.agent === 'string' ? source.agent : '',
+      status: typeof source.status === 'string' ? source.status : '',
+    }));
+  const sourceById = new Map(sources.map((source) => [source.id, source]));
+  const trashSource = typeof row.source_id === 'string' ? sourceById.get(row.source_id) : undefined;
+  const trashAgent = trashSource?.agent ?? '';
+  const activeSourceExists = (agent: string): boolean =>
+    sources.some((source) => source.status !== 'cleaned' && (!agent || source.agent === agent));
+  const availablePeerExists = (markedId: string, agent: string): boolean =>
+    sources.some(
+      (source) =>
+        source.id !== markedId &&
+        source.status === 'available' &&
+        (!agent || source.agent === agent),
+    );
+  const summaryRows = db
+    .prepare(
+      `SELECT id, summary FROM records WHERE session_id=?
+        AND id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(sessionId, JSON.stringify(ids)) as Array<{ id?: unknown; summary?: unknown }>;
+  const summaryById = new Map<string, unknown>(
+    summaryRows.map((record) => [String(record.id), record.summary] as [string, unknown]),
+  );
+  const hidden: string[] = [];
+  const revived: string[] = [];
+  for (const id of ids) {
+    if (!summaryById.has(id)) {
+      hidden.push(id);
+      continue;
+    }
+    const summary = recordSummaryObject(summaryById.get(id));
+    const markedSourceId = recordAgentSourceId(summary);
+    if (markedSourceId) {
+      const marked = sourceById.get(markedSourceId);
+      if (!marked || marked.status === 'cleaned') {
+        hidden.push(id);
+        continue;
+      }
+      if (marked.status === 'available') {
+        revived.push(id);
+        continue;
+      }
+      // A missing projection stays hidden while an available sibling root represents the session.
+      if (marked.status === 'missing' && availablePeerExists(marked.id, marked.agent)) {
+        hidden.push(id);
+      } else if (marked.status === 'missing') {
+        revived.push(id);
+      } else {
+        hidden.push(id);
+      }
+      continue;
+    }
+    // Legacy records have no source marker: retain the row-level behavior for them.
+    if (activeSourceExists(trashAgent)) revived.push(id);
+    else hidden.push(id);
+  }
+  return { hidden: [...new Set(hidden)], revived: [...new Set(revived)] };
+}
 
 // A Loom trash row owns the records present when it was created (or the legacy
 // snapshot before deleted_at). Records created afterwards stay active and must
@@ -928,44 +1051,27 @@ export function dshTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): stri
   if (!schema) return [];
   const withRecordIds = String(schema.sql ?? '').includes('record_ids');
   if (!withRecordIds) return [];
-  // A DSH/agent trash snapshot can outlive the cleanup fence when a reopened session grows on
-  // disk: sync marks its source available again, so its records are active and no longer owned
-  // by the stale trash row.
-  const activeSourceFilter = hasTable(db, 'agent_sources')
-    ? ` AND NOT EXISTS (
-          SELECT 1 FROM agent_sources AS active_source
-            LEFT JOIN agent_sources AS trashed_source
-              ON trashed_source.id = session_trash.source_id
-             AND trashed_source.session_id = session_trash.session_id
-           WHERE active_source.session_id = session_trash.session_id
-             AND active_source.status <> 'cleaned'
-             AND (trashed_source.agent IS NULL OR active_source.agent = trashed_source.agent))`
-    : '';
+  const sourceSelect = hasColumn(db, 'session_trash', 'source_id')
+    ? 'source_id'
+    : 'NULL AS source_id';
   const rows = (
     sessionIds
       ? db
           .prepare(
-            `SELECT record_ids FROM session_trash
-              WHERE kind IN ('dsh', 'agent') AND session_id IN (SELECT value FROM json_each(?))${activeSourceFilter}`,
+            `SELECT key, kind, session_id, ${sourceSelect}, record_ids FROM session_trash
+              WHERE kind IN ('dsh', 'agent') AND session_id IN (SELECT value FROM json_each(?))`,
           )
           .all(JSON.stringify(sessionIds))
       : db
           .prepare(
-            `SELECT record_ids FROM session_trash WHERE kind IN ('dsh', 'agent')${activeSourceFilter}`,
+            `SELECT key, kind, session_id, ${sourceSelect}, record_ids FROM session_trash
+              WHERE kind IN ('dsh', 'agent')`,
           )
           .all()
-  ) as Array<{ record_ids?: unknown }>;
+  ) as TrashOwnershipRow[];
   const hidden: string[] = [];
-  for (const row of rows) {
-    if (row.record_ids == null) continue;
-    try {
-      const parsed = JSON.parse(String(row.record_ids));
-      if (Array.isArray(parsed)) for (const id of parsed) hidden.push(String(id));
-    } catch {
-      /* Ignore malformed values. */
-    }
-  }
-  return hidden;
+  for (const row of rows) hidden.push(...classifyAgentTrashOwnedRecords(db, row).hidden);
+  return [...new Set(hidden)];
 }
 
 export function trashOwnedRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
@@ -993,9 +1099,12 @@ export function trashOwnedRecordIdsExceptKey(
     .get() as { sql?: unknown } | undefined;
   if (!schema) return [];
   const withRecordIds = String(schema.sql ?? '').includes('record_ids');
+  const sourceSelect = hasColumn(db, 'session_trash', 'source_id')
+    ? 'source_id'
+    : 'NULL AS source_id';
   const rows = db
     .prepare(
-      `SELECT key, kind, session_id, ${withRecordIds ? 'record_ids' : 'NULL AS record_ids'}, deleted_at
+      `SELECT key, kind, session_id, ${sourceSelect}, ${withRecordIds ? 'record_ids' : 'NULL AS record_ids'}, deleted_at
          FROM session_trash WHERE session_id IN (SELECT value FROM json_each(?))`,
     )
     .all(JSON.stringify(sessionIds)) as Array<TrashOwnershipRow & { kind?: unknown }>;
@@ -1006,13 +1115,11 @@ export function trashOwnedRecordIdsExceptKey(
       hidden.push(...loomTrashOwnedRecordIds(db, row));
       continue;
     }
-    if (row.record_ids == null) continue;
-    try {
-      const parsed = JSON.parse(String(row.record_ids));
-      if (Array.isArray(parsed)) for (const id of parsed) hidden.push(String(id));
-    } catch {
-      /* Ignore malformed legacy values. */
+    if (row.kind === 'dsh' || row.kind === 'agent') {
+      hidden.push(...classifyAgentTrashOwnedRecords(db, row).hidden);
+      continue;
     }
+    hidden.push(...parseTrashRecordIds(row.record_ids));
   }
   return [...new Set(hidden)];
 }

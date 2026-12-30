@@ -2605,3 +2605,190 @@ test('Antigravity trashed projections survive until revive, then restore and pur
     await rm(root, { recursive: true, force: true });
   }
 });
+
+function antigravityTrashVisibility(storage: AsyncStorage, dbPath: string, sessionId: string) {
+  const activeRow = async () => {
+    await storage.refreshHomeSessions([sessionId]);
+    const page = await storage.homeSummaryPage(0, 50, 'updated', 'desc', '', 'active');
+    return page.rows.find((row) => row.sessionId === sessionId);
+  };
+  const sessionCost = async () => {
+    const totals = await storage.listSessionCostTotals();
+    return {
+      count: totals.reduce((sum, item) => sum + item.count, 0),
+      amount: totals.reduce((sum, item) => sum + item.amount, 0),
+    };
+  };
+  const sources = (() => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare(
+          "SELECT id, status, root FROM agent_sources WHERE agent = 'antigravity' AND session_id = ?",
+        )
+        .all(sessionId) as Array<{ id: string; status: string; root: string }>;
+    } finally {
+      db.close();
+    }
+  })();
+  return { activeRow, sessionCost, sources };
+}
+
+test('Antigravity cross-root trash revive hides old root projections and purge does not resurrect them', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-cross-root-trash-'));
+  const brainA = join(root, 'antigravity-cli', 'brain-a');
+  const brainB = join(root, 'antigravity-cli', 'brain-b');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'ag-cross-root-trash-session';
+  const storage = new AsyncStorage(dbPath);
+  let manager = new AgentSyncManager(storage, {
+    adapters: [createAntigravityHistoryAdapter({ roots: [brainA] })],
+    intervalMs: 0,
+  });
+
+  try {
+    await storage.waitUntilReady();
+    await writeRoundTripTranscript(brainA, sessionId, [
+      ...roundTripEntries('A1', 0),
+      ...roundTripEntries('A2', 2),
+    ]);
+    await manager.scanAgent('antigravity');
+    const initial = roundTripRecords(dbPath, sessionId);
+    assert.equal(initial.length, 2);
+    const state = antigravityTrashVisibility(storage, dbPath, sessionId);
+    const initialCost = await state.sessionCost();
+    assert.equal(initialCost.count, 2);
+    const key = `session:${sessionId}`;
+    assert.deepEqual((await storage.deleteHomeSessions([{ sessionId, key }])).deleted, [sessionId]);
+    assert.equal((await storage.getTrashedSession({ key }))?.kind, 'agent');
+
+    await manager.stop();
+    await rename(brainA, brainB);
+    await writeRoundTripTranscript(brainB, sessionId, [
+      ...roundTripEntries('B1', 0),
+      ...roundTripEntries('B2', 2),
+    ]);
+    manager = new AgentSyncManager(storage, {
+      adapters: [createAntigravityHistoryAdapter({ roots: [brainB] })],
+      intervalMs: 0,
+    });
+    await manager.scanAgent('antigravity');
+
+    const afterRevive = await storage.list([sessionId]);
+    assert.equal(afterRevive.length, 2, 'cross-root revive must not expose old projections');
+    const afterReviveRows = roundTripRecords(dbPath, sessionId);
+    const visibleOldRoot = afterRevive.some((row) => initial.some((old) => old.id === row.id));
+    assert.equal(visibleOldRoot, false, 'old root turn ids must be hidden after cross-root revive');
+    assert.equal(
+      afterReviveRows.filter((row) => row.root === brainB).length,
+      2,
+      'new root projections must be present',
+    );
+    assert.equal((await state.activeRow())?.requests, 2);
+    const revivedCost = await state.sessionCost();
+    assert.equal(revivedCost.count, 2);
+    assert.equal(revivedCost.amount, initialCost.amount);
+
+    const purged = await storage.purgeTrashedSessions([{ sessionId, key }]);
+    assert(purged.purged.includes(key));
+    assert.equal(await storage.getTrashedSession({ key }), undefined);
+    const afterPurge = roundTripRecords(dbPath, sessionId);
+    assert.equal(afterPurge.length, 2);
+    assert.equal(
+      afterPurge.every((row) => row.root === brainB),
+      true,
+    );
+    assert.equal((await state.activeRow())?.requests, 2);
+    const purgedCost = await state.sessionCost();
+    assert.equal(purgedCost.count, 2);
+    assert.equal(purgedCost.amount, initialCost.amount);
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity multi-root single-root revive hides non-revived trash projections', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-multi-root-trash-'));
+  const brainA = join(root, 'antigravity-cli', 'brain-a');
+  const brainB = join(root, 'antigravity-cli', 'brain-b');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'ag-multi-root-trash-session';
+  const storage = new AsyncStorage(dbPath);
+  const manager = new AgentSyncManager(storage, {
+    adapters: [createAntigravityHistoryAdapter({ roots: [brainA, brainB] })],
+    intervalMs: 0,
+  });
+
+  try {
+    await storage.waitUntilReady();
+    await writeRoundTripTranscript(brainA, sessionId, [
+      ...roundTripEntries('A1', 0),
+      ...roundTripEntries('A2', 2),
+    ]);
+    await writeRoundTripTranscript(brainB, sessionId, [
+      ...roundTripEntries('B1', 0),
+      ...roundTripEntries('B2', 2),
+    ]);
+    await manager.scanAgent('antigravity');
+    const initial = roundTripRecords(dbPath, sessionId);
+    assert.equal(initial.length, 4);
+    assert.equal(initial.filter((row) => row.root === brainA).length, 2);
+    assert.equal(initial.filter((row) => row.root === brainB).length, 2);
+    const key = `session:${sessionId}`;
+    assert.deepEqual((await storage.deleteHomeSessions([{ sessionId, key }])).deleted, [sessionId]);
+
+    await writeRoundTripTranscript(brainA, sessionId, [
+      ...roundTripEntries('A3', 0),
+      ...roundTripEntries('A4', 2),
+    ]);
+    await manager.scanAgent('antigravity');
+
+    const allAfterRevive = roundTripRecords(dbPath, sessionId);
+    const oldBRoot = initial.filter((row) => row.root === brainB).map((row) => row.id);
+    const newARoot = allAfterRevive.filter((row) => row.root === brainA).map((row) => row.id);
+    assert.equal(newARoot.length, 2);
+    assert.equal(
+      allAfterRevive.some((row) => row.root === brainB),
+      true,
+      'non-revived root rows stay retained for restore while hidden',
+    );
+    assert.deepEqual(
+      allAfterRevive
+        .filter((row) => row.root === brainB)
+        .map((row) => row.id)
+        .sort(),
+      oldBRoot.sort(),
+    );
+    const state = antigravityTrashVisibility(storage, dbPath, sessionId);
+    const sources = state.sources.filter((row) => row.status === 'available');
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0]?.root, brainA);
+    assert.equal((await state.activeRow())?.requests, 2);
+    const revivedCost = await state.sessionCost();
+    assert.equal(revivedCost.count, 2);
+
+    const purged = await storage.purgeTrashedSessions([{ sessionId, key }]);
+    assert(purged.purged.includes(key));
+    assert.equal(await storage.getTrashedSession({ key }), undefined);
+    const afterPurge = roundTripRecords(dbPath, sessionId);
+    assert.equal(afterPurge.length, 2, 'purge must drop non-revived root residues');
+    assert.equal(
+      afterPurge.every((row) => row.root === brainA),
+      true,
+    );
+    assert.deepEqual(
+      afterPurge.map((row) => row.id).sort(),
+      newARoot.sort(),
+      'revived root projections must survive purge unchanged',
+    );
+    assert.equal((await state.activeRow())?.requests, 2);
+    const purgedCost = await state.sessionCost();
+    assert.equal(purgedCost.count, 2);
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
