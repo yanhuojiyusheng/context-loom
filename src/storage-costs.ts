@@ -1370,6 +1370,11 @@ function staleAgentArchivedCostKeys(ctx: StorageCostContext): Set<string> {
   );
 }
 
+/**
+ * Archived recycle-bin snapshots preserve the deletion-time SessionCostTotal (except stale agent
+ * keys); do not recompute them with newer pairing rules, since the snapshot is archived history.
+ * Their coverage sets still suppress re-imported live copies.
+ */
 function loadArchivedHistory(
   ctx: StorageCostContext,
   cwds?: ScopeCwdMap,
