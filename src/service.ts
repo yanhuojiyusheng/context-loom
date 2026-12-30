@@ -150,22 +150,31 @@ export type ProbeResult =
   | { kind: 'starting'; pid?: number; dataDir?: string }
   | { kind: 'none' };
 
-async function probeState(baseUrl: string, timeout = 700): Promise<ProbeResult> {
-  const timeoutMs = Math.max(1, Math.floor(timeout));
+const defaultProbeTimeoutMs = 700;
+// A freshly started service can block its event loop briefly (e.g. first history sync).
+// Retry timed-out default probes within this bounded window; refused connections and foreign
+// HTTP listeners still resolve on the first attempt.
+const probeTimeoutRetryWindowMs = 4000;
+
+type ProbeAttempt = ProbeResult | { kind: 'timeout' };
+
+async function probeStateOnce(baseUrl: string, timeoutMs: number): Promise<ProbeAttempt> {
+  const signal = AbortSignal.timeout(timeoutMs);
   let response: Response;
   try {
     response = await localFetch(`${baseUrl}/api/status`, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       redirect: 'error',
       headers: { 'x-loom-probe': '1' },
     });
   } catch {
-    return { kind: 'none' };
+    return signal.aborted ? { kind: 'timeout' } : { kind: 'none' };
   }
   let info: Partial<ServiceInfo & { starting: boolean; failed: boolean; error: string }> = {};
   try {
     info = await response.json();
   } catch {
+    if (signal.aborted) return { kind: 'timeout' };
     /* incompatible listener */
   }
   // A contender owns the port but has not finished opening storage: not ours to call yet,
@@ -198,7 +207,18 @@ async function probeState(baseUrl: string, timeout = 700): Promise<ProbeResult> 
   return { kind: 'ready', info: info as ServiceInfo };
 }
 
-async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null> {
+async function probeState(baseUrl: string, timeout?: number): Promise<ProbeResult> {
+  const timeoutMs = Math.max(1, Math.floor(timeout ?? defaultProbeTimeoutMs));
+  const retryUntil =
+    timeout === undefined ? performance.now() + probeTimeoutRetryWindowMs : undefined;
+  for (;;) {
+    const result = await probeStateOnce(baseUrl, timeoutMs);
+    if (result.kind !== 'timeout') return result;
+    if (retryUntil === undefined || performance.now() >= retryUntil) return { kind: 'none' };
+  }
+}
+
+async function probe(baseUrl: string, timeout?: number): Promise<ServiceInfo | null> {
   const result = await probeState(baseUrl, timeout);
   return result.kind === 'ready' ? result.info : null;
 }
