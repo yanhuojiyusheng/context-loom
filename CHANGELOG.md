@@ -45,6 +45,7 @@
 - `loom storage migrate` previews now reject an already-current schema or a newer unsupported database version with a clear read-only error instead of suggesting `--confirm`, while leaving confirmed migration behavior and database files unchanged.
 - `loom backup` now fails clearly on an existing zero-byte record database without initializing or modifying the source file or creating a backup, while preserving the normal recovery of an interrupted empty database opened by the service.
 - Offline migration preview and confirmed `--confirm` now reject an empty or corrupt version 0 schema with a clear non-migratable error instead of suggesting `--confirm`, and `loom storage compact` no longer directs those databases to migrate, while genuine legacy version 0 EAV databases remain migratable.
+- `loom backup` now rejects a missing target parent directory and a dangling symbolic-link target with clear errors instead of raw `ENOENT`/`EEXIST`, exiting nonzero without creating the target or leaving temporary `.tmp` files.
 
 ## [0.2.1] - 2026-12-29
 

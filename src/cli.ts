@@ -1,8 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, linkSync, openSync, readSync, rmSync, statSync } from 'node:fs';
+import type { Stats } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  openSync,
+  readSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
 import { followDiagnostics, parseDiagnosticViewArgs } from './diagnostic-view.ts';
 import { followLogs } from './follow-logs.ts';
@@ -184,13 +194,45 @@ function withOfflineStorage<T>(
   });
 }
 
+function assertBackupTargetAvailable(destination: string): void {
+  const parent = dirname(destination);
+  let parentStat: Stats;
+  try {
+    parentStat = statSync(parent);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT')
+      throw new Error(`Backup target parent directory does not exist: ${parent}`);
+    if (code === 'ENOTDIR') throw new Error(`Backup target parent is not a directory: ${parent}`);
+    throw new Error(
+      `Cannot inspect backup target parent directory: ${parent} (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  if (!parentStat.isDirectory())
+    throw new Error(`Backup target parent is not a directory: ${parent}`);
+  let targetStat: Stats;
+  try {
+    targetStat = lstatSync(destination);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return;
+    if (code === 'ENOTDIR') throw new Error(`Backup target parent is not a directory: ${parent}`);
+    throw new Error(
+      `Cannot inspect backup target: ${destination} (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  if (targetStat.isSymbolicLink())
+    throw new Error(`Backup target already exists as a symbolic link: ${destination}`);
+  throw new Error(`Backup target already exists: ${destination}`);
+}
+
 async function backupCommand(options: ServiceOptions, args: string[]): Promise<void> {
   const target = args[0];
   if (args.length !== 1 || !target) throw new Error('Usage: loom backup <file>');
   const destination = resolve(target);
   if (destination === resolve(options.dataDir, 'loom.sqlite'))
     throw new Error('Backup target is the live database');
-  if (existsSync(destination)) throw new Error(`Backup target already exists: ${destination}`);
+  assertBackupTargetAvailable(destination);
   await withOfflineStorage(
     options,
     (storage) => {

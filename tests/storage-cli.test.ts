@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -546,6 +548,45 @@ test('loom backup rejects an empty record database without modifying it', () => 
     assert.equal(readFileSync(source).length, 0);
     assert.deepEqual(
       readdirSync(dir).filter((name) => name.endsWith('.tmp')),
+      [],
+      'no temporary backup files may remain',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loom backup reports missing parent and dangling symlink targets without raw errors or temporary files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-backup-target-'));
+  const dataDir = join(dir, 'data');
+  const outputDir = join(dir, 'out');
+  const source = join(dataDir, 'loom.sqlite');
+  const missingParent = join(outputDir, 'missing', 'x.sqlite');
+  const dangling = join(outputDir, 'dangling.sqlite');
+  const absentTarget = join(outputDir, 'absent-target.sqlite');
+  try {
+    mkdirSync(dataDir);
+    mkdirSync(outputDir);
+    new Storage(source).close();
+    symlinkSync(absentTarget, dangling);
+
+    const missing = cliCommand(dataDir, ['backup', missingParent]);
+    assert.notEqual(missing.status, 0, missing.text);
+    assert.match(missing.text, /Backup target parent directory does not exist/i, missing.text);
+    assert.ok(missing.text.includes(join(outputDir, 'missing')), missing.text);
+    assert.doesNotMatch(missing.text, /ENOENT|EEXIST|\.tmp/i, missing.text);
+    assert.deepEqual(readdirSync(outputDir), ['dangling.sqlite']);
+
+    const symlink = cliCommand(dataDir, ['backup', dangling]);
+    assert.notEqual(symlink.status, 0, symlink.text);
+    assert.match(symlink.text, /Backup target already exists as a symbolic link/i, symlink.text);
+    assert.ok(symlink.text.includes(dangling), symlink.text);
+    assert.doesNotMatch(symlink.text, /ENOENT|EEXIST|\.tmp/i, symlink.text);
+    assert.equal(lstatSync(dangling).isSymbolicLink(), true);
+    assert.equal(existsSync(absentTarget), false);
+    assert.deepEqual(readdirSync(outputDir), ['dangling.sqlite']);
+    assert.deepEqual(
+      readdirSync(dataDir).filter((name) => name.endsWith('.tmp')),
       [],
       'no temporary backup files may remain',
     );
