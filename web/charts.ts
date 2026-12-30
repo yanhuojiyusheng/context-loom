@@ -1648,7 +1648,11 @@ function dedupePiOfflineHistoryPairs(actual: Summary[]): Summary[] {
     const off = actual[offlineIndex],
       hist = actual[historyIndex];
     if (!off || !hist) continue;
-    if (typeof off.responseId !== 'string' && !unknownResponseIdPairCompatible(off, hist)) continue;
+    if (
+      (typeof off.responseId !== 'string' || off.responseId === '') &&
+      !unknownResponseIdPairCompatible(off, hist)
+    )
+      continue;
     skipped.add(historyIndex);
   }
   return skipped.size ? actual.filter((_, i) => !skipped.has(i)) : actual;

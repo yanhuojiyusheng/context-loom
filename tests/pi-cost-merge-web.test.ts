@@ -202,6 +202,29 @@ test('web chart pairs missing responseId offline/history copies with matching to
     assert.equal(charts.mergeCostRecords([offline, conflict], []).length, 2);
     assert.equal(reconcileSessionRecords([], [offline, conflict]).length, 2);
   }
+  const emptyOffline = { ...offline, responseId: '' } as unknown as Summary;
+  const emptyImported = { ...imported, responseId: '' } as unknown as Summary;
+  for (const actual of [
+    [emptyOffline, emptyImported],
+    [emptyImported, emptyOffline],
+  ]) {
+    const merged = charts.mergeCostRecords(actual, []);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0]?.source, 'pi-offline');
+    assert.equal(reconcileSessionRecords([], actual).length, 1);
+  }
+  for (const conflict of [
+    { ...emptyImported, createdAt: '2026-11-14T00:00:09Z' },
+    { ...emptyImported, model: 'other-model' },
+    { ...emptyImported, provider: 'openrouter' },
+    { ...emptyImported, createdAt: 'bad' },
+    { ...emptyImported, createdAt: undefined },
+    { ...emptyImported, complete: false },
+    { ...emptyImported, branchId: 'u2' },
+  ] as unknown as Summary[]) {
+    assert.equal(charts.mergeCostRecords([emptyOffline, conflict], []).length, 2);
+    assert.equal(reconcileSessionRecords([], [emptyOffline, conflict]).length, 2);
+  }
   const secondOffline = { ...offline, id: 'off-2' };
   assert.equal(charts.mergeCostRecords([offline, secondOffline, imported], []).length, 3);
   assert.equal(reconcileSessionRecords([], [offline, secondOffline, imported]).length, 3);
