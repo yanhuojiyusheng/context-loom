@@ -608,8 +608,13 @@ function render() {
   const stats = node('section', undefined, 'request-metadata');
   const usageStrip = node('div', undefined, 'usage-strip');
   const usageCell = (label: string, value: string, extraClass = '') => {
-    const cell = node('div', label, extraClass ? `usage-cell ${extraClass}` : 'usage-cell');
-    cell.append(node('strong', value, 'usage-value'));
+    const cell = node('div', undefined, extraClass ? `usage-cell ${extraClass}` : 'usage-cell');
+    // 冒号保留在文本中供复制与读屏，卡片里仅在视觉上隐藏。
+    cell.append(
+      node('span', label, 'usage-label'),
+      node('span', t('：', ': '), 'usage-colon'),
+      node('strong', value, 'usage-value'),
+    );
     return cell;
   };
   const sep = () => {
@@ -618,7 +623,7 @@ function render() {
     return s;
   };
   const sizeCell = usageCell(
-    t('本次请求体大小：', 'Request Size: '),
+    t('本次请求体大小', 'Request Size'),
     `${formatBytes(detail.requestBodyBytes)}${reconstructed ? t('（还原体）', ' (reconstructed)') : offline ? t('（插件存档）', ' (extension cache)') : ''}`,
     'usage-size',
   );
@@ -627,14 +632,14 @@ function render() {
     `${detail.requestBodyBytes === undefined ? 'Unknown byte size' : `${detail.requestBodyBytes.toLocaleString('en-US')} bytes`}; UTF-8 byte length of the re-serialized ${reconstructed ? 'reconstructed' : offline ? 'cached' : 'forwarded'} JSON payload, excluding HTTP headers and original whitespace (not tokens).`,
   );
   usageStrip.append(
-    usageCell(t('输入 token：', 'Input Tokens: '), tokenOrUnknown(input)),
+    usageCell(t('输入 token', 'Input Tokens'), tokenOrUnknown(input)),
     sep(),
-    usageCell(t('输出 token：', 'Output Tokens: '), tokenOrUnknown(output)),
+    usageCell(t('输出 token', 'Output Tokens'), tokenOrUnknown(output)),
     sep(),
-    usageCell(t('缓存命中 token：', 'Cached Tokens: '), tokenOrUnknown(cached)),
+    usageCell(t('缓存命中 token', 'Cached Tokens'), tokenOrUnknown(cached)),
     sep(),
     usageCell(
-      t('缓存命中率：', 'Cache Hit Rate: '),
+      t('缓存命中率', 'Cache Hit Rate'),
       rate,
       cache.rate !== undefined ? 'usage-rate' : '',
     ),

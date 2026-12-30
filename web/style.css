@@ -383,31 +383,31 @@
   --chart-7: #8da4b8;
   --chart-other: #626e69;
   /* Token 分布色板（深色高对比版） */
-  --map-system-bg: #1c2a3c;
+  --map-system-bg: #203249;
   --map-system-border: #3d5d85;
   --map-system-ink: #a6c8f5;
-  --map-user-bg: #1f2e1d;
+  --map-user-bg: #243823;
   --map-user-border: #43693f;
   --map-user-ink: #a9d696;
-  --map-plugins-bg: #192d29;
+  --map-plugins-bg: #1d3732;
   --map-plugins-border: #37665c;
   --map-plugins-ink: #8fd5c6;
-  --map-tools-bg: #1a2c32;
+  --map-tools-bg: #1e353d;
   --map-tools-border: #3a6473;
   --map-tools-ink: #93cfdf;
-  --map-results-bg: #302518;
+  --map-results-bg: #3c2d1a;
   --map-results-border: #735530;
   --map-results-ink: #e8be86;
-  --map-output-bg: #21253e;
+  --map-output-bg: #282d4d;
   --map-output-border: #4b548c;
   --map-output-ink: #b3bcf7;
-  --map-thinking-bg: #311f2d;
+  --map-thinking-bg: #3d2438;
   --map-thinking-border: #724267;
   --map-thinking-ink: #e5add3;
-  --map-calls-bg: #2d2919;
+  --map-calls-bg: #39331b;
   --map-calls-border: #6c6030;
   --map-calls-ink: #dfd08c;
-  --map-unattributed-bg: #222825;
+  --map-unattributed-bg: #272e2a;
   --map-unattributed-border: #46504b;
   --map-unattributed-ink: #b0bbb4;
   --map-stripe-a: #1e2421;
@@ -1319,7 +1319,8 @@ header span {
   max-width: 100%;
   line-height: 1.45;
   color: var(--ink);
-  font-weight: 600;
+  /* 每行都用粗体会让整张表偏重；标题靠主色与字号突出，数字列保持次要。 */
+  font-weight: 500;
   text-decoration: none;
 }
 .session-link:hover {
@@ -1688,15 +1689,24 @@ button:disabled:hover {
   border: 2px solid var(--surface);
   border-radius: var(--radius);
   background: var(--map-bg);
+  /* 一圈淡分类色描边，相邻色块在深色主题下也能分清边界。 */
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--map-border) 55%, transparent);
   color: var(--map-ink);
   text-align: left;
   cursor: pointer;
+  transition:
+    box-shadow var(--dur-fast) var(--ease),
+    filter var(--dur-fast) var(--ease);
 }
 .token-map-category:hover,
 .token-map-tile:hover {
   background: var(--map-bg);
   box-shadow: inset 0 0 0 1px var(--map-border);
   filter: brightness(0.97);
+}
+:root[data-color-mode="dark"] .token-map-category:hover,
+:root[data-color-mode="dark"] .token-map-tile:hover {
+  filter: brightness(1.12);
 }
 .token-map-tile[aria-pressed="true"] {
   box-shadow: inset 0 0 0 2px var(--map-ink);
@@ -3552,6 +3562,7 @@ details pre {
   display: none;
 }
 .usage-cell {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -3563,6 +3574,15 @@ details pre {
   color: var(--muted);
   font-size: var(--text-xs);
   line-height: 1.3;
+}
+/* 标签与数值分两行显示，冒号只保留在文本里（复制与读屏时仍是“输入 token：100”），视觉上隐藏。 */
+.usage-colon {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .usage-value {
   color: var(--ink);

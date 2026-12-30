@@ -781,7 +781,7 @@ test('request body size follows cache rate in both views and distinguishes recon
       if (requestBodyBytes !== undefined) {
         const size = stats.children
           .flatMap((child) => child.children)
-          .find((child) => child.textContent.startsWith('本次请求体大小：'));
+          .find((child) => child.text().startsWith('本次请求体大小：'));
         assert.ok(size?.title.includes(`${requestBodyBytes.toLocaleString('en-US')} 字节`));
         assert.match(size?.title ?? '', /UTF-8/);
       }

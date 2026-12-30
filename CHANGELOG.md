@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Visual polish across the web UI: Home session titles use a lighter weight so the table reads less heavy, dark-theme context token map tiles are brighter with subtle category outlines, Request Usage cards drop the trailing colon from their labels (plain text and screen readers still read "Input Tokens: 100"), and stray font sizes, corner radii, and transition timings now follow the shared design tokens.
+
 ### Fixed
 
 - Session Detail's sticky request toolbar and diff jump bar are now opaque and seamlessly stacked, so scrolled message content no longer shows through them or peeks out through the gap between the two bars.
