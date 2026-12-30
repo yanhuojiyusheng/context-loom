@@ -1802,7 +1802,9 @@ export function renderChart(retry = true): void {
   const actual = records.slice().reverse();
   const historyItems =
     source && !source.hidden && piChart?.sourceId === source.id ? piChart.items : [];
-  const items = mergeCostRecords(actual, historyItems);
+  const captured = dedupePiOfflineHistoryPairs(actual);
+  const items = mergeUniqueCostRecords(captured, historyItems);
+  const capturedCount = captured.length;
   const stats = items.map((item) => {
     const stats = summaryCacheStats(item);
     // Pi keeps its initial zero counters when a failed reply never reports usage.
@@ -1818,20 +1820,20 @@ export function renderChart(retry = true): void {
     }
     return stats;
   });
-  renderOverview(items, stats, false, items, actual.length);
+  renderOverview(items, stats, false, items, capturedCount);
   chartDots = [];
   const cacheWidth = renderMetricChart(
     'cache',
     items,
     stats,
-    actual.length,
+    capturedCount,
     historyItems.length > 0,
   );
   const contextWidth = renderMetricChart(
     'context',
     items,
     stats,
-    actual.length,
+    capturedCount,
     historyItems.length > 0,
   );
   if (actual.length) void fillUsage(actual);

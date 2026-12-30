@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { reconcileSessionRecords, sumSessionCosts } from '../src/cost-summary.ts';
-import type { Summary } from '../web/types.ts';
+import type { PiSource, Summary } from '../web/types.ts';
 import { loadWebAppSource, runWebApp } from './load-web-app.ts';
 
 async function loadCharts(): Promise<typeof import('../web/charts.ts')> {
@@ -280,4 +280,154 @@ test('web chart allows missing responseId routing/response model aliases without
   } as unknown as Summary;
   assert.equal(charts.mergeCostRecords([providerConflict, imported], []).length, 2);
   assert.equal(reconcileSessionRecords([], [providerConflict, imported]).length, 2);
+});
+
+class ChartElement {
+  textContent = '';
+  className = '';
+  tagName = '';
+  id = '';
+  title = '';
+  hidden = false;
+  disabled = false;
+  checked = false;
+  type = '';
+  value = '';
+  clientWidth = 800;
+  scrollTop = 0;
+  scrollLeft = 0;
+  dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
+  attributes: Record<string, string> = {};
+  children: ChartElement[] = [];
+  listeners: Record<string, (event?: unknown) => void> = {};
+  append(...children: Array<ChartElement | string>) {
+    for (const child of children) {
+      if (typeof child === 'string') {
+        const text = new ChartElement();
+        text.textContent = child;
+        this.children.push(text);
+      } else this.children.push(child);
+    }
+  }
+  replaceChildren(...children: Array<ChartElement | string>) {
+    this.children = [];
+    this.append(...children);
+  }
+  setAttribute(name: string, value: string) {
+    this.attributes[name] = value;
+  }
+  getAttribute(name: string) {
+    return this.attributes[name] ?? null;
+  }
+  addEventListener(name: string, listener: (event?: unknown) => void) {
+    this.listeners[name] = listener;
+  }
+  removeEventListener() {}
+  getBoundingClientRect() {
+    return { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 };
+  }
+  querySelectorAll() {
+    return [] as ChartElement[];
+  }
+  text(): string {
+    return this.textContent + this.children.map((child) => child.text()).join('');
+  }
+}
+
+async function loadRenderedCharts(): Promise<{
+  charts: typeof import('../web/charts.ts');
+  elements: Map<string, ChartElement>;
+  requested: string[];
+}> {
+  const source = await loadWebAppSource(new URL('../web/charts.ts', import.meta.url));
+  const elements = new Map<string, ChartElement>();
+  const requested: string[] = [];
+  const element = (id: string) => {
+    let item = elements.get(id);
+    if (!item) {
+      item = new ChartElement();
+      item.id = id;
+      elements.set(id, item);
+    }
+    return item;
+  };
+  const sandbox: Record<string, unknown> = {
+    AbortSignal,
+    AbortController,
+    URLSearchParams,
+    document: {
+      getElementById: element,
+      createElement: (tag = 'div') => Object.assign(new ChartElement(), { tagName: tag }),
+      createElementNS: (_ns: string, tag: string) =>
+        Object.assign(new ChartElement(), { tagName: tag }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener: () => {} },
+    fetch: async (path: string) => {
+      requested.push(path);
+      return {
+        ok: true,
+        json: async () => ({
+          response: { usage: { prompt_tokens: 135, cached_tokens: 30, completion_tokens: 20 } },
+        }),
+      };
+    },
+  };
+  runWebApp(`${source}\nglobalThis.__charts = __exports;`, sandbox);
+  return { charts: sandbox.__charts as typeof import('../web/charts.ts'), elements, requested };
+}
+
+test('session overview and charts count paired Pi replies once without adding history', async () => {
+  const { charts, elements, requested } = await loadRenderedCharts();
+  const base = {
+    sessionId: '[REDACTED]',
+    createdAt: '2026-11-14T00:00:10Z',
+    complete: true,
+    responseId: 'reply-paired',
+    branchId: 'user',
+    model: 'deepseek-chat',
+  };
+  const offline: Summary = {
+    ...base,
+    id: 'offline',
+    source: 'pi-offline',
+    cost: { amount: 5 },
+  };
+  const imported: Summary = {
+    ...base,
+    id: 'imported',
+    source: 'pi-history',
+    cost: { amount: 1 },
+  };
+  const unmatchedHistory: Summary = {
+    ...base,
+    id: 'old-history',
+    responseId: 'reply-old',
+    createdAt: '2026-11-13T00:00:00Z',
+    history: true,
+    historyParentId: 'parent-old',
+    source: 'pi-history',
+    cost: { amount: 2 },
+  };
+  const piSource = { id: 'source-1', hidden: false } as unknown as PiSource;
+  charts.chartEnv.getSessionContext = () => ({
+    sessionId: '[REDACTED]',
+    selected: null,
+    records: [offline, imported],
+    piSource,
+    piChart: { sourceId: 'source-1', items: [unmatchedHistory] },
+    agentUsage: null,
+    cwd: null,
+    editing: false,
+  });
+  charts.renderChart(false);
+  assert.match(elements.get('cache-chart')?.text() ?? '', /2 条记录（捕获 1 次）/);
+  assert.match(elements.get('context-chart')?.text() ?? '', /2 条记录（捕获 1 次）/);
+  assert.match(elements.get('session-overview')?.text() ?? '', /共 1 次请求/);
+  await new Promise((resolve) => setImmediate(resolve));
+  // Usage hydration still reads both original rows even though the pair counts once.
+  assert.deepEqual(requested.sort(), ['/api/requests/imported', '/api/requests/offline']);
+  assert.match(elements.get('cache-chart')?.text() ?? '', /2 条记录（捕获 1 次）/);
 });
