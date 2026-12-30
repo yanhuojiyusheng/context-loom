@@ -1,5 +1,18 @@
+import './isolate-pi.ts';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
+import {
+  HERMES_AUTH_NONCE_HEADER,
+  HERMES_AUTH_SIGNATURE_HEADER,
+  signHermesRequest,
+} from '../src/hermes-auth.ts';
+import { createLoomServer } from '../src/server.ts';
 import { StorageDeadlineError } from '../src/storage-errors.ts';
 import { defaultWriteQueueLimits, WriteQueue } from '../src/write-queue.ts';
 
@@ -191,6 +204,86 @@ test('a failed creation prevents its response write', async () => {
     1,
     'the skipped response is counted apart from failures',
   );
+  assert.equal(await queue.close(), true);
+});
+
+test('a dispatched create timeout still applies its guarded completion', async () => {
+  const calls: string[] = [];
+  let createAttempts = 0;
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        createAttempts++;
+        calls.push(`create:${input.id}`);
+        throw new StorageDeadlineError(true);
+      },
+      complete(id) {
+        calls.push(`complete:${id}`);
+      },
+    },
+    { deadlineMs: 500 },
+  );
+  const request = queue.create(record('uncertain'));
+  const end = request.complete(completion);
+  assert.deepEqual(await request.done, { ok: false, reason: 'timeout' });
+  assert.deepEqual(await end.done, { ok: true });
+  assert.equal(createAttempts, 1, 'the dispatched create is never replayed');
+  assert.deepEqual(calls, ['create:uncertain', 'complete:uncertain']);
+  assert.equal(queue.stats.dependencyFailed, 0);
+  assert.equal(queue.stats.timedOut, 1);
+  assert.equal(await queue.close(), true);
+});
+
+test('a create that timed out before dispatch skips its completion', async () => {
+  const calls: string[] = [];
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        calls.push(`create:${input.id}`);
+        throw new StorageDeadlineError();
+      },
+      complete(id) {
+        calls.push(`complete:${id}`);
+      },
+    },
+    { deadlineMs: 500 },
+  );
+  const request = queue.create(record('not-dispatched'));
+  const end = request.complete(completion);
+  assert.deepEqual(await request.done, { ok: false, reason: 'timeout' });
+  assert.deepEqual(await end.done, { ok: false, reason: 'dependency' });
+  assert.deepEqual(calls, ['create:not-dispatched']);
+  assert.equal(queue.stats.dependencyFailed, 1);
+  assert.equal(await queue.close(), true);
+});
+
+test('a completion whose create expired while queued is skipped', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const calls: string[] = [];
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        calls.push(input.id);
+        return input.id === 'blocking' ? gate : undefined;
+      },
+      complete(id) {
+        calls.push(`complete:${id}`);
+      },
+    },
+    { deadlineMs: 80 },
+  );
+  const first = queue.create(record('blocking'));
+  const second = queue.create(record('queued'));
+  const end = second.complete(completion);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  release();
+  assert.equal((await first.done).ok, true);
+  assert.deepEqual(await second.done, { ok: false, reason: 'timeout' });
+  assert.deepEqual(await end.done, { ok: false, reason: 'dependency' });
+  assert.deepEqual(calls, ['blocking']);
   assert.equal(await queue.close(), true);
 });
 
@@ -406,6 +499,86 @@ test('a batch that timed out after dispatch is not replayed individually', async
   assert.equal(await queue.close(), true);
 });
 
+test('a dispatched create batch timeout keeps guarded completions for every created id', async () => {
+  const batches: string[][] = [];
+  const calls: string[] = [];
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        calls.push(`create:${input.id}`);
+      },
+      complete(id) {
+        calls.push(`complete:${id}`);
+      },
+      async writeRecordBatch(writes) {
+        batches.push(
+          writes.map((write) =>
+            write.method === 'create' ? `create:${write.input.id}` : `complete:${write.id}`,
+          ),
+        );
+        if (writes.every((write) => write.method === 'create')) {
+          throw new StorageDeadlineError(true);
+        }
+        for (const write of writes) {
+          if (write.method === 'complete') calls.push(`complete:${write.id}`);
+        }
+      },
+    },
+    { deadlineMs: 500 },
+  );
+  const first = queue.create(record('a'));
+  const second = queue.create(record('b'));
+  const firstEnd = first.complete(completion);
+  const secondEnd = second.complete(completion);
+  assert.deepEqual(await first.done, { ok: false, reason: 'timeout' });
+  assert.deepEqual(await second.done, { ok: false, reason: 'timeout' });
+  assert.deepEqual(await firstEnd.done, { ok: true });
+  assert.deepEqual(await secondEnd.done, { ok: true });
+  assert.deepEqual(calls, ['complete:a', 'complete:b']);
+  assert.deepEqual(
+    batches,
+    [
+      ['create:a', 'create:b'],
+      ['complete:a', 'complete:b'],
+    ],
+    'the dispatched create batch is not replayed',
+  );
+  assert.equal(queue.stats.dependencyFailed, 0);
+  assert.equal(await queue.close(), true);
+});
+
+test('a create batch that failed before dispatch skips every completion', async () => {
+  let batches = 0;
+  const completions: string[] = [];
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        throw new Error(`cannot store ${input.id}`);
+      },
+      complete(id) {
+        completions.push(id);
+      },
+      async writeRecordBatch() {
+        batches++;
+        throw new StorageDeadlineError();
+      },
+    },
+    { deadlineMs: 500 },
+  );
+  const first = queue.create(record('a'));
+  const second = queue.create(record('b'));
+  const firstEnd = first.complete(completion);
+  const secondEnd = second.complete(completion);
+  assert.equal((await first.done).ok, false);
+  assert.equal((await second.done).ok, false);
+  assert.deepEqual(await firstEnd.done, { ok: false, reason: 'dependency' });
+  assert.deepEqual(await secondEnd.done, { ok: false, reason: 'dependency' });
+  assert.equal(batches, 1);
+  assert.deepEqual(completions, []);
+  assert.equal(queue.stats.dependencyFailed, 2);
+  assert.equal(await queue.close(), true);
+});
+
 test('batch retries obey maxAttempts and never restart individual attempt budgets', async () => {
   let batches = 0;
   let creates = 0;
@@ -475,4 +648,253 @@ test('queued data and record identifier are isolated from caller mutations', asy
   const end = request.complete(completion);
   await end.done;
   assert.equal(seenId, 'original');
+});
+
+async function listen(server: Server): Promise<string> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function closeServer(server: Server): Promise<void> {
+  server.closeAllConnections();
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => (error ? reject(error) : resolve())),
+  );
+  if ('shutdown' in server && typeof server.shutdown === 'function') await server.shutdown();
+}
+
+for (const source of ['proxy', 'hermes', 'openclaw'] as const) {
+  for (const completeFails of [false, true]) {
+    test(`a dispatched create timeout through ${source} reports one failure when its guarded completion ${completeFails ? 'fails' : 'succeeds'}`, async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), 'loom-dispatched-missing-'));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+      await storage.waitUntilReady();
+      const create = storage.create.bind(storage);
+      const complete = storage.complete.bind(storage);
+      let completeCalls = 0;
+      storage.create = async (input, budgetMs) => {
+        await create(input, budgetMs);
+        throw new StorageDeadlineError(true);
+      };
+      storage.complete = async (id, next, budgetMs) => {
+        completeCalls++;
+        if (completeFails) throw new Error('disk full');
+        await complete(id, next, budgetMs);
+      };
+
+      const upstream = createServer((_req, res) => {
+        res.setHeader('content-type', 'application/json');
+        res.end('{"choices":[]}');
+      });
+      const upstreamUrl = await listen(upstream);
+      const loom = createLoomServer({
+        dataDir: dir,
+        storage,
+        piRoots: [],
+        dshRoots: [],
+        hermesRoots: [],
+        opencodeRoots: [],
+        codexRoots: [],
+        openclawRoots: [],
+        antigravityRoots: [],
+      });
+      const base = await listen(loom);
+      let loomClosed = false;
+      try {
+        let recordId: string | null;
+        if (source === 'proxy') {
+          const response = await fetch(
+            `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ model: 'test', messages: [] }),
+            },
+          );
+          assert.equal(response.status, 200);
+          recordId = response.headers.get('x-loom-record-id');
+          await response.text();
+        } else if (source === 'hermes') {
+          const path = '/api/agents/hermes/ingest';
+          const nonce = randomBytes(16).toString('hex');
+          const body = JSON.stringify({
+            sessionId: `session-${nonce}`,
+            apiRequestId: 'req',
+            request: { model: 'test', messages: [] },
+            response: { messages: [] },
+            status: 'complete',
+            httpStatus: 200,
+          });
+          const response = await fetch(`${base}${path}`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              [HERMES_AUTH_NONCE_HEADER]: nonce,
+              [HERMES_AUTH_SIGNATURE_HEADER]: signHermesRequest(
+                loom.hermesAuthToken,
+                'POST',
+                path,
+                nonce,
+                body,
+              ),
+            },
+            body,
+          });
+          assert.equal(response.status, 202);
+          recordId = ((await response.json()) as { id: string }).id;
+        } else {
+          const response = await fetch(`${base}/api/agents/openclaw/ingest`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              sessionId: 'session-openclaw',
+              requestId: 'req',
+              request: { model: 'test', messages: [] },
+              response: { messages: [] },
+              status: 'complete',
+              httpStatus: 200,
+            }),
+          });
+          assert.equal(response.status, 202);
+          recordId = ((await response.json()) as { id: string }).id;
+        }
+        assert(recordId);
+
+        const expectedState = completeFails ? 'interrupted' : 'complete';
+        let list: { id: string; state: string }[] = [];
+        for (let attempt = 0; attempt < 500; attempt++) {
+          list = await (await fetch(`${base}/api/requests`)).json();
+          if (list[0]?.state === expectedState && completeCalls === 1) break;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(completeCalls, 1, 'the dispatched create still runs its guarded completion');
+        assert.equal(list[0]?.id, recordId);
+        assert.equal(list[0]?.state, expectedState);
+        const status = await (await fetch(`${base}/api/status`)).json();
+        assert.equal(status.storage.missing, 1);
+        assert.equal(
+          status.warnings.filter((warning: string) => warning.includes('Record failed:')).length,
+          1,
+        );
+        await closeServer(loom);
+        loomClosed = true;
+        await closeServer(upstream);
+        const entries = (await readFile(join(dir, 'recording.jsonl'), 'utf8'))
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as { event: string; recordId?: string });
+        const failures = entries.filter((entry) => entry.event === 'write_failed');
+        assert.equal(failures.length, 1);
+        assert.equal(failures[0]?.recordId, recordId);
+      } finally {
+        if (!loomClosed) await closeServer(loom).catch(() => {});
+        await closeServer(upstream).catch(() => {});
+      }
+    });
+  }
+}
+
+test('true failures report one missing record and one write_failed diagnostic', async (t) => {
+  const modes = [
+    'create-failed',
+    'create-expired-before-dispatch',
+    'complete-missing-record',
+    'complete-non-in-progress',
+  ] as const;
+  for (const mode of modes) {
+    const dir = await mkdtemp(join(tmpdir(), `loom-true-failure-${mode}-`));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+    await storage.waitUntilReady();
+    const create = storage.create.bind(storage);
+    const complete = storage.complete.bind(storage);
+    let completeCalls = 0;
+    storage.create = async (input, budgetMs) => {
+      if (mode === 'create-failed') throw new Error('disk full');
+      if (mode === 'create-expired-before-dispatch') throw new StorageDeadlineError();
+      if (mode === 'complete-missing-record') return;
+      await create(input, budgetMs);
+      if (mode === 'complete-non-in-progress') await complete(input.id, completion, budgetMs);
+    };
+    storage.complete = async (id, next, budgetMs) => {
+      completeCalls++;
+      await complete(id, next, budgetMs);
+    };
+
+    const upstream = createServer((_req, res) => {
+      res.setHeader('content-type', 'application/json');
+      res.end('{"choices":[]}');
+    });
+    const upstreamUrl = await listen(upstream);
+    const loom = createLoomServer({
+      dataDir: dir,
+      storage,
+      piRoots: [],
+      dshRoots: [],
+      hermesRoots: [],
+      opencodeRoots: [],
+      codexRoots: [],
+      openclawRoots: [],
+      antigravityRoots: [],
+    });
+    const base = await listen(loom);
+    let loomClosed = false;
+    try {
+      const response = await fetch(
+        `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'test', messages: [] }),
+        },
+      );
+      assert.equal(response.status, 200);
+      await response.text();
+      const recordId = response.headers.get('x-loom-record-id');
+      assert(recordId);
+      const expectedCompleteCalls = mode.startsWith('complete-') ? 1 : 0;
+
+      let status: { storage: { missing: number }; warnings: string[] } = {
+        storage: { missing: 0 },
+        warnings: [],
+      };
+      for (let attempt = 0; attempt < 500; attempt++) {
+        status = await (await fetch(`${base}/api/status`)).json();
+        const failedWarnings = status.warnings.filter((warning) =>
+          warning.includes('Record failed:'),
+        ).length;
+        if (
+          status.storage.missing === 1 &&
+          failedWarnings === 1 &&
+          completeCalls === expectedCompleteCalls
+        )
+          break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(completeCalls, expectedCompleteCalls, mode);
+      assert.equal(status.storage.missing, 1, mode);
+      assert.equal(
+        status.warnings.filter((warning) => warning.includes('Record failed:')).length,
+        1,
+        mode,
+      );
+      await closeServer(loom);
+      loomClosed = true;
+      await closeServer(upstream);
+      const entries = (await readFile(join(dir, 'recording.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { event: string; stage?: string; recordId?: string });
+      const failures = entries.filter((entry) => entry.event === 'write_failed');
+      assert.equal(failures.length, 1, mode);
+      assert.equal(failures[0]?.recordId, recordId, mode);
+      assert.equal(failures[0]?.stage, mode.startsWith('complete-') ? 'response' : 'request', mode);
+    } finally {
+      if (!loomClosed) await closeServer(loom).catch(() => {});
+      await closeServer(upstream).catch(() => {});
+    }
+  }
 });

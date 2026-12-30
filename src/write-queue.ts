@@ -87,6 +87,8 @@ export class WriteQueue {
   };
 
   private readonly storage: QueueStorage;
+  /** Create results dispatched with unknown outcome; only these may run a guarded completion. */
+  private readonly unknownCreateResults = new WeakSet<WriteResult>();
 
   constructor(storage: QueueStorage, options: WriteQueueOptions = {}) {
     this.storage = storage;
@@ -237,7 +239,7 @@ export class WriteQueue {
    * its result decides, because a write that already committed must not be reported as lost.
    */
   private async execute(job: Job): Promise<WriteResult> {
-    if (job.dependency && !(await job.dependency).ok) {
+    if (!(await this.dependencyAllowsWrite(job))) {
       this.counters.dependencyFailed++;
       return { ok: false, reason: 'dependency' };
     }
@@ -253,8 +255,12 @@ export class WriteQueue {
         this.counters.succeeded++;
         return success;
       } catch (error) {
-        if (this.timedOut || (error as Error)?.name === 'StorageDeadlineError')
-          return this.timedOutResult();
+        if (this.timedOut || (error as Error)?.name === 'StorageDeadlineError') {
+          const result = this.timedOutResult();
+          if (write.method === 'create' && isDispatchedDeadlineError(error))
+            this.unknownCreateResults.add(result);
+          return result;
+        }
         // Only a rolled-back BUSY/LOCKED transaction is worth repeating; anything else would
         // either fail the same way again or hide a real problem behind retry latency.
         if (!isTransientStorageError(error) || job.attempts >= this.maxAttempts) {
@@ -297,6 +303,13 @@ export class WriteQueue {
   private timedOutResult(): WriteResult {
     this.counters.timedOut++;
     return { ok: false, reason: 'timeout' };
+  }
+
+  /** Only a create explicitly dispatched with an unknown result may still run its completion. */
+  private async dependencyAllowsWrite(job: Job): Promise<boolean> {
+    if (!job.dependency) return true;
+    const result = await job.dependency;
+    return result.ok || this.unknownCreateResults.has(result);
   }
 
   private finish(job: Job, result: WriteResult): void {
@@ -352,7 +365,7 @@ export class WriteQueue {
     this.jobs.splice(0, batch.length - 1);
     const writes: Job[] = [];
     for (const job of batch) {
-      if (job.dependency && !(await job.dependency).ok) {
+      if (!(await this.dependencyAllowsWrite(job))) {
         this.counters.dependencyFailed++;
         this.finish(job, { ok: false, reason: 'dependency' });
       } else if (job.deadline <= performance.now() || this.timedOut) {
@@ -377,8 +390,13 @@ export class WriteQueue {
         if ((error as Error)?.name === 'StorageDeadlineError') {
           if (isDispatchedDeadlineError(error)) {
             // The batch may have timed out after dispatch; do not replay it individually and
-            // risk duplicate inserts or partial dependency failures.
-            for (const job of writes) this.finish(job, this.timedOutResult());
+            // risk duplicate inserts or partial dependency failures. Each create keeps its ID
+            // eligible for a guarded completion that only succeeds if its row actually committed.
+            for (const job of writes) {
+              const result = this.timedOutResult();
+              if (job.method === 'create') this.unknownCreateResults.add(result);
+              this.finish(job, result);
+            }
             return [];
           }
           // Expired before dispatch: nothing reached storage, so each job keeps its own budget.

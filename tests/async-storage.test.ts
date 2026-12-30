@@ -9,6 +9,7 @@ import type { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { ReadDeadlineError, readScope, runRead } from '../src/read-deadline.ts';
 import { isTransientStorageError } from '../src/storage-errors.ts';
+import { WriteQueue } from '../src/write-queue.ts';
 
 test('a brief external write lock does not lose a queued record', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-storage-busy-'));
@@ -519,6 +520,72 @@ test('watchdog restart does not mark other in-progress requests as interrupted',
     await store.complete('live-stream', { status: 'complete', response: {}, rawResponse: '' });
     assert.equal(await store.recordStatus('live-stream'), 'complete');
   } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('complete rejects missing or non-progress records without creating or overwriting', async () => {
+  const store = new AsyncStorage(':memory:');
+  try {
+    await store.waitUntilReady();
+    const completion = { status: 'complete' as const, response: { ok: true }, rawResponse: '' };
+    await assert.rejects(store.complete('missing', completion), /not in progress/);
+    assert.equal(await store.get('missing'), undefined);
+    await store.create({ id: 'present', createdAt: 'now', request: {} });
+    await store.complete('present', completion);
+    assert.equal(await store.recordStatus('present'), 'complete');
+    await assert.rejects(
+      store.complete('present', {
+        status: 'error',
+        response: { overwritten: true },
+        rawResponse: '',
+      }),
+      /not in progress/,
+    );
+    assert.equal(await store.recordStatus('present'), 'complete');
+  } finally {
+    await store.close();
+  }
+});
+
+test('a guarded completion finishes a create whose committed result was lost', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-guarded-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  const queue = new WriteQueue(store, { deadlineMs: 1000, retryDelayMs: 0 });
+  try {
+    await store.waitUntilReady();
+    const worker = (store as unknown as { worker: Worker }).worker;
+    const target = worker as unknown as {
+      emit: (event: string | symbol, ...args: unknown[]) => boolean;
+    };
+    const emit = target.emit.bind(worker);
+    let dropped = false;
+    target.emit = (event, ...args) => {
+      const message = args[0] as { id?: unknown } | undefined;
+      if (!dropped && event === 'message' && typeof message?.id === 'number') {
+        dropped = true;
+        return true;
+      }
+      return emit(event, ...args);
+    };
+    const request = queue.create({
+      id: 'committed-lost',
+      createdAt: new Date().toISOString(),
+      request: {},
+    });
+    assert.deepEqual(await request.done, { ok: false, reason: 'timeout' });
+    assert.equal(dropped, true);
+    const end = request.complete({
+      status: 'complete',
+      response: { ok: true },
+      rawResponse: '',
+    });
+    assert.deepEqual(await end.done, { ok: true });
+    assert.equal(await store.recordStatus('committed-lost'), 'complete');
+  } finally {
+    await queue.close();
     await store.close();
     await rm(dir, { recursive: true, force: true });
   }
