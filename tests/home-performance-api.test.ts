@@ -2843,17 +2843,23 @@ test('warmHomeCache yields before the hard read deadline so slow sessions finish
     async (storage, base) => {
       // Warm the read worker before the tight deadline so full-suite load cannot turn the first read into a 503.
       await storage.homeSummaryPage(0, 20);
+      // Warm the Home worker as well: its cold start otherwise competes with the injected delay
+      // inside the tight 700ms hard deadline under full-suite load.
+      assert.deepEqual(await storage.refreshHomeCache(1), { updated: 0, pending: 0 });
       await add(storage, 'slow-1', 1);
       await add(storage, 'slow-2', 2);
       await add(storage, 'slow-3', 3);
       const original = storage.refreshHomeCache.bind(storage);
       let calls = 0;
       let aborted = 0;
+      const callsPerSignal = new Map<AbortSignal, number>();
       storage.refreshHomeCache = async (limit) => {
         calls++;
         const signal = readScope.getStore();
+        assert.ok(signal);
+        callsPerSignal.set(signal, (callsPerSignal.get(signal) ?? 0) + 1);
         await delay(320);
-        if (signal?.aborted) {
+        if (signal.aborted) {
           aborted++;
           throw new ReadDeadlineError();
         }
@@ -2874,6 +2880,15 @@ test('warmHomeCache yields before the hard read deadline so slow sessions finish
       }
       assert.equal(aborted, 0, 'soft budget should yield before the hard read deadline aborts');
       assert.ok(calls >= 3);
+      assert.equal(
+        Math.max(...callsPerSignal.values()),
+        1,
+        'each soft-budget batch should yield after one slow session',
+      );
+      assert.ok(
+        callsPerSignal.size >= 3,
+        'each slow session should run under a fresh read deadline',
+      );
       const status = (await (await fetch(`${base}/api/status`)).json()) as { warnings: string[] };
       assert.equal(
         status.warnings.some((warning) => warning.includes('Home index update failed')),
@@ -2924,5 +2939,59 @@ test('transient background ReadDeadlineError retries quietly and warns only afte
       );
     },
     { readTimeoutMs: 2000, overviewTimeoutMs: 2000 },
+  );
+});
+
+test('consecutive Home index deadlines warn only on the third timeout and then recover', async () => {
+  await fixture(
+    async (storage, base) => {
+      await storage.homeSummaryPage(0, 20);
+      assert.deepEqual(await storage.refreshHomeCache(1), { updated: 0, pending: 0 });
+      await add(storage, 'slow-home', 1);
+      const original = storage.refreshHomeCache.bind(storage);
+      const thirdAttempt = Promise.withResolvers<void>();
+      const releaseThird = Promise.withResolvers<void>();
+      let attempts = 0;
+      storage.refreshHomeCache = async (limit) => {
+        attempts++;
+        if (attempts <= 2) throw new ReadDeadlineError();
+        if (attempts === 3) {
+          thirdAttempt.resolve();
+          await releaseThird.promise;
+          throw new ReadDeadlineError();
+        }
+        return original(limit);
+      };
+      const homeWarnings = async () => {
+        const status = (await (await fetch(`${base}/api/status`)).json()) as { warnings: string[] };
+        return status.warnings.filter((warning) => warning.includes('Home index update failed'));
+      };
+      const first = await fetch(`${base}/api/home/sessions?format=summary`);
+      assert.equal(first.status, 200);
+      await Promise.race([
+        thirdAttempt.promise,
+        delay(8000, undefined, { ref: false }).then(() =>
+          assert.fail('home cache did not reach the third timeout'),
+        ),
+      ]);
+      assert.deepEqual(await homeWarnings(), [], 'first two timeouts must retry quietly');
+      releaseThird.resolve();
+      const warningDeadline = performance.now() + 5000;
+      for (;;) {
+        if ((await homeWarnings()).length > 0) break;
+        assert.ok(performance.now() < warningDeadline, 'third timeout did not warn');
+        await delay(20);
+      }
+      const deadline = performance.now() + 10_000;
+      for (;;) {
+        const response = await fetch(`${base}/api/home/sessions?format=summary`);
+        const body = (await response.json()) as { pending: number; rows: { sessionId: string }[] };
+        if (body.pending === 0 && body.rows.length === 1) break;
+        assert.ok(performance.now() < deadline, 'home cache did not recover after timeouts');
+        await delay(50);
+      }
+      assert.ok(attempts >= 4);
+    },
+    { readTimeoutMs: 5000 },
   );
 });

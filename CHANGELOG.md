@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Stabilized Home index warming deadline coverage so full-suite concurrency no longer turns cold worker startup into false consecutive-timeout warnings, and added deterministic checks for per-batch yielding and the three-timeout warning threshold.
 - `loom storage compact [--confirm]` and its `loom compact` alias now refuse a pending migration marker or a non-current schema version before modifying the database, preserving interrupted-migration recovery instead of corrupting it or reporting raw SQLite errors.
 - `loom status`, `loom stop`, and `loom restart` now retry briefly when a default service probe times out during a transient startup block (such as the first history sync), instead of falsely reporting a running service as absent or failing with a port-occupied error and bogus startup diagnostics; retries happen only when a local listener is present, while refused connections, unresponsive ports without a listener, and clear foreign listeners resolve without retrying, and instance identity checks remain unchanged.
 - Antigravity history reconstruction now preserves all unanswered `USER_INPUT` messages in order across `CHECKPOINT` compactions without duplicating them across consecutive checkpoints or reinjecting answered inputs.
