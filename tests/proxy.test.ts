@@ -1716,3 +1716,45 @@ test('proxy blocks self-loops, link-local metadata hosts, and strips ambient bro
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('slow storage writer jobs are logged to recording.jsonl', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-slow-job-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  await storage.waitUntilReady();
+  const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir, storage, slowStorageJobMs: 0 });
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'test', messages: [{ role: 'user', content: 'hi' }] }),
+      },
+    );
+    assert.equal(response.status, 200);
+    await response.text();
+    await latestRecord(base, 'complete');
+  } finally {
+    await close(loom);
+    await close(upstream);
+  }
+  const entries = (await readFile(join(dir, 'recording.jsonl'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const slowCreate = entries.find(
+    (entry) => entry.event === 'slow_storage_job' && entry.method === 'create',
+  );
+  assert.ok(slowCreate, 'expected slow_storage_job entry for create');
+  assert.equal(slowCreate.level, 'warn');
+  assert.equal(slowCreate.source, 'recording');
+  assert.equal(slowCreate.priority, 'live');
+  assert.equal(slowCreate.reason, 'complete');
+  assert.equal(typeof slowCreate.elapsedMs, 'number');
+  assert.ok((slowCreate.elapsedMs as number) >= 0);
+});
+

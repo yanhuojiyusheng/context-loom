@@ -44,6 +44,7 @@ export type DiagnosticEventName =
   | 'startup_failed'
   | 'startup_ready'
   | 'write_failed'
+  | 'slow_storage_job'
   | 'queue_drain_failed'
   | 'request_bypassed'
   | 'replay_pass_failed'
@@ -54,6 +55,7 @@ const eventSources: Record<DiagnosticEventName, DiagnosticSource> = {
   startup_failed: 'startup',
   startup_ready: 'startup',
   write_failed: 'recording',
+  slow_storage_job: 'recording',
   queue_drain_failed: 'recording',
   request_bypassed: 'transport',
   replay_pass_failed: 'replay',
@@ -64,6 +66,7 @@ const eventLevels: Record<DiagnosticEventName, DiagnosticLevel> = {
   startup_failed: 'error',
   startup_ready: 'info',
   write_failed: 'warn',
+  slow_storage_job: 'warn',
   queue_drain_failed: 'error',
   request_bypassed: 'warn',
   replay_pass_failed: 'warn',
@@ -91,6 +94,7 @@ const eventReasons: Record<DiagnosticEventName, ReadonlySet<string>> = {
     'storage_failed',
     'payload_store_failed',
   ]),
+  slow_storage_job: new Set(['complete', 'failed', 'timeout']),
   queue_drain_failed: new Set(['write_timeout']),
   request_bypassed: new Set(['service_not_ready', 'connection_refused']),
   replay_pass_failed: new Set([
@@ -130,6 +134,14 @@ export function diagnosticStage(value: unknown): string | undefined {
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const storageMethod = /^[a-z][a-zA-Z0-9]{1,47}$/;
+const storagePriorities: ReadonlySet<string> = new Set([
+  'live',
+  'payload',
+  'interactive',
+  'background',
+  'overview',
+]);
 
 /** Per-event field allowlist: an event can never carry a field it has no business reporting. */
 const eventFields: Record<DiagnosticEventName, ReadonlySet<keyof DiagnosticEvent>> = {
@@ -162,6 +174,7 @@ const eventFields: Record<DiagnosticEventName, ReadonlySet<keyof DiagnosticEvent
     'writeBytes',
     'error',
   ]),
+  slow_storage_job: new Set(['reason', 'method', 'priority', 'elapsedMs']),
   queue_drain_failed: new Set(['reason', 'error']),
   request_bypassed: new Set(['reason', 'piRequestId', 'directoryKey']),
   replay_pass_failed: new Set(['reason', 'stage', 'recordId', 'piRequestId', 'error']),
@@ -186,6 +199,8 @@ export interface DiagnosticEvent {
   exitCode?: number;
   signal?: string;
   elapsedMs?: number;
+  method?: string;
+  priority?: 'live' | 'payload' | 'interactive' | 'background' | 'overview';
   recordId?: string;
   piRequestId?: string;
   requestBytes?: number;
@@ -247,6 +262,14 @@ function safeFields(event: DiagnosticEventName, entry: DiagnosticEvent): Record<
   }
   if (allowed.has('limit') && (entry.limit === 'items' || entry.limit === 'bytes'))
     fields.limit = entry.limit;
+  if (allowed.has('method') && typeof entry.method === 'string' && storageMethod.test(entry.method))
+    fields.method = entry.method;
+  if (
+    allowed.has('priority') &&
+    typeof entry.priority === 'string' &&
+    storagePriorities.has(entry.priority)
+  )
+    fields.priority = entry.priority;
   if (
     allowed.has('signal') &&
     typeof entry.signal === 'string' &&

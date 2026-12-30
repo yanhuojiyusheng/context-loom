@@ -125,3 +125,46 @@ test('a failed diagnostic write reports only the safe error and dropped count', 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('slow_storage_job keeps only whitelisted method, priority, reason, and elapsedMs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-diagnostic-slow-'));
+  try {
+    const path = join(dir, 'recording.jsonl');
+    const log = new DiagnosticLog(path);
+    log.writeDiagnostic({
+      event: 'slow_storage_job',
+      reason: 'complete',
+      method: 'importAgentRequests',
+      priority: 'background',
+      elapsedMs: 6420,
+      recordId: '11111111-1111-4111-8111-111111111111',
+    });
+    log.writeDiagnostic({
+      event: 'slow_storage_job',
+      reason: 'bogus',
+      method: '../etc/passwd',
+      priority: 'urgent' as never,
+      elapsedMs: -5,
+    });
+    await log.flush(2000);
+    const [valid, invalid] = (await readFile(path, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(valid?.event, 'slow_storage_job');
+    assert.equal(valid?.level, 'warn');
+    assert.equal(valid?.source, 'recording');
+    assert.equal(valid?.reason, 'complete');
+    assert.equal(valid?.method, 'importAgentRequests');
+    assert.equal(valid?.priority, 'background');
+    assert.equal(valid?.elapsedMs, 6420);
+    assert.equal(valid?.recordId, undefined);
+    assert.equal(invalid?.event, 'slow_storage_job');
+    assert.equal(invalid?.reason, undefined);
+    assert.equal(invalid?.method, undefined);
+    assert.equal(invalid?.priority, undefined);
+    assert.equal(invalid?.elapsedMs, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

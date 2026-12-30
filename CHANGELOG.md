@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Writer worker jobs taking 5 seconds or longer now emit a structured `slow_storage_job` diagnostic in `recording.jsonl` (method, priority, elapsed time, and outcome) and render in `loom logs`, making it straightforward to pinpoint which task blocked the storage writer during a write timeout.
+
 ### Changed
 
 - Visual polish across the web UI: Home session titles use a lighter weight so the table reads less heavy, dark-theme context token map tiles are brighter with subtle category outlines, Request Usage cards drop the trailing colon from their labels (plain text and screen readers still read "Input Tokens: 100"), and stray font sizes, corner radii, and transition timings now follow the shared design tokens.

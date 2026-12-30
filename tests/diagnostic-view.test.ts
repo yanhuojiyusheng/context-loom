@@ -216,6 +216,54 @@ test('renders legacy and current events as bounded short lines with safe IDs', (
     shortLine({ event: 'replay_saved', reason: 'interrupted' }),
     /Replayed interrupted record/u,
   );
+  assert.equal(
+    shortLine({
+      event: 'slow_storage_job',
+      reason: 'complete',
+      method: 'importAgentRequests',
+      priority: 'background',
+      elapsedMs: 6420,
+    }),
+    'unknown time WARN  recording  Slow storage job: importAgentRequests (background, 6420ms)',
+  );
+  assert.equal(
+    shortLine({
+      event: 'slow_storage_job',
+      reason: 'timeout',
+      method: 'create',
+      priority: 'live',
+      elapsedMs: 31000,
+    }),
+    'unknown time WARN  recording  Slow storage job timed out: create (live, 31000ms)',
+  );
+  assert.equal(
+    shortLine({
+      event: 'slow_storage_job',
+      reason: 'failed',
+      method: 'checkpoint',
+      priority: 'interactive',
+      elapsedMs: 8500,
+    }),
+    'unknown time WARN  recording  Slow storage job failed: checkpoint (interactive, 8500ms)',
+  );
+  const hostileSlow = shortLine({
+    event: 'slow_storage_job',
+    method: 'x\u001b[31m\nINJECT',
+    priority: 'bad\npriority',
+    elapsedMs: 5000,
+  });
+  assert.ok(!hasControlCode(hostileSlow), hostileSlow);
+  assert.equal(hostileSlow, 'unknown time WARN  recording  Slow storage job (5000ms)');
+  assert.notEqual(
+    summaryKey(
+      { event: 'slow_storage_job', method: 'checkpoint', priority: 'interactive' },
+      'recording',
+    ),
+    summaryKey(
+      { event: 'slow_storage_job', method: 'importAgentRequests', priority: 'background' },
+      'recording',
+    ),
+  );
 });
 
 test('classifies sources from explicit fields and legacy event names', () => {
@@ -224,6 +272,7 @@ test('classifies sources from explicit fields and legacy event names', () => {
     [{ event: 'startup_ready' }, 'startup'],
     [{ event: 'write_failed', stage: 'request' }, 'recording'],
     [{ event: 'write_failed', stage: 'replay' }, 'replay'],
+    [{ event: 'slow_storage_job', method: 'create' }, 'recording'],
     [{ event: 'queue_drain_failed' }, 'recording'],
     [{ event: 'request_bypassed' }, 'direct'],
     [{ event: 'replay_saved' }, 'replay'],

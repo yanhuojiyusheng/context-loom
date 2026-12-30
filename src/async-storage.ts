@@ -26,6 +26,14 @@ import {
 } from './storage-errors.ts';
 
 export type StoragePriority = 'live' | 'payload' | 'interactive' | 'background' | 'overview';
+export interface SlowStorageJob {
+  method: string;
+  priority: StoragePriority;
+  elapsedMs: number;
+  outcome: 'complete' | 'failed' | 'timeout';
+}
+/** Default threshold (ms) above which a writer worker job is reported as slow. */
+export const defaultSlowStorageJobMs = 5_000;
 /** Extra time after a job's budget before a silent worker is terminated and restarted. */
 const workerWatchdogGraceMs = 1000;
 type Job = {
@@ -67,7 +75,12 @@ export class AsyncStorage {
   private costBatchId = 0;
   private failure: Error | undefined;
   private inFlight: number | undefined;
+  private inFlightJob:
+    | { id: number; method: string; priority: StoragePriority; startedAt: number }
+    | undefined;
   private inFlightWatchdog: ReturnType<typeof setTimeout> | undefined;
+  private slowJobThresholdMs: number;
+  private onSlowJob: ((job: SlowStorageJob) => void) | undefined;
   private closing = false;
   private closed: Promise<void> | undefined;
   private readonly live: Job[] = [];
@@ -83,9 +96,24 @@ export class AsyncStorage {
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
   >();
 
-  constructor(path: string, readOnly = false, options?: { readWorkers?: number }) {
+  constructor(
+    path: string,
+    readOnly = false,
+    options?: {
+      readWorkers?: number;
+      slowJobThresholdMs?: number;
+      onSlowJob?: (job: SlowStorageJob) => void;
+    },
+  ) {
     this.path = path;
     this.readOnly = readOnly;
+    this.slowJobThresholdMs =
+      options?.slowJobThresholdMs !== undefined &&
+      Number.isFinite(options.slowJobThresholdMs) &&
+      options.slowJobThresholdMs >= 0
+        ? options.slowJobThresholdMs
+        : defaultSlowStorageJobMs;
+    this.onSlowJob = readOnly ? undefined : options?.onSlowJob;
     const requestedReaders = options?.readWorkers;
     this.maxReaders = readOnly
       ? 0
@@ -101,6 +129,36 @@ export class AsyncStorage {
       }, 30_000).unref();
     }
     this.spawnMainWorker();
+  }
+
+  setSlowJobObserver(
+    observer: ((job: SlowStorageJob) => void) | undefined,
+    thresholdMs?: number,
+  ): void {
+    if (this.readOnly) return;
+    this.onSlowJob = observer;
+    if (thresholdMs !== undefined && Number.isFinite(thresholdMs) && thresholdMs >= 0) {
+      this.slowJobThresholdMs = thresholdMs;
+    }
+  }
+
+  private reportSlowJob(
+    job: { method: string; priority: StoragePriority; startedAt: number } | undefined,
+    outcome: SlowStorageJob['outcome'],
+  ): void {
+    if (!job || this.readOnly || !this.onSlowJob) return;
+    const elapsedMs = Math.round(performance.now() - job.startedAt);
+    if (elapsedMs < this.slowJobThresholdMs) return;
+    try {
+      this.onSlowJob({
+        method: job.method,
+        priority: job.priority,
+        elapsedMs,
+        outcome,
+      });
+    } catch {
+      // Diagnostic observation must never break storage job scheduling.
+    }
   }
 
   private canRestartWriter(): boolean {
@@ -154,8 +212,11 @@ export class AsyncStorage {
       this.interactive.length = 0;
       this.background.length = 0;
       this.overview.length = 0;
+      const activeJob = this.inFlightJob;
       this.inFlight = undefined;
+      this.inFlightJob = undefined;
       this.workerActive = false;
+      this.reportSlowJob(activeJob, 'failed');
       if (this.canRestartWriter()) {
         this.writerRestarts++;
         this.failure = undefined;
@@ -209,9 +270,12 @@ export class AsyncStorage {
         } else if (message.id !== undefined) {
           const entry = this.pending.get(message.id);
           if (!entry) return;
+          const finishedJob = this.inFlightJob?.id === message.id ? this.inFlightJob : undefined;
           this.pending.delete(message.id);
           this.inFlight = undefined;
+          this.inFlightJob = undefined;
           this.clearInFlightWatchdog();
+          this.reportSlowJob(finishedJob, message.error ? 'failed' : 'complete');
           if (message.error) entry.reject(storageError(message.error));
           else {
             this.writerRestarts = 0;
@@ -279,11 +343,20 @@ export class AsyncStorage {
       const args = remaining === undefined ? job.args : [...job.args, Math.max(0, remaining)];
       const dispatchedWorker = this.worker;
       this.worker.postMessage({ id: job.id, method: job.method, args });
+      this.inFlightJob = {
+        id: job.id,
+        method: job.method,
+        priority: job.priority,
+        startedAt: performance.now(),
+      };
       if (job.budget) {
         const delay = Math.min(0x7fffffff, Math.max(0, remaining ?? 0) + workerWatchdogGraceMs);
         this.inFlightWatchdog = setTimeout(() => {
           this.inFlightWatchdog = undefined;
           if (this.worker !== dispatchedWorker || this.inFlight !== job.id) return;
+          const timedOutJob = this.inFlightJob?.id === job.id ? this.inFlightJob : undefined;
+          this.inFlightJob = undefined;
+          this.reportSlowJob(timedOutJob, 'timeout');
           // During shutdown the writer cannot restart, but a stuck worker must still be
           // terminated and pending callers rejected so close() cannot hang behind it.
           const error = new StorageDeadlineError(true);
@@ -306,6 +379,7 @@ export class AsyncStorage {
       this.pending.get(job.id)?.reject(error as Error);
       this.pending.delete(job.id);
       this.inFlight = undefined;
+      this.inFlightJob = undefined;
       setImmediate(() => this.pump());
     }
   }

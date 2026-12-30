@@ -22,7 +22,7 @@ import type { AgentDetectionOptions } from './agent-integrations.ts';
 import { parseAgentId } from './agent-registry.ts';
 import { AgentSyncManager } from './agent-sync.ts';
 import { configuredAntigravityRoots } from './antigravity-history.ts';
-import { AsyncStorage } from './async-storage.ts';
+import { AsyncStorage, defaultSlowStorageJobMs } from './async-storage.ts';
 import { configuredCodexRoots } from './codex-history.ts';
 import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
@@ -124,6 +124,7 @@ export function createLoomServer({
   piCurrentNow,
   autoCompactDelayMs = 15_000,
   autoCompactIntervalMs = 400,
+  slowStorageJobMs = defaultSlowStorageJobMs,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
@@ -168,6 +169,8 @@ export function createLoomServer({
   autoCompactDelayMs?: number;
   /** Yield interval between background compaction slices (default 400ms). */
   autoCompactIntervalMs?: number;
+  /** Writer job duration (ms) above which a `slow_storage_job` diagnostic is logged (default 5s). */
+  slowStorageJobMs?: number;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
     ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
@@ -277,6 +280,15 @@ export function createLoomServer({
   const queue = new WriteQueue(storage, queueOptions);
   const diagnosticPath = join(resolve(dataDir), 'recording.jsonl');
   const log = new DiagnosticLog(diagnosticPath);
+  storage.setSlowJobObserver?.((job) => {
+    log.writeDiagnostic({
+      event: 'slow_storage_job',
+      reason: job.outcome,
+      method: job.method,
+      priority: job.priority,
+      elapsedMs: job.elapsedMs,
+    });
+  }, slowStorageJobMs);
   const details = new DetailService();
   // 大响应在切片编码里让出事件循环，读取期限才能在中途生效。
   const sendJson = (res: ServerResponse, status: number, value: unknown) =>

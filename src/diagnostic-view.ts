@@ -78,6 +78,8 @@ export function parseDiagnosticViewArgs(args: string[]): DiagnosticViewOptions {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STORAGE_METHOD = /^[a-z][a-zA-Z0-9]{1,47}$/;
+const STORAGE_PRIORITIES = new Set(['live', 'payload', 'interactive', 'background', 'overview']);
 
 interface DiagnosticEvent {
   raw: Record<string, unknown>;
@@ -124,7 +126,8 @@ export function diagnosticSource(event: Record<string, unknown>, order: number):
   if (name === 'replay_saved' || name === 'replay_pass_failed') return 'replay';
   if (name === 'request_bypassed') return 'transport';
   if (name === 'write_failed' && text(event.stage) === 'replay') return 'replay';
-  if (name === 'write_failed' || name === 'queue_drain_failed') return 'recording';
+  if (name === 'write_failed' || name === 'slow_storage_job' || name === 'queue_drain_failed')
+    return 'recording';
   // `log_dropped` and unknown events follow the file that carried them.
   return order === 0 ? 'recording' : 'startup';
 }
@@ -138,6 +141,7 @@ function levelOf(
   if (name === 'startup_failed' || name === 'queue_drain_failed') return 'error';
   if (
     name === 'write_failed' ||
+    name === 'slow_storage_job' ||
     name === 'replay_pass_failed' ||
     name === 'request_bypassed' ||
     name === 'log_dropped'
@@ -216,6 +220,30 @@ function replaySavedMessage(event: Record<string, unknown>): string {
   return 'Replayed request and complete response';
 }
 
+function slowStorageJobMessage(event: Record<string, unknown>, reason: string | undefined): string {
+  const rawMethod = text(event.method);
+  const method = rawMethod && STORAGE_METHOD.test(rawMethod) ? rawMethod : undefined;
+  const rawPriority = text(event.priority);
+  const priority = rawPriority && STORAGE_PRIORITIES.has(rawPriority) ? rawPriority : undefined;
+  const elapsedMs =
+    typeof event.elapsedMs === 'number' &&
+    Number.isSafeInteger(event.elapsedMs) &&
+    event.elapsedMs >= 0
+      ? event.elapsedMs
+      : undefined;
+  const prefix =
+    reason === 'timeout'
+      ? 'Slow storage job timed out'
+      : reason === 'failed'
+        ? 'Slow storage job failed'
+        : 'Slow storage job';
+  const details = [priority, elapsedMs !== undefined ? `${elapsedMs}ms` : undefined].filter(
+    Boolean,
+  );
+  const suffix = details.length ? ` (${details.join(', ')})` : '';
+  return method ? `${prefix}: ${method}${suffix}` : `${prefix}${suffix}`;
+}
+
 function bypassMessage(reason: string | undefined): string {
   return reason === 'connection_refused'
     ? 'Local connection refused; attempted direct upstream connection'
@@ -233,6 +261,8 @@ function describe(
   if (name === 'startup_failed') return { source, level, message: startupMessage(event, reason) };
   if (name === 'startup_ready') return { source, level, message: 'Local service ready' };
   if (name === 'write_failed') return { source, level, message: writeMessage(event, reason) };
+  if (name === 'slow_storage_job')
+    return { source, level, message: slowStorageJobMessage(event, reason) };
   if (name === 'queue_drain_failed')
     return {
       source,
@@ -533,7 +563,9 @@ export function summaryKey(raw: Record<string, unknown>, source: DiagnosticSourc
   const target =
     source === 'startup' || source === 'transport'
       ? `${text(raw.directoryKey) ?? ''}|${typeof raw.port === 'number' ? raw.port : ''}`
-      : '';
+      : name === 'slow_storage_job'
+        ? `${text(raw.method) ?? ''}|${text(raw.priority) ?? ''}`
+        : '';
   return [source, name, text(raw.stage) ?? '', text(raw.reason) ?? '', target].join('|');
 }
 
