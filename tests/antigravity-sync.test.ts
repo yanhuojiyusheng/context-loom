@@ -2304,7 +2304,7 @@ test('Antigravity prune preserves records referenced by recycle-bin snapshots', 
   const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-'));
   const brain = join(root, 'antigravity-cli', 'brain');
   const dbPath = join(root, 'loom.sqlite');
-  const sessionId = 'trash-main';
+  const sessionId = 'ag-trash-rewrite-session';
   const storage = new AsyncStorage(dbPath);
   const manager = new AgentSyncManager(storage, {
     adapters: [createAntigravityHistoryAdapter({ roots: [brain] })],
@@ -2321,34 +2321,23 @@ test('Antigravity prune preserves records referenced by recycle-bin snapshots', 
     await manager.scanAgent('antigravity');
     const old = roundTripRecords(dbPath, sessionId);
     assert.equal(old.length, 3);
-    const trashedId = old[0]?.id;
-    assert(trashedId);
-    const db = new DatabaseSync(dbPath);
-    try {
-      db.prepare(
-        "INSERT INTO session_trash(key, kind, session_id, summary, deleted_at, expires_at, record_ids) VALUES(?, 'agent', ?, '{}', ?, ?, ?)",
-      ).run(
-        'agent:test-snapshot',
-        sessionId,
-        '2026-12-29T04:05:00Z',
-        '2099-01-01T00:00:00Z',
-        JSON.stringify([trashedId]),
-      );
-    } finally {
-      db.close();
-    }
+    const sourceId = old[0]?.sourceKey;
+    assert(sourceId);
+    const key = `session:${sessionId}`;
+    assert.deepEqual((await storage.deleteHomeSessions([{ sessionId, key }])).deleted, [sessionId]);
+    assert.equal((await storage.getTrashedSession({ key }))?.kind, 'agent');
 
-    await writeRoundTripTranscript(brain, sessionId, roundTripEntries('New', 10));
-    await manager.scanAgent('antigravity');
+    const pruned = await storage.pruneStaleAntigravityProjection({
+      sourceId,
+      sessionId,
+      keepRecordIds: old.slice(1).map((row) => row.id),
+    });
+    assert.equal(pruned, 0);
     const after = roundTripRecords(dbPath, sessionId);
-    assert.equal(after.length, 2);
-    assert(
-      after.some((row) => row.id === trashedId),
-      'trash-referenced projection must stay',
-    );
-    assert(
-      after.some((row) => row.id !== trashedId && row.root === brain),
-      'new projection must exist',
+    assert.deepEqual(
+      after.map((row) => row.id),
+      old.map((row) => row.id),
+      'still-trashed projections must stay referenced after prune',
     );
   } finally {
     await manager.stop();
@@ -2444,6 +2433,172 @@ test('Antigravity partial root discovery preserves previous projections', async 
     manager = new AgentSyncManager(storage, { adapters: [base], intervalMs: 0 });
     await manager.scanAgent('antigravity');
     assert.equal(roundTripRecords(dbPath, sessionId).length, 2);
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function verifyAntigravityTrashReviveRewrite(variant: 'full-to-compact' | 'renumber') {
+  const root = await mkdtemp(join(tmpdir(), `loom-antigravity-trash-rewrite-${variant}-`));
+  const brain = join(root, 'antigravity-cli', 'brain');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'ag-trash-rewrite-session';
+  const logsDir = join(brain, sessionId, '.system_generated', 'logs');
+  const fullPath = join(logsDir, 'transcript_full.jsonl');
+  const compactPath = join(logsDir, 'transcript.jsonl');
+  const storage = new AsyncStorage(dbPath);
+  const manager = new AgentSyncManager(storage, {
+    adapters: [createAntigravityHistoryAdapter({ roots: [brain] })],
+    intervalMs: 0,
+  });
+  const writeEntries = async (filePath: string, entries: readonly unknown[]) => {
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      filePath,
+      `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+      'utf8',
+    );
+  };
+  const activeRow = async () => {
+    await storage.refreshHomeSessions([sessionId]);
+    const page = await storage.homeSummaryPage(0, 50, 'updated', 'desc', '', 'active');
+    return page.rows.find((row) => row.sessionId === sessionId);
+  };
+  const sessionCost = async () => {
+    const totals = await storage.listSessionCostTotals();
+    return {
+      count: totals.reduce((sum, item) => sum + item.count, 0),
+      amount: totals.reduce((sum, item) => sum + item.amount, 0),
+    };
+  };
+
+  try {
+    await storage.waitUntilReady();
+    await writeEntries(fullPath, [
+      ...roundTripEntries('Q1/A1', 0),
+      ...roundTripEntries('Q2/A2', 2),
+    ]);
+    await manager.scanAgent('antigravity');
+    const initial = roundTripRecords(dbPath, sessionId);
+    assert.equal(initial.length, 2);
+    const initialCost = await sessionCost();
+    assert.equal(initialCost.count, 2);
+    assert.equal((await activeRow())?.requests, 2);
+
+    const key = `session:${sessionId}`;
+    const deleted = await storage.deleteHomeSessions([{ sessionId, key }]);
+    assert.deepEqual(deleted.deleted, [sessionId]);
+    assert.equal((await storage.getTrashedSession({ key }))?.kind, 'agent');
+    assert.equal(roundTripRecords(dbPath, sessionId).length, 2);
+    assert.equal(await activeRow(), undefined);
+    assert.deepEqual(
+      roundTripRecords(dbPath, sessionId).map((row) => row.id),
+      initial.map((row) => row.id),
+      'still-trashed projections must remain stored before the transcript revives the source',
+    );
+
+    if (variant === 'full-to-compact') {
+      await rm(fullPath);
+      await writeEntries(compactPath, [
+        ...roundTripEntries('Q2/A2', 8),
+        ...roundTripEntries('Q3/A3', 10),
+      ]);
+    } else {
+      await writeEntries(fullPath, [
+        ...roundTripEntries('Q2/A2', 8),
+        ...roundTripEntries('Q3/A3', 10),
+      ]);
+    }
+    await manager.scanAgent('antigravity');
+
+    const after = roundTripRecords(dbPath, sessionId);
+    assert.equal(after.length, 2, 'revived trash session must expose only rewritten turns');
+    assert.equal(
+      after.some((row) => initial.some((old) => old.id === row.id)),
+      false,
+      'stale pre-trash projections must be replaced after revive',
+    );
+    assert.equal((await activeRow())?.requests, 2);
+    const afterCost = await sessionCost();
+    assert.equal(afterCost.count, 2, 'revived rewrite must not double-count session cost');
+    assert.equal(
+      afterCost.amount,
+      initialCost.amount,
+      'revived rewrite must not double cost amount',
+    );
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test('Antigravity revived trash session replaces rewritten turns after full-to-compact switch', async () => {
+  await verifyAntigravityTrashReviveRewrite('full-to-compact');
+});
+
+test('Antigravity revived trash session replaces rewritten turns after step renumbering', async () => {
+  await verifyAntigravityTrashReviveRewrite('renumber');
+});
+
+test('Antigravity trashed projections survive until revive, then restore and purge stay consistent', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-controls-'));
+  const brain = join(root, 'antigravity-cli', 'brain');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'ag-trash-rewrite-session';
+  const storage = new AsyncStorage(dbPath);
+  const manager = new AgentSyncManager(storage, {
+    adapters: [createAntigravityHistoryAdapter({ roots: [brain] })],
+    intervalMs: 0,
+  });
+  const activeRow = async () => {
+    await storage.refreshHomeSessions([sessionId]);
+    const page = await storage.homeSummaryPage(0, 50, 'updated', 'desc', '', 'active');
+    return page.rows.find((row) => row.sessionId === sessionId);
+  };
+
+  try {
+    await storage.waitUntilReady();
+    await writeRoundTripTranscript(brain, sessionId, [
+      ...roundTripEntries('Q1/A1', 0),
+      ...roundTripEntries('Q2/A2', 2),
+    ]);
+    await manager.scanAgent('antigravity');
+    const initial = roundTripRecords(dbPath, sessionId);
+    assert.equal(initial.length, 2);
+    const key = `session:${sessionId}`;
+
+    assert.deepEqual((await storage.deleteHomeSessions([{ sessionId, key }])).deleted, [sessionId]);
+    await manager.scanAgent('antigravity');
+    const whileTrashed = roundTripRecords(dbPath, sessionId);
+    assert.equal(whileTrashed.length, 2, 'still-trashed old projections must not be pruned');
+    assert.deepEqual(
+      whileTrashed.map((row) => row.id),
+      initial.map((row) => row.id),
+    );
+    assert.equal((await storage.getTrashedSession({ key }))?.kind, 'agent');
+
+    assert.equal(await storage.restoreTrashedSession(key), true);
+    assert.equal(await storage.getTrashedSession({ key }), undefined);
+    assert.equal(roundTripRecords(dbPath, sessionId).length, 2);
+    assert.equal((await activeRow())?.requests, 2);
+
+    assert.deepEqual((await storage.deleteHomeSessions([{ sessionId, key }])).deleted, [sessionId]);
+    await writeRoundTripTranscript(brain, sessionId, [
+      ...roundTripEntries('Q2/A2', 8),
+      ...roundTripEntries('Q3/A3', 10),
+    ]);
+    await manager.scanAgent('antigravity');
+    assert.equal(roundTripRecords(dbPath, sessionId).length, 2);
+    assert.equal((await activeRow())?.requests, 2);
+
+    const purged = await storage.purgeTrashedSessions([{ sessionId, key }]);
+    assert(purged.purged.includes(key));
+    assert.equal(await storage.getTrashedSession({ key }), undefined);
+    assert.equal(roundTripRecords(dbPath, sessionId).length, 2);
+    assert.equal((await activeRow())?.requests, 2);
   } finally {
     await manager.stop();
     await storage.close();

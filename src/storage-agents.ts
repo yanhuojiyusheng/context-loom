@@ -1209,7 +1209,8 @@ export interface AntigravityProjectionPruneInput {
 /**
  * Remove stale Antigravity history projections from one completed rebuild of a known source,
  * including projections left under a previous root after that source moved. Legacy records without
- * source markers and records referenced by session trash are kept.
+ * source markers are kept, and a still-trashed snapshot protects its records only while its own
+ * source has not been revived.
  */
 export function pruneStaleAntigravityProjection(
   ctx: StorageRequestContext,
@@ -1220,18 +1221,31 @@ export function pruneStaleAntigravityProjection(
   if (!hasTable(ctx.db, 'records') || !input.keepRecordIds.length) return 0;
   const keep = new Set(input.keepRecordIds);
   if (hasTable(ctx.db, 'session_trash') && hasColumn(ctx.db, 'session_trash', 'record_ids')) {
-    const trashRows = ctx.db
-      .prepare(
-        `SELECT record_ids FROM session_trash
-          WHERE session_id = ? AND record_ids IS NOT NULL`,
-      )
-      .all(input.sessionId) as Array<{ record_ids: unknown }>;
-    for (const row of trashRows) {
-      try {
-        const ids = JSON.parse(String(row.record_ids));
-        if (Array.isArray(ids)) for (const id of ids) keep.add(String(id));
-      } catch {
-        // Ignore malformed legacy trash ownership rows.
+    // A trash row only owns hidden records while its source is still cleaned/missing. Once the
+    // same source is revived with rewritten turns, its old projections are stale even though the
+    // trash row remains restorable; do not let another kind or another source's row protect them.
+    const source = hasTable(ctx.db, 'agent_sources')
+      ? (ctx.db
+          .prepare('SELECT status FROM agent_sources WHERE id = ? AND session_id = ? LIMIT 1')
+          .get(input.sourceId, input.sessionId) as { status?: unknown } | undefined)
+      : undefined;
+    if (!source || String(source.status ?? '') !== 'available') {
+      const trashRows = ctx.db
+        .prepare(
+          `SELECT record_ids FROM session_trash
+            WHERE session_id = ?
+              AND kind = 'agent'
+              AND source_id = ?
+              AND record_ids IS NOT NULL`,
+        )
+        .all(input.sessionId, input.sourceId) as Array<{ record_ids: unknown }>;
+      for (const row of trashRows) {
+        try {
+          const ids = JSON.parse(String(row.record_ids));
+          if (Array.isArray(ids)) for (const id of ids) keep.add(String(id));
+        } catch {
+          // Ignore malformed legacy trash ownership rows.
+        }
       }
     }
   }
