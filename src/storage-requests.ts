@@ -859,13 +859,38 @@ function recordSummaryObject(raw: unknown): Record<string, unknown> {
 function recordAgentSourceId(summary: Record<string, unknown>): string | null {
   const direct = summary.antigravitySourceId ?? summary.sourceId;
   if (typeof direct === 'string' && direct) return direct;
-  for (const key of ['dshHistory', 'agentHistory', 'piHistory']) {
+  for (const key of [
+    'dshHistory',
+    'agentHistory',
+    'piHistory',
+    'codexHistory',
+    'openclawHistory',
+  ]) {
     const nested = summary[key];
     if (nested == null || typeof nested !== 'object' || Array.isArray(nested)) continue;
     const sourceId = (nested as Record<string, unknown>).sourceId;
     if (typeof sourceId === 'string' && sourceId) return sourceId;
   }
   return null;
+}
+
+function inferLegacyCodexSourceId(
+  id: string,
+  sources: ReadonlyArray<{ id: string; agent: string }>,
+): string | null {
+  const match = /^(.*)_turn_\d+$/.exec(id);
+  if (!match) return null;
+  const sourceId = match[1];
+  if (!sourceId) return null;
+  return sources.some((source) => source.id === sourceId && source.agent === 'codex')
+    ? sourceId
+    : null;
+}
+
+function agentMarkerKind(summary: Record<string, unknown>): string {
+  if (summary.source === 'codex-history' || summary.codexHistory != null) return 'codex';
+  if (summary.source === 'openclaw-history' || summary.openclawHistory != null) return 'openclaw';
+  return '';
 }
 
 export type AgentTrashRecordAttribution = {
@@ -919,6 +944,58 @@ export function classifyAgentTrashOwnedRecords(
   const summaryById = new Map<string, unknown>(
     summaryRows.map((record) => [String(record.id), record.summary] as [string, unknown]),
   );
+  type MarkedHistoryRow = {
+    agent: string;
+    sourceId: string;
+  };
+  const markedHistoryByAgent = new Map<string, MarkedHistoryRow[]>();
+  const markedHistoryRows = (agent: 'codex' | 'openclaw'): MarkedHistoryRow[] => {
+    const cached = markedHistoryByAgent.get(agent);
+    if (cached) return cached;
+    const historyKey = agent === 'codex' ? 'codexHistory' : 'openclawHistory';
+    const source = agent === 'codex' ? 'codex-history' : 'openclaw-history';
+    const rows = db
+      .prepare(
+        `SELECT id, summary FROM records
+          WHERE session_id = ?
+            AND (
+              json_extract(summary, '$.${historyKey}.sourceId') IS NOT NULL
+              OR (
+                json_extract(summary, '$.sourceId') IS NOT NULL
+                AND (
+                  json_extract(summary, '$.source') = ?2
+                  OR json_extract(summary, '$.${historyKey}') IS NOT NULL
+                )
+              )
+            )`,
+      )
+      .all(sessionId, source) as Array<{ id?: unknown; summary?: unknown }>;
+    const markedHistory: MarkedHistoryRow[] = [];
+    for (const record of rows) {
+      const summary = recordSummaryObject(record.summary);
+      const sourceId = recordAgentSourceId(summary);
+      if (!sourceId) continue;
+      const markerAgent = sourceById.get(sourceId)?.agent || agentMarkerKind(summary);
+      if (markerAgent === agent) markedHistory.push({ agent: markerAgent, sourceId });
+    }
+    markedHistoryByAgent.set(agent, markedHistory);
+    return markedHistory;
+  };
+  const hasValidMarkedReplacement = (
+    agent: 'codex' | 'openclaw',
+    codexSourceId: string | null,
+  ): boolean => {
+    for (const marker of markedHistoryRows(agent)) {
+      if (marker.agent !== agent) continue;
+      const source = sourceById.get(marker.sourceId);
+      if (!source || source.status === 'cleaned') continue;
+      if (codexSourceId !== null && marker.sourceId !== codexSourceId) continue;
+      if (source.status === 'missing' && availablePeerExists(marker.sourceId, agent)) continue;
+      if (source.status !== 'available' && source.status !== 'missing') continue;
+      return true;
+    }
+    return false;
+  };
   const hidden: string[] = [];
   const revived: string[] = [];
   for (const id of ids) {
@@ -948,9 +1025,42 @@ export function classifyAgentTrashOwnedRecords(
       }
       continue;
     }
-    // Legacy records have no source marker: retain the row-level behavior for them.
-    if (activeSourceExists(trashAgent)) revived.push(id);
-    else hidden.push(id);
+    if (trashAgent === 'codex' && summary.source === 'codex-history') {
+      const codexSourceId = inferLegacyCodexSourceId(id, sources);
+      if (codexSourceId !== null) {
+        const inferred = sourceById.get(codexSourceId);
+        if (inferred?.status === 'cleaned') {
+          hidden.push(id);
+          continue;
+        }
+        if (inferred?.status === 'missing' && availablePeerExists(codexSourceId, 'codex')) {
+          hidden.push(id);
+          continue;
+        }
+        if (hasValidMarkedReplacement('codex', codexSourceId)) {
+          hidden.push(id);
+          continue;
+        }
+      }
+    }
+    if (trashAgent === 'openclaw' && summary.source === 'openclaw-history') {
+      const hasReplacement = hasValidMarkedReplacement('openclaw', null);
+      const unprojectedAvailableSource = sources.some(
+        (source) =>
+          source.agent === 'openclaw' &&
+          source.status === 'available' &&
+          !hasValidMarkedReplacement('openclaw', source.id),
+      );
+      if (hasReplacement && !unprojectedAvailableSource) {
+        hidden.push(id);
+        continue;
+      }
+    }
+    if (activeSourceExists(trashAgent)) {
+      revived.push(id);
+    } else {
+      hidden.push(id);
+    }
   }
   return { hidden: [...new Set(hidden)], revived: [...new Set(revived)] };
 }

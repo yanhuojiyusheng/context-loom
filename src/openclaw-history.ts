@@ -967,6 +967,7 @@ export function reconstructOpenClawSession(
       summary: {
         source: 'openclaw-history',
         client: 'openclaw',
+        openclawHistory: { sourceId },
         responseId: null,
         responseModel: model ?? null,
         usage,

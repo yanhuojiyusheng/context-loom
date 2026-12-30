@@ -1204,13 +1204,15 @@ export interface AntigravityProjectionPruneInput {
   sourceId: string;
   sessionId: string;
   keepRecordIds: readonly string[];
+  summarySource?: string;
+  sourceMarkerPath?: string;
 }
 
 /**
- * Remove stale Antigravity history projections from one completed rebuild of a known source,
- * including projections left under a previous root after that source moved. Legacy records without
- * source markers are kept, and a still-trashed snapshot protects its records only while its own
- * source has not been revived.
+ * Remove stale agent-history projections from one completed rebuild of a known source, including
+ * projections left under a previous root after that source moved. Legacy records without source
+ * markers are kept, and a still-trashed snapshot protects its records only while its own source
+ * has not been revived.
  */
 export function pruneStaleAntigravityProjection(
   ctx: StorageRequestContext,
@@ -1249,16 +1251,20 @@ export function pruneStaleAntigravityProjection(
       }
     }
   }
+  const summarySource = input.summarySource ?? 'antigravity-history';
+  const sourceMarkerPath = input.sourceMarkerPath ?? '$.antigravitySourceId';
   const stale = (
     ctx.db
       .prepare(
         `SELECT id
            FROM records
           WHERE session_id = ?
-            AND json_extract(summary, '$.source') = 'antigravity-history'
-            AND json_extract(summary, '$.antigravitySourceId') = ?`,
+            AND json_extract(summary, '$.source') = ?
+            AND json_extract(summary, ?) = ?`,
       )
-      .all(input.sessionId, input.sourceId) as Array<{ id: unknown }>
+      .all(input.sessionId, summarySource, sourceMarkerPath, input.sourceId) as Array<{
+      id: unknown;
+    }>
   )
     .map((row) => String(row.id))
     .filter((id) => !keep.has(id));

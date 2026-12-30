@@ -599,8 +599,25 @@ class SingleAgentSyncRunner {
           }
           if (!importComplete) break;
 
+          const projectionPrune =
+            artifact.agent === 'antigravity'
+              ? {
+                  summarySource: 'antigravity-history',
+                  sourceMarkerPath: '$.antigravitySourceId',
+                }
+              : artifact.agent === 'codex'
+                ? {
+                    summarySource: 'codex-history',
+                    sourceMarkerPath: '$.codexHistory.sourceId',
+                  }
+                : artifact.agent === 'openclaw'
+                  ? {
+                      summarySource: 'openclaw-history',
+                      sourceMarkerPath: '$.openclawHistory.sourceId',
+                    }
+                  : undefined;
           if (
-            artifact.agent === 'antigravity' &&
+            projectionPrune &&
             // A valid zero-reply transcript (for example only USER_INPUT) is indistinguishable
             // from a writer caught between truncating and flushing replies; require at least one
             // complete parsed turn before replacing earlier projections, and let the prune helper
@@ -612,6 +629,7 @@ class SingleAgentSyncRunner {
             !partialRootSet.has(artifact.resolvedRoot)
           ) {
             const pruned = await this.storage.pruneStaleAntigravityProjection({
+              ...projectionPrune,
               sourceId: session.sourceId,
               sessionId: session.sessionId,
               keepRecordIds: session.turns.map((turn) => turn.id),

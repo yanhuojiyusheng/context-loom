@@ -1124,6 +1124,7 @@ export function reconstructCodexSession(
       summary: {
         source: 'codex-history',
         client: 'codex',
+        codexHistory: { sourceId },
         responseId: null,
         responseModel: model,
         usage,
