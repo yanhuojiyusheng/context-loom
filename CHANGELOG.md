@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Session Detail's sticky request toolbar and diff jump bar are now opaque and seamlessly stacked, so scrolled message content no longer shows through them or peeks out through the gap between the two bars.
+
 ## [0.2.1] - 2026-12-29
 
 ### New Features

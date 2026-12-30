@@ -2662,9 +2662,9 @@ main {
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--surface-glass);
+  /* 吸顶后下方正文会滚过，半透明背景会透出文字，因此用不透明表面色。 */
+  background: var(--surface);
   box-shadow: var(--shadow);
-  backdrop-filter: blur(8px);
 }
 .toolbar-actions {
   display: inline-flex;
@@ -3192,7 +3192,7 @@ details pre {
 }
 .diff-jump-bar {
   position: sticky;
-  top: 56px;
+  top: 62px;
   z-index: 20;
   display: flex;
   flex-wrap: wrap;
@@ -3200,11 +3200,21 @@ details pre {
   gap: 8px;
   margin: 0 0 12px;
   padding: 6px 10px;
-  background: var(--surface-glass);
+  background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius);
   box-shadow: var(--shadow);
-  backdrop-filter: blur(4px);
+}
+/* 与上方吸顶工具栏之间的缝隙用页面底色遮住，滚动的正文不会从两条栏之间露出来。 */
+.diff-jump-bar::before {
+  content: "";
+  position: absolute;
+  right: -1px;
+  bottom: calc(100% + 1px);
+  left: -1px;
+  height: 10px;
+  background: var(--bg);
+  pointer-events: none;
 }
 .diff-jump-btn {
   display: inline-flex;
