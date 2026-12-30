@@ -28,7 +28,12 @@ import {
 import { Storage, verifyBackup } from './storage.ts';
 import { compactStorage, previewCompactStorage } from './storage-compact.ts';
 import { migrateStorage, recoverMigration, rollbackMigration } from './storage-migration.ts';
-import { deleteBackup, deleteMigrationArtifact, storageReport } from './storage-space.ts';
+import {
+  deleteBackup,
+  deleteMigrationArtifact,
+  requireDataDirectory,
+  storageReport,
+} from './storage-space.ts';
 import { runWrapCommand, wrapUsage } from './wrap.ts';
 
 const usage = `Context Loom ${projectRoot}
@@ -265,6 +270,7 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
     }
     const running = await findServiceForOffline(options.baseUrl);
     if (running) throw new Error('Service is running; run "loom stop" first.');
+    requireDataDirectory(options.dataDir);
     const progress = (phase: string) => console.error(`storage: ${phase}`);
     if (action === 'migrate')
       console.log(

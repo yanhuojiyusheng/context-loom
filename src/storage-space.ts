@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
+import { lstatSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
@@ -6,6 +6,16 @@ import { assertNoPendingMigration } from './storage-migration-state.ts';
 const backupPattern = /^loom\.sqlite\.(?:backup|rollback|pre-rollback)-[a-f0-9-]{36}$/;
 const artifactPattern =
   /^loom\.sqlite\.(?:migrate|working)-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?:-(?:wal|shm|journal))?$/;
+
+export function requireDataDirectory(dataDir: string): void {
+  const root = resolve(dataDir);
+  try {
+    statSync(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    throw new Error(`Data directory does not exist: ${root}`);
+  }
+}
 export type BackupInfo = { name: string; bytes: number; modified: string };
 export type SpaceReport = {
   bytes: {
@@ -106,6 +116,7 @@ export function deleteMigrationArtifact(
 
 function deleteStorageFile(dataDir: string, name: string, confirm: boolean, label: string) {
   const dir = resolve(dataDir);
+  requireDataDirectory(dir);
   const release = lockDataDirectory(dir);
   try {
     const active = join(dir, 'loom.sqlite');
