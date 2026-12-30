@@ -5,6 +5,7 @@
 ### Fixed
 
 - Session Detail's sticky request toolbar and diff jump bar are now opaque and seamlessly stacked, so scrolled message content no longer shows through them or peeks out through the gap between the two bars.
+- The Home usage breakdown chart now fits 30 days without a horizontal scrollbar at 1280px+ desktop widths, and the last date label no longer overlaps the preceding axis tick.
 
 ## [0.2.1] - 2026-12-29
 

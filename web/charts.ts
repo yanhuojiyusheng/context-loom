@@ -525,7 +525,8 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
   const panelWidth = el('home-overview').clientWidth - 32;
   const plotWidth =
     typeof window !== 'undefined' && window.innerWidth > 900 ? panelWidth - 332 : panelWidth;
-  const width = Math.max(600, days.length * 36 + 64, plotWidth);
+  // 每天至少 24px：30 天在 1280px 及以上的桌面宽度下可以完整放下，天数更多时才横向滚动。
+  const width = Math.max(600, days.length * 24 + 64, plotWidth);
   const slot = (width - 64) / days.length;
   const barWidth = Math.max(4, Math.min(30, slot * 0.68));
   const chart = svg('svg');
@@ -780,7 +781,9 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
     });
     chart.append(hit);
 
-    if (index % tickEvery === 0 || index === days.length - 1) {
+    const lastIndex = days.length - 1;
+    // 末尾日期总是显示；离它不足一个刻度间隔的常规刻度让位，避免两个标签挤在一起。
+    if (index === lastIndex || (index % tickEvery === 0 && lastIndex - index >= tickEvery)) {
       const label = svg('text');
       label.setAttribute('x', String(56 + slot * (index + 0.5)));
       label.setAttribute('y', '210');
