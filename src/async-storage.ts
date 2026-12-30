@@ -19,6 +19,7 @@ import type {
   StorageMaintenance,
 } from './storage.ts';
 import {
+  isDispatchedDeadlineError,
   SessionCostHistoryChangedError,
   StorageDeadlineError,
   type StorageErrorInfo,
@@ -205,7 +206,13 @@ export class AsyncStorage {
     const fail = (error: Error, retired?: Promise<number>) => {
       if (this.workerGeneration !== generation) return;
       this.clearInFlightWatchdog();
-      for (const entry of this.pending.values()) entry.reject(error);
+      // A watchdog timeout only dispatched the in-flight job; jobs still queued never
+      // reached storage and must not be reported with an unknown outcome.
+      const activeId = this.inFlight;
+      const dispatchedDeadline = isDispatchedDeadlineError(error);
+      for (const [id, entry] of this.pending) {
+        entry.reject(dispatchedDeadline && id !== activeId ? new StorageDeadlineError() : error);
+      }
       this.pending.clear();
       this.live.length = 0;
       this.payload.length = 0;

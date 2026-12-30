@@ -8,7 +8,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { ReadDeadlineError, readScope, runRead } from '../src/read-deadline.ts';
-import { isTransientStorageError } from '../src/storage-errors.ts';
+import { isDispatchedDeadlineError, isTransientStorageError } from '../src/storage-errors.ts';
 import { WriteQueue } from '../src/write-queue.ts';
 
 test('a brief external write lock does not lose a queued record', async () => {
@@ -487,6 +487,50 @@ test('a dispatched write past its budget and grace is terminated and the writer 
     await store.create({ id: 'after-restart', createdAt: 'now', request: {} });
     assert.equal((await store.get('after-restart'))?.id, 'after-restart');
     assert.equal(await store.get('hung'), undefined);
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('watchdog timeout marks queued jobs as not dispatched while the running job stays dispatched', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-watchdog-queued-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  try {
+    await store.waitUntilReady();
+    const worker = (store as unknown as { worker: Worker }).worker;
+    const target = worker as unknown as { postMessage: (message: unknown) => void };
+    const post = target.postMessage.bind(worker);
+    let swallowed = false;
+    target.postMessage = (message) => {
+      if (!swallowed && (message as { method: string }).method === 'create') {
+        swallowed = true;
+        return;
+      }
+      post(message);
+    };
+    const running = store.create({ id: 'running', createdAt: 'now', request: {} }, 20);
+    const queued = store.create({ id: 'queued', createdAt: 'now', request: {} }, 5000);
+    const [runningError, queuedError] = await Promise.all([
+      running.then(
+        () => undefined,
+        (error: Error) => error,
+      ),
+      queued.then(
+        () => undefined,
+        (error: Error) => error,
+      ),
+    ]);
+    assert.equal(runningError?.name, 'StorageDeadlineError');
+    assert.equal(isDispatchedDeadlineError(runningError), true);
+    assert.equal(queuedError?.name, 'StorageDeadlineError');
+    assert.equal(isDispatchedDeadlineError(queuedError), false);
+    assert.match(queuedError?.message ?? '', /before dispatch/i);
+    assert.equal(await store.get('queued'), undefined);
+    await store.waitUntilReady();
+    await store.create({ id: 'after-restart', createdAt: 'now', request: {} });
+    assert.equal((await store.get('after-restart'))?.id, 'after-restart');
   } finally {
     await store.close();
     await rm(dir, { recursive: true, force: true });
