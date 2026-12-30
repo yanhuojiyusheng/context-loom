@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,6 +17,25 @@ function command(dir: string, args: string[]) {
   });
   return { ...result, text: result.stdout + result.stderr };
 }
+
+test('storage CLI reports a missing data directory clearly without creating it', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'loom-storage-cli-missing-'));
+  const dir = join(parent, 'absent');
+  try {
+    for (const action of ['report', 'backups', 'migrate', 'rollback']) {
+      const result = command(dir, [action]);
+      assert.notEqual(result.status, 0, `${action}: ${result.text}`);
+      assert.match(result.text, /data directory does not exist/i, result.text);
+      assert.ok(result.text.includes(dir), result.text);
+      assert.doesNotMatch(result.text, /scandir/i);
+      if (action === 'migrate' || action === 'rollback')
+        assert.doesNotMatch(result.text, /Pass --confirm to apply/i);
+    }
+    assert.equal(existsSync(dir), false);
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
 
 test('storage CLI previews migration and backup deletion, then applies only explicit confirmation', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-'));

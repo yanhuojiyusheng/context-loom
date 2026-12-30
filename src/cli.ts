@@ -256,10 +256,11 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
   ) {
     if (action === 'recover' && confirm) throw new Error('Usage: loom storage recover');
     if (action !== 'recover' && !confirm) {
+      const report = storageReport(options.dataDir);
       console.log(
         `Preview: ${action} ${join(options.dataDir, 'loom.sqlite')}. Service must be stopped. Pass --confirm to apply.`,
       );
-      console.log(JSON.stringify(storageReport(options.dataDir), null, 2));
+      console.log(JSON.stringify(report, null, 2));
       return;
     }
     const running = await findServiceForOffline(options.baseUrl);

@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { lockDataDirectory } from '../src/data-directory-lock.ts';
 import { deleteBackup, deleteMigrationArtifact, storageReport } from '../src/storage-space.ts';
@@ -43,6 +51,58 @@ test('space report groups main database, companions, backups and other data with
     );
     assert.equal(existsSync(join(dir, artifact)), true);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('space report fails clearly for a missing data directory without creating it', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'loom-space-missing-'));
+  const dir = join(parent, 'absent');
+  try {
+    assert.throws(
+      () => storageReport(dir),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /data directory does not exist/i);
+        assert.ok(error.message.includes(dir));
+        return true;
+      },
+    );
+    assert.equal(existsSync(dir), false);
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('space report skips a nested directory removed between lstat and scan', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-space-race-'));
+  const nested = join(dir, 'nested');
+  mkdirSync(nested);
+  writeFileSync(join(nested, 'ignored.txt'), 'gone');
+  const original = fs.readdirSync;
+  try {
+    fs.readdirSync = ((path: fs.PathLike) => {
+      if (resolve(String(path)) === resolve(nested)) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, scandir '${nested}'`), {
+          code: 'ENOENT',
+        });
+      }
+      return original(path);
+    }) as typeof fs.readdirSync;
+    syncBuiltinESMExports();
+    const result = storageReport(dir);
+    assert.equal(result.total, 0);
+    assert.deepEqual(result.bytes, {
+      database: 0,
+      companions: 0,
+      backups: 0,
+      migrationArtifacts: 0,
+      logs: 0,
+      other: 0,
+    });
+  } finally {
+    fs.readdirSync = original;
+    syncBuiltinESMExports();
     rmSync(dir, { recursive: true, force: true });
   }
 });

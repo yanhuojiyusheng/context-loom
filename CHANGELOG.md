@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Storage CLI `report`, `backups`, `migrate`, and `rollback` previews now fail with a clear missing data directory message including its full path instead of a raw `scandir` ENOENT, skip nested directories deleted during scanning, and no longer print the `--confirm` preview hint before failing.
 - Pi sync, trash archiving, and cleanup verification now read file/root `dev:ino` identities with `bigint: true` stats, preventing 64-bit NTFS file reference numbers (> 2^53) on Windows from losing precision and falsely colliding adjacent session files.
 - Reconcile `storage.missing`, `storage.error`, and per-record failure warnings when a Pi offline replay later saves (or confirms complete) the same `piRequestId`, so recovered write timeouts no longer leave false "Potentially missing records" alerts in the UI.
 - Exact complete `pi-offline` and `pi-history` copies of the same Pi reply (same response ID and branch) now collapse into one record preferring the captured `pi-offline` archive in both session cost totals and charts regardless of write order, while incomplete copies, different branches, different requests, and independent non-Pi duplicates stay distinct.

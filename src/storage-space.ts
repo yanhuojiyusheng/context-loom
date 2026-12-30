@@ -31,8 +31,17 @@ export function storageReport(dataDir: string): SpaceReport {
     migrationArtifacts: [],
     skippedLinks: [],
   };
+  const root = resolve(dataDir);
   const scan = (dir: string, prefix = '') => {
-    for (const name of readdirSync(dir)) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (prefix === '') throw new Error(`Data directory does not exist: ${root}`);
+      return;
+    }
+    for (const name of names) {
       const relative = prefix + name;
       let stat: ReturnType<typeof lstatSync>;
       try {
@@ -68,7 +77,7 @@ export function storageReport(dataDir: string): SpaceReport {
         result[category].push({ name, bytes: stat.size, modified: stat.mtime.toISOString() });
     }
   };
-  scan(resolve(dataDir));
+  scan(root);
   result.backups.sort((a, b) => a.name.localeCompare(b.name));
   result.migrationArtifacts.sort((a, b) => a.name.localeCompare(b.name));
   result.skippedLinks.sort();
