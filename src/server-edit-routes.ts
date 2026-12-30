@@ -17,6 +17,7 @@ import {
   type ContextPreset,
   createResponsesToolCallAliasResolver,
   type LoomSettings,
+  needsApplyBaselineResolution,
   previewContextEdit,
   type ResponsesToolCallAliasResolver,
   resolveEditBaselineSource,
@@ -810,7 +811,16 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     }
 
     if (action === 'apply' && req.method === 'POST') {
-      const state = await storage.applySessionContextEdit(sessionId);
+      const current = await storage.getSessionContextEdit(sessionId);
+      let baselineSource: 'pi-current' | undefined;
+      if (needsApplyBaselineResolution(current.draft)) {
+        const baseline = await loadBaseline(sessionId, preferredSource, signal);
+        if (baseline.baselineSource === 'pi-current') baselineSource = 'pi-current';
+      }
+      const state = await storage.applySessionContextEdit(
+        sessionId,
+        baselineSource ? { baselineSource } : undefined,
+      );
       cache.invalidateSession(sessionId);
       const payload = await buildEditPayload(sessionId, state, preferredSource, signal);
       await sendJson(res, 200, payload);

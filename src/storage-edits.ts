@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { needsApplyBaselineResolution } from './context-edit.ts';
 import {
   builtinContextPresets,
+  type ContextBaseline,
   type ContextEditPlan,
   type ContextPreset,
   type ContextPresetRule,
@@ -129,10 +131,16 @@ export function saveSessionContextEditDraft(
 export function applySessionContextEdit(
   db: DatabaseSync,
   sessionId: string,
+  options: { baselineSource?: ContextBaseline } = {},
 ): SessionContextEditState {
   const current = getSessionContextEdit(db, sessionId);
   const now = new Date().toISOString();
-  const hasEdits = current.draft.ops.length > 0 || current.draft.presetIds.length > 0;
+  const baselineSource = options.baselineSource;
+  const draft =
+    baselineSource !== undefined && needsApplyBaselineResolution(current.draft)
+      ? { ...current.draft, baselineSource }
+      : current.draft;
+  const hasEdits = draft.ops.length > 0 || draft.presetIds.length > 0;
   const nextActiveRev = current.activeRevision + 1;
   db.prepare(
     `INSERT INTO context_edits
@@ -140,6 +148,7 @@ export function applySessionContextEdit(
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(session_id) DO UPDATE SET
        enabled = excluded.enabled,
+       draft_json = excluded.draft_json,
        active_json = excluded.active_json,
        active_revision = excluded.active_revision,
        updated_at = excluded.updated_at,
@@ -147,8 +156,8 @@ export function applySessionContextEdit(
   ).run(
     sessionId,
     hasEdits ? 1 : 0,
-    JSON.stringify(current.draft),
-    JSON.stringify(current.draft),
+    JSON.stringify(draft),
+    JSON.stringify(draft),
     current.draftRevision,
     nextActiveRev,
     now,

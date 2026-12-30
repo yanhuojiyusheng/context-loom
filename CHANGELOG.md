@@ -20,6 +20,7 @@
 - Reconcile `storage.missing`, `storage.error`, and per-record failure warnings when a Pi offline replay later saves (or confirms complete) the same `piRequestId`, so recovered write timeouts no longer leave false "Potentially missing records" alerts in the UI.
 - Session Detail's sticky request toolbar and diff jump bar are now opaque and seamlessly stacked, so scrolled message content no longer shows through them or peeks out through the gap between the two bars.
 - The Home usage breakdown chart now fits 30 days without a horizontal scrollbar at 1280px+ desktop widths, and the last date label no longer overlaps the preceding axis tick.
+- Applying a legacy context-edit draft without baseline metadata on a Pi-current Responses session now resolves the Pi-current baseline at apply time, keeping preview counts and forwarded requests consistent without reclassifying explicit latest-request or composite-anchor drafts.
 
 ## [0.2.1] - 2026-12-29
 

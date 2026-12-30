@@ -1683,8 +1683,11 @@ export class Storage {
     );
   }
 
-  applySessionContextEdit(sessionId: string) {
-    return this.transaction(() => applySessionContextEditImpl(this.db, sessionId));
+  applySessionContextEdit(
+    sessionId: string,
+    options?: Parameters<typeof applySessionContextEditImpl>[2],
+  ) {
+    return this.transaction(() => applySessionContextEditImpl(this.db, sessionId, options));
   }
 
   setSessionContextEditEnabled(sessionId: string, enabled: boolean) {

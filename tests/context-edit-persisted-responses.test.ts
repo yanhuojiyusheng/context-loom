@@ -1,7 +1,7 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1713,5 +1713,165 @@ test('normal latest-request preview anchors still pin latest-request after appen
     ]);
   } finally {
     await harness.close();
+  }
+});
+
+test('persisted legacy draft on Pi-current Responses stays consistent across preview, apply, and forwarding', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-legacy-pi-current-'));
+  const piDir = await realpath(await mkdtemp(join(tmpdir(), 'loom-legacy-pi-current-pi-')));
+  const sessionId = 'legacy-pi-current';
+  const piJsonl = (...items: unknown[]) =>
+    `${items.map((item) => JSON.stringify(item)).join('\n')}\n`;
+  await writeFile(
+    join(piDir, `${sessionId}.jsonl`),
+    piJsonl(
+      { type: 'session', version: 3, id: sessionId },
+      {
+        type: 'message',
+        id: 'u',
+        parentId: null,
+        message: { role: 'user', content: 'hello' },
+      },
+      {
+        type: 'message',
+        id: 'a',
+        parentId: 'u',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+            { type: 'text', text: 'answer' },
+          ],
+        },
+      },
+    ),
+  );
+  const receivedBodies: Record<string, unknown>[] = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: `resp-${receivedBodies.length}`,
+          object: 'response',
+          model: 'test-model',
+          status: 'completed',
+          output: [groupedAssistant('ok')],
+          usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+        }),
+      );
+    });
+  });
+  let loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
+  try {
+    await loom.ready();
+    const upstreamBase = await listen(upstream);
+    let loomBase = await listen(loom);
+    const initialRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(initialRes.status, 200);
+    const initial = (await initialRes.json()) as {
+      preview: {
+        baselineSource: string;
+        items: Array<{ anchor: ContextAnchor; originalText: string }>;
+      };
+    };
+    assert.equal(initial.preview.baselineSource, 'pi-current');
+    const assistantItem = initial.preview.items.find(
+      (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+    );
+    assert(assistantItem);
+    const legacyAnchor = { ...assistantItem.anchor } as Record<string, unknown>;
+    delete legacyAnchor.baseline;
+    const legacyPlan = {
+      presetIds: [],
+      ops: [{ id: 'strip-legacy-reasoning', op: 'strip_reasoning', anchor: legacyAnchor }],
+    };
+
+    await closeLoom(loom);
+    const db = new DatabaseSync(join(dir, 'loom.sqlite'));
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO context_edits
+         (session_id, enabled, draft_json, active_json, draft_revision, active_revision, updated_at, applied_at)
+       VALUES (?, 0, ?, ?, 1, 0, ?, NULL)`,
+    ).run(sessionId, JSON.stringify(legacyPlan), JSON.stringify({ presetIds: [], ops: [] }), now);
+    db.close();
+
+    loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
+    await loom.ready();
+    loomBase = await listen(loom);
+    const applyRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/apply`, {
+      method: 'POST',
+    });
+    assert.equal(applyRes.status, 200);
+    const applied = (await applyRes.json()) as {
+      state: {
+        draft: { baselineSource?: string };
+        active: { baselineSource?: string };
+      };
+      preview: {
+        baselineSource: string;
+        changedCount: number;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        unmatchedOps: number;
+        earliestChangedIndex: number | null;
+      };
+    };
+    assert.equal(applied.preview.baselineSource, 'pi-current');
+    assert.equal(applied.preview.strippedReasoningCount, 1);
+    assert.equal(applied.preview.deletedCount, 0);
+    assert.equal(applied.preview.modifiedCount, 0);
+    assert.equal(applied.preview.unmatchedOps, 0);
+
+    const payload = {
+      model: 'test-model',
+      stream: false,
+      instructions: 'sys',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+        groupedReasoning,
+        groupedAssistant('answer'),
+      ],
+    };
+    const sendRes = await fetch(`${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(sendRes.status, 200);
+    await sendRes.text();
+    const recordId = sendRes.headers.get('x-loom-record-id') ?? '';
+    assert.ok(recordId);
+    const detail = (await waitRecord(loomBase, recordId)) as {
+      forwardedSame: boolean;
+      contextEdit: {
+        changed: boolean;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        unmatchedOps: number;
+        earliestChangedIndex: number | null;
+      };
+    };
+    assert.equal(detail.forwardedSame, false);
+    assert.equal(detail.contextEdit.changed, true);
+    assert.equal(detail.contextEdit.strippedReasoningCount, applied.preview.strippedReasoningCount);
+    assert.equal(detail.contextEdit.deletedCount, applied.preview.deletedCount);
+    assert.equal(detail.contextEdit.modifiedCount, applied.preview.modifiedCount);
+    assert.equal(detail.contextEdit.unmatchedOps, applied.preview.unmatchedOps);
+    assert.deepEqual(receivedBodies.at(-1)?.input, [payload.input[0], payload.input[2]]);
+    assert.equal(applied.state.draft.baselineSource, 'pi-current');
+    assert.equal(applied.state.active.baselineSource, 'pi-current');
+  } finally {
+    await closeLoom(loom).catch(() => {});
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+    await rm(piDir, { recursive: true, force: true });
   }
 });

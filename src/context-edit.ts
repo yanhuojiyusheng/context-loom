@@ -159,6 +159,25 @@ export function resolveEditBaselineSource(
   return undefined;
 }
 
+/**
+ * Legacy drafts saved without baseline metadata need the reliable baseline resolved at apply
+ * time so forwarding matches preview. Composite Pi anchors keep their legacy per-item
+ * semantics and must not be reclassified as grouped pi-current drafts.
+ */
+export function needsApplyBaselineResolution(plan: ContextEditPlan): boolean {
+  if (plan.ops.length === 0 && plan.presetIds.length === 0) return false;
+  if (plan.baselineSource === 'pi-current' || plan.baselineSource === 'latest-request') {
+    return false;
+  }
+  for (const op of plan.ops) {
+    if (op.anchor.kind === 'tail') continue;
+    if (op.anchor.baseline === 'pi-current' || op.anchor.baseline === 'latest-request') {
+      return false;
+    }
+  }
+  return !hasCompositePiAnchor(plan);
+}
+
 function extractToolCallIds(message: Record<string, unknown>): { id: string; name?: string }[] {
   const result: { id: string; name?: string }[] = [];
   if (Array.isArray(message.tool_calls)) {

@@ -1200,8 +1200,13 @@ export class AsyncStorage {
   }
   applySessionContextEdit(
     sessionId: string,
+    options?: Parameters<Storage['applySessionContextEdit']>[1],
   ): Promise<ReturnType<Storage['applySessionContextEdit']>> {
-    return this.call('applySessionContextEdit', [sessionId], 'interactive');
+    return this.call(
+      'applySessionContextEdit',
+      options === undefined ? [sessionId] : [sessionId, options],
+      'interactive',
+    );
   }
   setSessionContextEditEnabled(
     sessionId: string,

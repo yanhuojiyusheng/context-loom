@@ -462,7 +462,9 @@ port.on(
           );
           break;
         case 'applySessionContextEdit':
-          result = storage.applySessionContextEdit(args[0] as string);
+          result = storage.applySessionContextEdit(
+            ...(args as Parameters<Storage['applySessionContextEdit']>),
+          );
           break;
         case 'setSessionContextEditEnabled':
           result = storage.setSessionContextEditEnabled(args[0] as string, args[1] as boolean);
