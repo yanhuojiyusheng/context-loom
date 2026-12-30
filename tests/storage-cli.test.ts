@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -65,6 +65,106 @@ test('storage CLI previews migration and backup deletion, then applies only expl
     assert.deepEqual(readFileSync(path), old);
     assert.equal(command(dir, ['recover']).status, 0);
     assert.notEqual(command(dir, ['delete-backup', 'loom.sqlite', '--confirm']).status, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage CLI reports a missing record database on empty directories without suggesting confirmation', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-empty-'));
+  const database = join(dir, 'loom.sqlite');
+  try {
+    for (const args of [
+      ['migrate'],
+      ['rollback'],
+      ['migrate', '--confirm'],
+      ['rollback', '--confirm'],
+    ]) {
+      const result = command(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, /No record database at/i, result.text);
+      assert.ok(result.text.includes(database), result.text);
+      assert.doesNotMatch(result.text, /Pass --confirm|ENOENT|EEXIST/i, result.text);
+    }
+    assert.deepEqual(readdirSync(dir), []);
+    const recovered = command(dir, ['recover']);
+    assert.equal(recovered.status, 0, recovered.text);
+    assert.match(recovered.text, /recovery complete/i, recovered.text);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage CLI rejects a regular file at the data directory path without raw filesystem errors', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'loom-storage-cli-file-'));
+  const dir = join(parent, 'data');
+  const backup = 'loom.sqlite.backup-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9';
+  const artifact = 'loom.sqlite.migrate-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9-wal';
+  writeFileSync(dir, 'not a directory');
+  try {
+    for (const args of [
+      ['report'],
+      ['backups'],
+      ['migrate'],
+      ['rollback'],
+      ['migrate', '--confirm'],
+      ['rollback', '--confirm'],
+      ['recover'],
+      ['delete-backup', backup],
+      ['delete-backup', backup, '--confirm'],
+      ['delete-artifact', artifact],
+      ['delete-artifact', artifact, '--confirm'],
+    ]) {
+      const result = command(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, /not a directory/i, result.text);
+      assert.ok(result.text.includes(dir), result.text);
+      assert.doesNotMatch(result.text, /EEXIST|ENOTDIR/i, result.text);
+    }
+    assert.equal(readFileSync(dir, 'utf8'), 'not a directory');
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('storage CLI reports missing deletion targets without raw ENOENT', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-delete-missing-'));
+  const backup = 'loom.sqlite.backup-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9';
+  const artifact = 'loom.sqlite.migrate-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9-wal';
+  writeFileSync(join(dir, 'loom.sqlite'), 'main');
+  try {
+    for (const [args, label] of [
+      [['delete-backup', backup], 'Backup'],
+      [['delete-backup', backup, '--confirm'], 'Backup'],
+      [['delete-artifact', artifact], 'Migration artifact'],
+      [['delete-artifact', artifact, '--confirm'], 'Migration artifact'],
+    ] as const) {
+      const result = command(dir, [...args]);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, new RegExp(`${label} not found`, 'i'), result.text);
+      assert.ok(result.text.includes(args[1]), result.text);
+      assert.doesNotMatch(result.text, /ENOENT/i, result.text);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage CLI reports an interrupted migration before missing database checks', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-pending-'));
+  writeFileSync(join(dir, '.loom-migration.json'), '{}');
+  try {
+    for (const args of [
+      ['migrate'],
+      ['rollback'],
+      ['migrate', '--confirm'],
+      ['rollback', '--confirm'],
+    ]) {
+      const result = command(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, /Incomplete storage migration.*storage recover/i, result.text);
+      assert.doesNotMatch(result.text, /No record database/i, result.text);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

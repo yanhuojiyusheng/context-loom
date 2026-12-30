@@ -9,12 +9,14 @@ const artifactPattern =
 
 export function requireDataDirectory(dataDir: string): void {
   const root = resolve(dataDir);
+  let stat: ReturnType<typeof statSync>;
   try {
-    statSync(root);
+    stat = statSync(root);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     throw new Error(`Data directory does not exist: ${root}`);
   }
+  if (!stat.isDirectory()) throw new Error(`Data directory is not a directory: ${root}`);
 }
 export type BackupInfo = { name: string; bytes: number; modified: string };
 export type SpaceReport = {
@@ -42,6 +44,7 @@ export function storageReport(dataDir: string): SpaceReport {
     skippedLinks: [],
   };
   const root = resolve(dataDir);
+  requireDataDirectory(root);
   const scan = (dir: string, prefix = '') => {
     let names: string[];
     try {
@@ -126,7 +129,8 @@ function deleteStorageFile(dataDir: string, name: string, confirm: boolean, labe
         'Main database is missing or not a regular file; preserving migration artifacts',
       );
     const path = join(dir, name);
-    const stat = lstatSync(path);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) throw new Error(`${label} not found: ${name}`);
     if (!stat.isFile() || stat.nlink !== 1)
       throw new Error(`${label} must be a regular file, refusing symbolic/hard links: ${name}`);
     const info = { name, bytes: stat.size, modified: stat.mtime.toISOString(), deleted: confirm };

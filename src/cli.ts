@@ -28,6 +28,7 @@ import {
 import { Storage, verifyBackup } from './storage.ts';
 import { compactStorage, previewCompactStorage } from './storage-compact.ts';
 import { migrateStorage, recoverMigration, rollbackMigration } from './storage-migration.ts';
+import { assertNoPendingMigration } from './storage-migration-state.ts';
 import {
   deleteBackup,
   deleteMigrationArtifact,
@@ -131,6 +132,13 @@ async function withOfflineDatabase<T>(
   } finally {
     release();
   }
+}
+
+function requireRecordDatabase(dataDir: string): void {
+  requireDataDirectory(dataDir);
+  const database = join(dataDir, 'loom.sqlite');
+  assertNoPendingMigration(database);
+  if (!existsSync(database)) throw new Error(`No record database at ${database}`);
 }
 
 function withOfflineStorage<T>(options: ServiceOptions, run: (storage: Storage) => T): Promise<T> {
@@ -261,6 +269,7 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
   ) {
     if (action === 'recover' && confirm) throw new Error('Usage: loom storage recover');
     if (action !== 'recover' && !confirm) {
+      requireRecordDatabase(options.dataDir);
       const report = storageReport(options.dataDir);
       console.log(
         `Preview: ${action} ${join(options.dataDir, 'loom.sqlite')}. Service must be stopped. Pass --confirm to apply.`,
@@ -270,7 +279,8 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
     }
     const running = await findServiceForOffline(options.baseUrl);
     if (running) throw new Error('Service is running; run "loom stop" first.');
-    requireDataDirectory(options.dataDir);
+    if (action === 'recover') requireDataDirectory(options.dataDir);
+    else requireRecordDatabase(options.dataDir);
     const progress = (phase: string) => console.error(`storage: ${phase}`);
     if (action === 'migrate')
       console.log(

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs, {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -52,6 +53,26 @@ test('space report groups main database, companions, backups and other data with
     assert.equal(existsSync(join(dir, artifact)), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('space report rejects a regular file at the data directory path clearly', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'loom-space-file-'));
+  const dir = join(parent, 'data');
+  writeFileSync(dir, 'not a directory');
+  try {
+    assert.throws(
+      () => storageReport(dir),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /not a directory/i);
+        assert.ok(error.message.includes(dir));
+        return true;
+      },
+    );
+    assert.equal(existsSync(dir), true);
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
   }
 });
 
@@ -125,6 +146,13 @@ test('backup deletion previews by default and only deletes the explicitly select
     }
     assert.equal(deleteBackup(dir, name, true).deleted, true);
     assert.equal(existsSync(file), false);
+    assert.throws(() => deleteBackup(dir, name, true), /Backup not found/i);
+    writeFileSync(file, 'backup');
+    linkSync(file, join(dir, 'hardlink'));
+    assert.throws(() => deleteBackup(dir, name, true), /regular|links/i);
+    assert.equal(existsSync(file), true);
+    rmSync(join(dir, 'hardlink'));
+    rmSync(file);
     symlinkSync('/no-such-file', file);
     assert.throws(() => deleteBackup(dir, name, true), /regular|symbolic/i);
   } finally {
