@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { localTransport } from '../src/local-fetch.ts';
 import {
   findService,
   findServiceForOffline,
@@ -161,6 +162,28 @@ test('fast paths stay immediate: refused port and clear foreign listener are not
     foreign.closeAllConnections();
     await new Promise<void>((resolve) => foreign.close(() => resolve()));
   }
+});
+
+test('a timed-out status probe without a local listener is not retried', async (t) => {
+  const reservation = createServer();
+  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
+  const port = (reservation.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => reservation.close(() => resolve()));
+
+  let calls = 0;
+  t.mock.method(localTransport, 'fetch', (_input: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        'abort',
+        () => reject(init.signal?.reason ?? new Error('aborted')),
+        { once: true },
+      );
+    });
+  });
+
+  assert.equal(await findService(`http://127.0.0.1:${port}`), null);
+  assert.equal(calls, 1, 'a port with no listener must not be retried after a timeout');
 });
 
 test('an explicit probe timeout is honored without retrying', async () => {

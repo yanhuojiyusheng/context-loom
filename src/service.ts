@@ -209,12 +209,17 @@ async function probeStateOnce(baseUrl: string, timeoutMs: number): Promise<Probe
 
 async function probeState(baseUrl: string, timeout?: number): Promise<ProbeResult> {
   const timeoutMs = Math.max(1, Math.floor(timeout ?? defaultProbeTimeoutMs));
-  const retryUntil =
-    timeout === undefined ? performance.now() + probeTimeoutRetryWindowMs : undefined;
+  const retry =
+    timeout === undefined
+      ? { until: performance.now() + probeTimeoutRetryWindowMs, address: new URL(baseUrl) }
+      : undefined;
   for (;;) {
     const result = await probeStateOnce(baseUrl, timeoutMs);
     if (result.kind !== 'timeout') return result;
-    if (retryUntil === undefined || performance.now() >= retryUntil) return { kind: 'none' };
+    if (!retry || performance.now() >= retry.until) return { kind: 'none' };
+    // Only retry when a local listener actually exists; an unresponsive or refused port without
+    // one must resolve immediately instead of waiting out the retry window.
+    if ((await probeListener(retry.address)) !== 'connected') return { kind: 'none' };
   }
 }
 
