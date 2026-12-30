@@ -166,8 +166,13 @@ function assertMigratePreviewSchema(database: string): void {
     throw new Error(`Database schema ${version} is already up to date; no migration needed`);
 }
 
-function withOfflineStorage<T>(options: ServiceOptions, run: (storage: Storage) => T): Promise<T> {
+function withOfflineStorage<T>(
+  options: ServiceOptions,
+  run: (storage: Storage) => T,
+  beforeOpen?: (database: string) => void,
+): Promise<T> {
   return withOfflineDatabase(options, (path) => {
+    beforeOpen?.(path);
     const storage = new Storage(path);
     try {
       return run(storage);
@@ -184,22 +189,29 @@ async function backupCommand(options: ServiceOptions, args: string[]): Promise<v
   if (destination === resolve(options.dataDir, 'loom.sqlite'))
     throw new Error('Backup target is the live database');
   if (existsSync(destination)) throw new Error(`Backup target already exists: ${destination}`);
-  await withOfflineStorage(options, (storage) => {
-    const temporary = `${destination}.${randomUUID()}.tmp`;
-    closeSync(openSync(temporary, 'wx', 0o600));
-    try {
-      storage.backupTo(temporary);
-      const check = verifyBackup(temporary);
-      if (check.integrity !== 'ok')
-        throw new Error(`Backup integrity check failed: ${check.integrity}`);
-      linkSync(temporary, destination);
-      console.log(
-        `backup: ${destination} · ${statSync(destination).size} bytes · integrity ok · schema v${check.version}`,
-      );
-    } finally {
-      rmSync(temporary, { force: true });
-    }
-  });
+  await withOfflineStorage(
+    options,
+    (storage) => {
+      const temporary = `${destination}.${randomUUID()}.tmp`;
+      closeSync(openSync(temporary, 'wx', 0o600));
+      try {
+        storage.backupTo(temporary);
+        const check = verifyBackup(temporary);
+        if (check.integrity !== 'ok')
+          throw new Error(`Backup integrity check failed: ${check.integrity}`);
+        linkSync(temporary, destination);
+        console.log(
+          `backup: ${destination} · ${statSync(destination).size} bytes · integrity ok · schema v${check.version}`,
+        );
+      } finally {
+        rmSync(temporary, { force: true });
+      }
+    },
+    (database) => {
+      if (statSync(database).size === 0)
+        throw new Error(`Record database is empty or corrupt: ${database}`);
+    },
+  );
 }
 
 async function pruneCommand(options: ServiceOptions, args: string[]): Promise<void> {

@@ -43,6 +43,7 @@
 - Folded JSON now clips only the folded region's columns on start and end rows, so sibling blocks or same-line content stay visible and level folding matches the configured depth.
 - Audit requests arriving concurrently before their first record is persisted now derive the initial branch ID from the prompt fingerprint instead of the millisecond timestamp, so one audit turn stays in one branch while different fingerprints no longer collide; existing branches and fingerprint-less legacy behavior stay unchanged.
 - `loom storage migrate` previews now reject an already-current schema or a newer unsupported database version with a clear read-only error instead of suggesting `--confirm`, while leaving confirmed migration behavior and database files unchanged.
+- `loom backup` now fails clearly on an existing zero-byte record database without initializing or modifying the source file or creating a backup, while preserving the normal recovery of an interrupted empty database opened by the service.
 
 ## [0.2.1] - 2026-12-29
 

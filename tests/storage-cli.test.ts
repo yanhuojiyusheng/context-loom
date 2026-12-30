@@ -463,3 +463,26 @@ test('storage CLI confirms, recovers, and deletes only after checking the data d
     rmSync(parent, { recursive: true, force: true });
   }
 });
+
+test('loom backup rejects an empty record database without modifying it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-backup-empty-'));
+  const source = join(dir, 'loom.sqlite');
+  const output = join(dir, 'backup.sqlite');
+  try {
+    writeFileSync(source, '');
+    const before = readFileSync(source);
+    const result = cliCommand(dir, ['backup', output]);
+    assert.notEqual(result.status, 0, result.text);
+    assert.match(result.text, /Record database is empty or corrupt/i, result.text);
+    assert.equal(existsSync(output), false, 'backup target must not be created');
+    assert.deepEqual(readFileSync(source), before, 'source database must remain unchanged');
+    assert.equal(readFileSync(source).length, 0);
+    assert.deepEqual(
+      readdirSync(dir).filter((name) => name.endsWith('.tmp')),
+      [],
+      'no temporary backup files may remain',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
