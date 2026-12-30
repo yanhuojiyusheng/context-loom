@@ -54,7 +54,7 @@ export type ProxyHandlerDeps = {
   active: Set<string>;
   sessionRequests: Map<string, number>;
   readRequestBody: RequestBodyReader;
-  failed: (id: string, error: unknown) => void;
+  failed: (id: string, error: unknown, piRequestId?: string) => void;
   warnError: (message: string, error: unknown) => void;
   getCleanupActivity: () => CleanupActivity | undefined;
   isShuttingDown: () => boolean;
@@ -784,7 +784,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         if (reported) return;
         reported = true;
         const reason = writeFailureReason(result);
-        failed(id, 'error' in result && result.error ? result.error : reason);
+        failed(id, 'error' in result && result.error ? result.error : reason, piRequestId);
         log.writeDiagnostic({
           event: 'write_failed',
           stage,

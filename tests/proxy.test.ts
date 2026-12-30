@@ -1,5 +1,6 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import {
   createServer,
@@ -1758,3 +1759,204 @@ test('slow storage writer jobs are logged to recording.jsonl', async (t) => {
   assert.ok((slowCreate.elapsedMs as number) >= 0);
 });
 
+test('Pi replay reconciles missing record count and warning for failed live writes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-replay-reconcile-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  await storage.waitUntilReady();
+  const originalCreate = storage.create.bind(storage);
+  let failCreates = true;
+  storage.create = async (...args) => {
+    if (failCreates) {
+      throw Object.assign(new Error('Storage write deadline expired before dispatch'), {
+        name: 'StorageDeadlineError',
+      });
+    }
+    return originalCreate(...args);
+  };
+  const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir, storage, piRoots: [] });
+  const base = await listen(loom);
+  const piId1 = randomUUID();
+  const piId2 = randomUUID();
+  const sessionId = 'replay-reconcile-session';
+  const reqBody = { model: 'test', messages: [{ role: 'user', content: 'hi' }] };
+  const waitMissing = async (expected: number) => {
+    let status: {
+      warnings: string[];
+      storage: { missing: number; error: string | null; timedOut: number };
+    } = { warnings: [], storage: { missing: -1, error: null, timedOut: 0 } };
+    for (let i = 0; i < 100; i++) {
+      status = await (await fetch(`${base}/api/status`)).json();
+      if (status.storage.missing === expected) return status;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return status;
+  };
+  try {
+    // 1. Two live requests fail: one with a Pi request ID, one without.
+    const r1 = await fetch(`${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-loom-session': sessionId,
+        'x-loom-request-id': piId1,
+      },
+      body: JSON.stringify(reqBody),
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+    const r2 = await fetch(`${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(reqBody),
+    });
+    assert.equal(r2.status, 200);
+    await r2.text();
+
+    let status = await waitMissing(2);
+    assert.equal(status.storage.missing, 2);
+    assert.equal(status.storage.error, 'write_timeout');
+    assert.equal(status.warnings.filter((w) => w.includes('Record failed:')).length, 2);
+
+    // 2. Replaying piId1 reconciles only that missing count and its Record failed warning.
+    const replay1 = await fetch(`${base}/api/pi/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: piId1,
+        sessionId,
+        createdAt: new Date().toISOString(),
+        request: reqBody,
+        assistant: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'recovered' }],
+          model: 'test',
+          stopReason: 'stop',
+        },
+      }),
+    });
+    assert.equal(replay1.status, 200);
+    assert.deepEqual(await replay1.json(), { persisted: true });
+
+    status = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(status.storage.missing, 1);
+    assert.equal(status.storage.error, 'write_timeout');
+    assert.equal(status.warnings.filter((w) => w.includes('Record failed:')).length, 1);
+
+    // 3. Replaying piId2 BEFORE a delayed live write failure also prevents false missing counts.
+    const replay2 = await fetch(`${base}/api/pi/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: piId2,
+        sessionId,
+        createdAt: new Date().toISOString(),
+        request: reqBody,
+        assistant: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'already replayed' }],
+          model: 'test',
+          stopReason: 'stop',
+        },
+      }),
+    });
+    assert.equal(replay2.status, 200);
+    const r3 = await fetch(`${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-loom-session': sessionId,
+        'x-loom-request-id': piId2,
+      },
+      body: JSON.stringify(reqBody),
+    });
+    assert.equal(r3.status, 200);
+    await r3.text();
+    // Wait until the third timedOut write finishes through WriteQueue.
+    for (let i = 0; i < 100; i++) {
+      status = await (await fetch(`${base}/api/status`)).json();
+      if (status.storage.timedOut >= 3) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(status.storage.timedOut, 3);
+    assert.equal(status.storage.missing, 1);
+    assert.equal(status.warnings.filter((w) => w.includes('Record failed:')).length, 1);
+    failCreates = false;
+  } finally {
+    await close(loom);
+    await close(upstream);
+  }
+});
+
+test('reconciling the last missing Pi record clears storage.missing and storage.error', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-replay-reconcile-zero-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  await storage.waitUntilReady();
+  storage.create = async () => {
+    throw Object.assign(new Error('Storage write deadline expired before dispatch'), {
+      name: 'StorageDeadlineError',
+    });
+  };
+  const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir, storage, piRoots: [] });
+  const base = await listen(loom);
+  const piId = randomUUID();
+  const sessionId = 'replay-reconcile-zero-session';
+  const reqBody = { model: 'test', messages: [{ role: 'user', content: 'hi' }] };
+  try {
+    const res = await fetch(`${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-loom-session': sessionId,
+        'x-loom-request-id': piId,
+      },
+      body: JSON.stringify(reqBody),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    let status: {
+      warnings: string[];
+      storage: { missing: number; error: string | null };
+    } = { warnings: [], storage: { missing: 0, error: null } };
+    for (let i = 0; i < 100; i++) {
+      status = await (await fetch(`${base}/api/status`)).json();
+      if (status.storage.missing === 1) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(status.storage.missing, 1);
+    assert.equal(status.storage.error, 'write_timeout');
+    assert.equal(status.warnings.length, 1);
+
+    const replay = await fetch(`${base}/api/pi/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: piId,
+        sessionId,
+        createdAt: new Date().toISOString(),
+        request: reqBody,
+        assistant: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'recovered' }],
+          model: 'test',
+          stopReason: 'stop',
+        },
+      }),
+    });
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await replay.json(), { persisted: true });
+
+    status = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(status.storage.missing, 0);
+    assert.equal(status.storage.error, null);
+    assert.deepEqual(status.warnings, []);
+  } finally {
+    await close(loom);
+    await close(upstream);
+  }
+});

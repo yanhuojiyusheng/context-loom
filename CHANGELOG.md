@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Reconcile `storage.missing`, `storage.error`, and per-record failure warnings when a Pi offline replay later saves (or confirms complete) the same `piRequestId`, so recovered write timeouts no longer leave false "Potentially missing records" alerts in the UI.
 - Session Detail's sticky request toolbar and diff jump bar are now opaque and seamlessly stacked, so scrolled message content no longer shows through them or peeks out through the gap between the two bars.
 - The Home usage breakdown chart now fits 30 days without a horizontal scrollbar at 1280px+ desktop widths, and the last date label no longer overlaps the preceding axis tick.
 

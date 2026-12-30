@@ -277,6 +277,25 @@ export function createLoomServer({
   });
   let storageError: string | null = null;
   let missing = 0;
+  // Bounded correlation state for reconciling failed live Pi writes once offline replay saves them.
+  const maxTrackedPiReplays = 4096;
+  const missingPiRequests = new Map<string, { count: number; warnings: string[] }>();
+  const replayedPiRequests = new Set<string>();
+  const reconcilePiReplay = (piRequestId: string) => {
+    if (!replayedPiRequests.has(piRequestId)) {
+      if (replayedPiRequests.size >= maxTrackedPiReplays) {
+        const oldest = replayedPiRequests.values().next().value;
+        if (oldest !== undefined) replayedPiRequests.delete(oldest);
+      }
+      replayedPiRequests.add(piRequestId);
+    }
+    const tracked = missingPiRequests.get(piRequestId);
+    if (!tracked) return;
+    missingPiRequests.delete(piRequestId);
+    missing = Math.max(0, missing - tracked.count);
+    for (const message of tracked.warnings) warnings.delete(message);
+    if (missing === 0) storageError = null;
+  };
   const queue = new WriteQueue(storage, queueOptions);
   const diagnosticPath = join(resolve(dataDir), 'recording.jsonl');
   const log = new DiagnosticLog(diagnosticPath);
@@ -316,6 +335,8 @@ export function createLoomServer({
         recordId: outcome.recordId,
         piRequestId: record.id,
       });
+    if (outcome.kind === 'saved' || (outcome.kind === 'existing' && outcome.complete))
+      reconcilePiReplay(record.id);
     return outcome.kind !== 'pending';
   };
   const offlineJournal = new PiRequestJournal(join(dataDir, 'pi-pending'), replayRecord);
@@ -389,13 +410,25 @@ export function createLoomServer({
   >();
   let activeRecordLoads = 0;
   const maxRecordLoads = 16;
-  const failed = (id: string, error: unknown) => {
+  const failed = (id: string, error: unknown, piRequestId?: string) => {
+    if (piRequestId && replayedPiRequests.has(piRequestId)) return;
     missing++;
     storageError = String(error);
-    warn(
-      `Record failed: ${id} (${errorReason(error)}); model traffic continues, disk history may be missing.`,
-      false,
-    );
+    const message = `Record failed: ${id} (${errorReason(error)}); model traffic continues, disk history may be missing.`;
+    warn(message, false);
+    if (piRequestId) {
+      const existing = missingPiRequests.get(piRequestId);
+      if (existing) {
+        existing.count++;
+        existing.warnings.push(message);
+      } else {
+        if (missingPiRequests.size >= maxTrackedPiReplays) {
+          const oldest = missingPiRequests.keys().next().value;
+          if (oldest !== undefined) missingPiRequests.delete(oldest);
+        }
+        missingPiRequests.set(piRequestId, { count: 1, warnings: [message] });
+      }
+    }
   };
   const displayState = (id: string, state: string, error: string | null) =>
     state === 'in_progress' && !active.has(id)
