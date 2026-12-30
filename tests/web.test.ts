@@ -1269,6 +1269,45 @@ test('JSON folding preserves sibling properties on a closing line', async () => 
   assert.equal(view.text(), text);
 });
 
+test('JSON folding keeps separators with folded closing brackets separated by whitespace', async () => {
+  const multiline = '{\n  "a": [\n    1\n  ] ,\n  "b": 2\n}';
+  const { view, lines, lineAt, summaries, toggles } = await renderJsonView(multiline);
+  assert.equal(view.text(), multiline);
+  const arrayLine = lineAt(1);
+  const closingLine = lineAt(3);
+  const summary = summaries(arrayLine)[0];
+  const toggle = toggles(arrayLine)[0];
+  assert(summary && toggle);
+  await toggle.click();
+  assert.equal(lineAt(2).dataset.foldHidden, 'true');
+  assert.equal(closingLine.dataset.foldHidden, 'true');
+  assert.equal(summary.hidden, false);
+  assert.match(summary.dataset.summary ?? '', /\] ,$/);
+  assert.equal(
+    lines
+      .filter((line) => line.dataset.foldHidden !== 'true')
+      .map((line) => line.text())
+      .join('\n'),
+    '{\n  "a": [\n  "b": 2\n}',
+  );
+  await summary.click();
+  assert.equal(view.text(), multiline);
+
+  const sibling = '{\n  "a": [\n    1\n  ] , "b": 2\n}';
+  const siblingView = await renderJsonView(sibling);
+  const siblingSummary = siblingView.summaries(siblingView.lineAt(1))[0];
+  const siblingToggle = siblingView.toggles(siblingView.lineAt(1))[0];
+  assert(siblingSummary && siblingToggle);
+  await siblingToggle.click();
+  assert.equal(siblingView.lineAt(2).dataset.foldHidden, 'true');
+  assert.equal(siblingView.lineAt(3).dataset.foldHidden, undefined);
+  assert.equal(siblingView.lineAt(3).text(), ' "b": 2');
+  assert.match(siblingSummary.dataset.summary ?? '', /\] ,$/);
+  await siblingSummary.click();
+  assert.equal(siblingView.lineAt(3).text(), '  ] , "b": 2');
+  assert.equal(siblingView.view.text(), sibling);
+});
+
 test('JSON level folding clips same-line opening/closing siblings without losing summaries or tails', async () => {
   const text = '{\n"a":[\n1\n], "b":[\n2\n], "c":3\n}';
   const { view, lines, lineAt, summaries, button } = await renderJsonView(text);
