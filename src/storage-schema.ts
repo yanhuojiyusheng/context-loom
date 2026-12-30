@@ -1,4 +1,6 @@
-import type { DatabaseSync } from 'node:sqlite';
+import { statSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { classifyVersionZeroSchema } from './storage-migration-legacy.ts';
 
 /**
  * On-disk schema version of the storage database. `src/storage.ts` creates new databases in this
@@ -19,6 +21,29 @@ export function legacySchemaError(version: number): Error {
   return new Error(
     `Database schema version ${version} requires an explicit offline migration to version ${storageSchemaVersion}: stop the service and migrate the database offline; automatic upgrade is no longer performed`,
   );
+}
+
+/** Clear refusal for a zero-byte or empty-schema database opened by an offline command. */
+export function emptyStorageDatabaseError(databasePath: string): Error {
+  return new Error(`Record database is empty or corrupt: ${databasePath}`);
+}
+
+/** Reject an empty version 0 schema on an already-open read-only connection. */
+export function assertNonEmptyStorageSchema(db: DatabaseSync, databasePath: string): void {
+  const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+  if (version === 0 && classifyVersionZeroSchema(db) === 'empty')
+    throw emptyStorageDatabaseError(databasePath);
+}
+
+/** Read-only precheck shared by offline storage commands before opening a writable database. */
+export function assertOfflineStorageReadable(databasePath: string): void {
+  if (statSync(databasePath).size === 0) throw emptyStorageDatabaseError(databasePath);
+  const db = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    assertNonEmptyStorageSchema(db, databasePath);
+  } finally {
+    db.close();
+  }
 }
 
 /** Reject a database that is not exactly the current schema before an offline command opens it. */

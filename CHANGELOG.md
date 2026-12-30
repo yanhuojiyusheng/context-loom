@@ -34,6 +34,7 @@
 - `loom backup` now fails clearly on an existing zero-byte record database without initializing or modifying the source file or creating a backup, while preserving the normal recovery of an interrupted empty database opened by the service.
 - Offline migration preview and confirmed `--confirm` now reject an empty or corrupt version 0 schema with a clear non-migratable error instead of suggesting `--confirm`, and `loom storage compact` no longer directs those databases to migrate, while genuine legacy version 0 EAV databases remain migratable.
 - `loom backup` now rejects a missing target parent directory and a dangling symbolic-link target with clear errors instead of raw `ENOENT`/`EEXIST`, exiting nonzero without creating the target or leaving temporary `.tmp` files.
+- Offline storage commands (`loom prune` previews and `--confirm`, `loom backup`, and `loom storage compact`) now share a read-only precheck that rejects zero-byte databases and empty version 0 schemas with a clear `Record database is empty or corrupt` error before opening them writable, leaving the source database and backup targets untouched while genuine legacy version 0 databases, current databases, and WAL databases keep their existing behavior.
 
 ## [0.2.1] - 2026-12-29
 

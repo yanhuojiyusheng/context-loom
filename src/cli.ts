@@ -45,7 +45,7 @@ import {
 } from './storage-migration.ts';
 import { assertVersionZeroMigratable } from './storage-migration-legacy.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
-import { storageSchemaVersion } from './storage-schema.ts';
+import { assertOfflineStorageReadable, storageSchemaVersion } from './storage-schema.ts';
 import {
   deleteBackup,
   deleteMigrationArtifact,
@@ -178,13 +178,9 @@ function assertMigratePreviewSchema(database: string): void {
   if (version === 0) assertVersionZeroMigratable(database);
 }
 
-function withOfflineStorage<T>(
-  options: ServiceOptions,
-  run: (storage: Storage) => T,
-  beforeOpen?: (database: string) => void,
-): Promise<T> {
+function withOfflineStorage<T>(options: ServiceOptions, run: (storage: Storage) => T): Promise<T> {
   return withOfflineDatabase(options, (path) => {
-    beforeOpen?.(path);
+    assertOfflineStorageReadable(path);
     const storage = new Storage(path);
     try {
       return run(storage);
@@ -233,29 +229,22 @@ async function backupCommand(options: ServiceOptions, args: string[]): Promise<v
   if (destination === resolve(options.dataDir, 'loom.sqlite'))
     throw new Error('Backup target is the live database');
   assertBackupTargetAvailable(destination);
-  await withOfflineStorage(
-    options,
-    (storage) => {
-      const temporary = `${destination}.${randomUUID()}.tmp`;
-      closeSync(openSync(temporary, 'wx', 0o600));
-      try {
-        storage.backupTo(temporary);
-        const check = verifyBackup(temporary);
-        if (check.integrity !== 'ok')
-          throw new Error(`Backup integrity check failed: ${check.integrity}`);
-        linkSync(temporary, destination);
-        console.log(
-          `backup: ${destination} · ${statSync(destination).size} bytes · integrity ok · schema v${check.version}`,
-        );
-      } finally {
-        rmSync(temporary, { force: true });
-      }
-    },
-    (database) => {
-      if (statSync(database).size === 0)
-        throw new Error(`Record database is empty or corrupt: ${database}`);
-    },
-  );
+  await withOfflineStorage(options, (storage) => {
+    const temporary = `${destination}.${randomUUID()}.tmp`;
+    closeSync(openSync(temporary, 'wx', 0o600));
+    try {
+      storage.backupTo(temporary);
+      const check = verifyBackup(temporary);
+      if (check.integrity !== 'ok')
+        throw new Error(`Backup integrity check failed: ${check.integrity}`);
+      linkSync(temporary, destination);
+      console.log(
+        `backup: ${destination} · ${statSync(destination).size} bytes · integrity ok · schema v${check.version}`,
+      );
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  });
 }
 
 async function pruneCommand(options: ServiceOptions, args: string[]): Promise<void> {
@@ -294,7 +283,10 @@ async function pruneCommand(options: ServiceOptions, args: string[]): Promise<vo
   };
   const result = confirm
     ? await withOfflineStorage(options, (storage) => storage.pruneRecords(policy))
-    : await withOfflineDatabase(options, (path) => Storage.previewPrune(path, policy));
+    : await withOfflineDatabase(options, (path) => {
+        assertOfflineStorageReadable(path);
+        return Storage.previewPrune(path, policy);
+      });
   const action = confirm ? 'deleted' : 'would delete';
   const markers = confirm ? 'deletion marker(s)' : 'existing deletion markers';
   const note = confirm ? '' : ' · pass --confirm to delete';

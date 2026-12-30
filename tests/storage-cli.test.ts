@@ -417,6 +417,129 @@ test('storage CLI rejects an empty version 0 schema consistently without migrati
   }
 });
 
+test('prune and backup reject empty databases and empty version 0 schemas without modifying them', () => {
+  for (const kind of ['zero-byte', 'empty-version-0'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `loom-storage-cli-empty-${kind}-`));
+    const database = join(dir, 'loom.sqlite');
+    const output = join(dir, 'backup.sqlite');
+    try {
+      if (kind === 'zero-byte') {
+        writeFileSync(database, '');
+      } else {
+        const db = new DatabaseSync(database);
+        db.exec('CREATE TABLE scratch(a); DROP TABLE scratch;');
+        db.close();
+        assert.equal(statSync(database).size, 8192);
+      }
+      const before = readFileSync(database);
+      for (const args of [
+        ['prune', '--keep', '2'],
+        ['prune', '--keep', '2', '--confirm'],
+        ['backup', output],
+      ]) {
+        const result = cliCommand(dir, args);
+        assert.notEqual(result.status, 0, `${kind} ${args.join(' ')}: ${result.text}`);
+        assert.match(result.text, /Record database is empty or corrupt/i, result.text);
+        assert.doesNotMatch(
+          result.text,
+          /Pass --confirm|explicit offline migration|migrate the database offline/i,
+          result.text,
+        );
+        assert.deepEqual(
+          readFileSync(database),
+          before,
+          `${kind} ${args.join(' ')} must not modify the database`,
+        );
+        assert.equal(
+          existsSync(output),
+          false,
+          `${kind} ${args.join(' ')} must not create a backup`,
+        );
+        assert.deepEqual(
+          readdirSync(dir).filter((name) => name !== '.loom-lock.sqlite'),
+          ['loom.sqlite'],
+          `${kind} ${args.join(' ')} must not add files`,
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('prune and backup leave a genuine legacy version 0 database untouched', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-legacy-v0-offline-'));
+  const database = join(dir, 'loom.sqlite');
+  const output = join(dir, 'backup.sqlite');
+  const db = new DatabaseSync(database);
+  createLegacyDatabase(db);
+  db.close();
+  try {
+    const before = readFileSync(database);
+    for (const args of [
+      ['prune', '--keep', '2'],
+      ['prune', '--keep', '2', '--confirm'],
+      ['backup', output],
+    ]) {
+      const result = cliCommand(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(
+        result.text,
+        /explicit offline migration|migrate the database offline/i,
+        result.text,
+      );
+      assert.doesNotMatch(result.text, /empty or corrupt/i, result.text);
+      assert.deepEqual(
+        readFileSync(database),
+        before,
+        `${args.join(' ')} must not modify the database`,
+      );
+      assert.equal(existsSync(output), false, `${args.join(' ')} must not create a backup`);
+      assert.deepEqual(
+        readdirSync(dir).filter((name) => name !== '.loom-lock.sqlite'),
+        ['loom.sqlite'],
+        `${args.join(' ')} must not add files`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prune and backup keep a normal WAL database readable', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-wal-'));
+  const database = join(dir, 'loom.sqlite');
+  const output = join(dir, 'backup.sqlite');
+  new Storage(database).close();
+  const writer = new DatabaseSync(database);
+  writer.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+  writer
+    .prepare("INSERT INTO loom_settings (key, value, updated_at) VALUES ('wal-check', '1', 'now')")
+    .run();
+  try {
+    assert.equal(existsSync(`${database}-wal`), true);
+    const preview = cliCommand(dir, ['prune', '--keep', '2']);
+    assert.equal(preview.status, 0, preview.text);
+    assert.match(preview.stdout, /would delete 0 record/i);
+    const confirm = cliCommand(dir, ['prune', '--keep', '2', '--confirm']);
+    assert.equal(confirm.status, 0, confirm.text);
+    const backup = cliCommand(dir, ['backup', output]);
+    assert.equal(backup.status, 0, backup.text);
+    const copy = new DatabaseSync(output, { readOnly: true });
+    try {
+      const row = copy.prepare("SELECT value FROM loom_settings WHERE key = 'wal-check'").get() as
+        | { value?: string }
+        | undefined;
+      assert.equal(row?.value, '1');
+    } finally {
+      copy.close();
+    }
+  } finally {
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('storage CLI still migrates a genuine legacy version 0 EAV database', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-legacy-v0-'));
   const path = join(dir, 'loom.sqlite');
