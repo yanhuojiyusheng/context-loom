@@ -615,6 +615,100 @@ export function jsonOrPre(text: string, pretty = false, state?: JsonWrapState): 
   return json === undefined ? node('pre', text) : jsonView(json, state);
 }
 
+export function appendInlineMarkdown(parent: HTMLElement, value: string): void {
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+  let offset = 0;
+  for (const match of value.matchAll(pattern)) {
+    if (match.index > offset) parent.append(node('span', value.slice(offset, match.index)));
+    const isCode = match[0].startsWith('`');
+    parent.append(
+      node(isCode ? 'code' : 'strong', match[0].slice(isCode ? 1 : 2, isCode ? -1 : -2)),
+    );
+    offset = match.index + match[0].length;
+  }
+  if (offset < value.length) parent.append(node('span', value.slice(offset)));
+}
+
+const docCalloutPattern =
+  /^(Codemode|Note|Important|Warning|Returns|Output|Usage|Examples?|Limitations?):\s+(.+)$/i;
+
+/** 渲染安全的轻量 Markdown（忽略空行，避免产生大片空白段落），供工具描述等文本使用。 */
+export function renderMarkdownBlock(
+  text: string,
+  className = 'rendered-content',
+  options?: { callouts?: boolean },
+): HTMLElement {
+  if (text.length > renderedContentLimit) return node('pre', text);
+  const body = node('div', undefined, className);
+  let code: string[] | null = null;
+  let list: HTMLUListElement | null = null;
+  const flushList = () => {
+    list = null;
+  };
+  const appendCodeBlock = (lines: string[]) => {
+    const snippet = lines.join('\n');
+    const wrap = node('div', undefined, 'code-block-wrap');
+    const toolbar = node('div', undefined, 'code-toolbar');
+    toolbar.append(createCopyButton(() => snippet, t('复制代码', 'Copy code')));
+    wrap.append(toolbar, node('pre', snippet, 'code-block'));
+    body.append(wrap);
+  };
+  for (const line of text.split('\n')) {
+    if (/^\s*```/.test(line)) {
+      flushList();
+      if (code === null) code = [];
+      else {
+        appendCodeBlock(code);
+        code = null;
+      }
+      continue;
+    }
+    if (code !== null) {
+      code.push(line);
+      continue;
+    }
+    if (!line.trim()) {
+      flushList();
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      flushList();
+      const h = node('h4');
+      appendInlineMarkdown(h, heading[2] ?? '');
+      body.append(h);
+      continue;
+    }
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (bullet) {
+      if (!list) {
+        list = node('ul');
+        body.append(list);
+      }
+      const li = node('li');
+      appendInlineMarkdown(li, bullet[1] ?? '');
+      list.append(li);
+      continue;
+    }
+    flushList();
+    const callout = options?.callouts ? docCalloutPattern.exec(line.trim()) : null;
+    if (callout) {
+      const note = node('div', undefined, 'tool-desc-note');
+      note.append(node('span', callout[1] ?? '', 'tool-desc-label'));
+      const content = node('span', undefined, 'tool-desc-note-body');
+      appendInlineMarkdown(content, callout[2] ?? '');
+      note.append(content);
+      body.append(note);
+      continue;
+    }
+    const paragraph = node('p');
+    appendInlineMarkdown(paragraph, line);
+    body.append(paragraph);
+  }
+  if (code !== null) appendCodeBlock(code);
+  return body;
+}
+
 const renderedContentLimit = 200_000;
 // A small safe Markdown subset: never interpret model output as HTML.
 export function renderedContent(text: string, jsonState?: JsonWrapState): HTMLElement {
@@ -623,19 +717,6 @@ export function renderedContent(text: string, jsonState?: JsonWrapState): HTMLEl
   if (text.length > renderedContentLimit) return node('pre', text);
   const body = node('div', undefined, 'rendered-content');
   let code: string[] | null = null;
-  function inline(parent: HTMLElement, value: string) {
-    const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
-    let offset = 0;
-    for (const match of value.matchAll(pattern)) {
-      parent.append(node('span', value.slice(offset, match.index)));
-      const isCode = match[0].startsWith('`');
-      parent.append(
-        node(isCode ? 'code' : 'strong', match[0].slice(isCode ? 1 : 2, isCode ? -1 : -2)),
-      );
-      offset = match.index + match[0].length;
-    }
-    parent.append(node('span', value.slice(offset)));
-  }
   const appendCodeBlock = (lines: string[]) => {
     const snippet = lines.join('\n');
     const wrap = node('div', undefined, 'code-block-wrap');
@@ -660,7 +741,7 @@ export function renderedContent(text: string, jsonState?: JsonWrapState): HTMLEl
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
     const paragraph = node(heading ? 'h4' : 'p');
-    inline(paragraph, heading?.[2] ?? (bullet ? `• ${bullet[1]}` : line));
+    appendInlineMarkdown(paragraph, heading?.[2] ?? (bullet ? `• ${bullet[1]}` : line));
     body.append(paragraph);
   }
   if (code !== null) appendCodeBlock(code);

@@ -1627,6 +1627,50 @@ test('tool definitions render one entry per tool in request order without normal
   assert.equal(items[0]?.children[0]?.listeners.get('dblclick')?.length ?? 0, 0);
 });
 
+test('tool descriptions render markdown inline code, bold, and lists without blank-line gaps', async () => {
+  const { element, pending } = await page();
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'read',
+              description:
+                'Read a file.\n\nCodemode: `tools.read(args)` resolves to **text**.\n- supports `utf-8`',
+              parameters: { type: 'object', properties: { path: { type: 'string' } } },
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await settle();
+  const item = descendants(element('content')).find((el) => el.className === 'tool-item');
+  assert(item);
+  openBlock(item);
+  const body = findClass(item, 'tool-body');
+  assert(body);
+  const desc = findClass(body, 'tool-description');
+  assert(desc);
+  assert.deepEqual(
+    descendants(desc)
+      .filter((el) => el.tagName === 'code')
+      .map((el) => el.textContent),
+    ['tools.read(args)', 'utf-8'],
+  );
+  assert.ok(descendants(desc).some((el) => el.tagName === 'strong' && el.textContent === 'text'));
+  assert.equal(
+    descendants(desc).some((el) => el.tagName === 'p' && el.text().trim() === ''),
+    false,
+  );
+  // Raw JSON parameters view remains directly rendered below the description.
+  assert.ok(findClass(body, 'json-view'));
+});
+
 test('skills list shows named entries in order and retains the exact raw section', async () => {
   const { element, pending } = await page();
   const value = record('B');

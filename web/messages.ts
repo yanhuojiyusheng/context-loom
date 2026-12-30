@@ -14,6 +14,7 @@ import {
   renderDiffText,
   renderedContent,
   renderInlineDiffList,
+  renderMarkdownBlock,
   renderUnclaimedMessageDiff,
   revealGroups,
 } from './content-render.js';
@@ -1211,8 +1212,12 @@ export function toolEntry(
       const descWrap = node('div', undefined, 'tool-description');
       descWrap.append(renderDiffText(description, descChanges));
       parts.push(descWrap);
+    } else if (description.trim()) {
+      parts.push(
+        renderMarkdownBlock(description, 'tool-description rendered-content', { callouts: true }),
+      );
     } else {
-      parts.push(node('p', description || t('无描述', 'No description'), 'tool-description'));
+      parts.push(node('p', t('无描述', 'No description'), 'tool-description is-empty'));
     }
     parts.push(jsonOrPre(textOf(fn?.parameters ?? {}), false, jsonState));
     body.replaceChildren(...parts);

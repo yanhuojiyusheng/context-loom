@@ -9,6 +9,7 @@
 
 ### Changed
 
+- Tool definitions in Session Detail now present their opening description in a framed documentation card with Markdown rendering (inline code pills, bold, lists, headings, code blocks) and styled callout strips for prefixed notes such as `Codemode:`, while keeping the raw JSON Schema viewer directly underneath with matching framing.
 - JSON viewer's word-wrap toggle now persists its state in `localStorage` (`loom-json-wrap`) and syncs across JSON blocks, requests, and page reloads.
 - Pi extension offline spool retry/cleanup failures (such as `Replay confirmation timed out`) are now written as structured `replay_pass_failed` events to the diagnostic log (`loom logs --source replay`) instead of printing `[context-loom] Offline spool ...` lines to Pi's terminal UI.
 - Visual polish across the web UI: Home session titles use a lighter weight so the table reads less heavy, dark-theme context token map tiles are brighter with subtle category outlines, Request Usage cards drop the trailing colon from their labels (plain text and screen readers still read "Input Tokens: 100"), and stray font sizes, corner radii, and transition timings now follow the shared design tokens.

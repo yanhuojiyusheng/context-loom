@@ -3833,14 +3833,97 @@ details pre {
   outline: 2px solid var(--accent);
 }
 .tool-description {
+  margin: 4px 0 10px;
+  padding: 12px 16px;
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--accent-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: var(--text-sm);
+  line-height: 1.75;
+  color: var(--ink);
+}
+.tool-description.is-empty {
+  padding: 8px 12px;
+  border-left-color: var(--line);
+  color: var(--muted);
+  font-style: italic;
+}
+.tool-description p {
+  margin: 0 0 8px;
+}
+.tool-description p:last-child,
+.tool-description ul:last-child,
+.tool-description .tool-desc-note:last-child {
+  margin-bottom: 0;
+}
+.tool-description h4 {
+  margin: 10px 0 4px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+.tool-description ul {
   margin: 4px 0 8px;
-  white-space: pre-wrap;
-  line-height: 1.8;
+  padding-left: 18px;
+}
+.tool-description li {
+  margin: 3px 0;
+}
+.tool-description li::marker {
+  color: var(--accent);
+}
+.tool-description code {
+  padding: 1px 6px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+.tool-desc-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+  margin: 10px 0 6px;
+  padding: 7px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  font-size: var(--text-xs);
+  line-height: 1.65;
+}
+.tool-desc-label {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.tool-desc-note-body {
+  flex: 1 1 240px;
+  min-width: 0;
+  color: var(--muted);
+}
+.tool-body .json-view-wrap {
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
 }
 .tool-body pre {
   max-height: 42vh;
-  padding: 0;
+  margin: 0;
   overflow: auto;
+}
+.tool-body .json-view {
+  padding: 8px 16px 12px 0;
 }
 .message[data-role="system"],
 .message[data-role="developer"] {
