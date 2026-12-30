@@ -23,11 +23,13 @@ import {
   type AgentSourceRow,
   type AgentSyncFailure,
   type AgentSyncState,
+  type AntigravityProjectionPruneInput,
   allowCleanedAgentSession as allowCleanedAgentSessionImpl,
   getAgentSyncState as getAgentSyncStateImpl,
   importAgentRequests as importAgentRequestsImpl,
   listAgentSources as listAgentSourcesImpl,
   markAgentSourcesMissing as markAgentSourcesMissingImpl,
+  pruneStaleAntigravityProjection as pruneStaleAntigravityProjectionImpl,
   setAgentSyncState as setAgentSyncStateImpl,
   type UpsertAgentSourceInput,
   upsertAgentSource as upsertAgentSourceImpl,
@@ -1495,6 +1497,10 @@ export class Storage {
 
   importAgentRequests(inputs: readonly CanonicalTurn[]): AgentImportOutcome[] {
     return importAgentRequestsImpl(this.requestContext(), inputs);
+  }
+
+  pruneStaleAntigravityProjection(input: AntigravityProjectionPruneInput): number {
+    return pruneStaleAntigravityProjectionImpl(this.requestContext(), input);
   }
 
   markAgentSourcesMissing(

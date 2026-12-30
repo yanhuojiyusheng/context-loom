@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
+import { basename } from 'node:path';
 import type { AgentArtifact, AgentHistoryAdapter } from './agent-history.ts';
 import type { KnownAgentId } from './agent-registry.ts';
 import type { AsyncStorage } from './async-storage.ts';
@@ -69,8 +70,35 @@ function sameArtifactLocation(row: AgentSourceRow, artifact: AgentArtifact): boo
   );
 }
 
+function sameAntigravityTranscriptAlias(row: AgentSourceRow, artifact: AgentArtifact): boolean {
+  if (
+    row.agent !== 'antigravity' ||
+    artifact.agent !== 'antigravity' ||
+    row.backend !== 'jsonl' ||
+    artifact.backend !== 'jsonl' ||
+    row.artifactKind !== 'file' ||
+    artifact.artifactKind !== 'file' ||
+    row.root !== artifact.resolvedRoot ||
+    row.dir !== artifact.dir
+  ) {
+    return false;
+  }
+  const names = new Set(['transcript_full.jsonl', 'transcript.jsonl']);
+  const rowName = basename(row.path);
+  const artifactName = basename(artifact.path);
+  return (
+    rowName !== artifactName &&
+    names.has(rowName) &&
+    names.has(artifactName) &&
+    sameSessionSource(row, artifact)
+  );
+}
+
 function sameSourceLocation(row: AgentSourceRow, artifact: AgentArtifact): boolean {
-  return sameSessionSource(row, artifact) && sameArtifactLocation(row, artifact);
+  return (
+    sameSessionSource(row, artifact) &&
+    (sameArtifactLocation(row, artifact) || sameAntigravityTranscriptAlias(row, artifact))
+  );
 }
 
 function sourceInputFromExisting(row: AgentSourceRow, cwd: string | null): UpsertAgentSourceInput {
@@ -565,6 +593,23 @@ class SingleAgentSyncRunner {
             }
           }
           if (!importComplete) break;
+
+          if (
+            artifact.agent === 'antigravity' &&
+            session.turns.length > 0 &&
+            !session.truncated &&
+            session.warnings.length === 0 &&
+            !partialRootSet.has(artifact.root) &&
+            !partialRootSet.has(artifact.resolvedRoot)
+          ) {
+            const pruned = await this.storage.pruneStaleAntigravityProjection({
+              sourceId: session.sourceId,
+              sessionId: session.sessionId,
+              root: artifact.resolvedRoot,
+              keepRecordIds: session.turns.map((turn) => turn.id),
+            });
+            if (pruned > 0) changed = true;
+          }
 
           await flushHomeSession(session.sessionId);
           completed++;

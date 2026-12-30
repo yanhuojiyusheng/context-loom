@@ -422,6 +422,11 @@ port.on(
             ...(args as Parameters<Storage['importAgentRequests']>),
           );
           break;
+        case 'pruneStaleAntigravityProjection':
+          result = storage.pruneStaleAntigravityProjection(
+            ...(args as Parameters<Storage['pruneStaleAntigravityProjection']>),
+          );
+          break;
         case 'markAgentSourcesMissing':
           result = storage.markAgentSourcesMissing(
             ...(args as Parameters<Storage['markAgentSourcesMissing']>),

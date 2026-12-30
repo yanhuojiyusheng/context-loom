@@ -177,7 +177,11 @@ export function createAntigravityHistoryAdapter(
       });
       if (!parsed) return null;
 
-      const reconstructed = reconstructAntigravitySession(parsed, artifact.sourceId);
+      const reconstructed = reconstructAntigravitySession(
+        parsed,
+        artifact.sourceId,
+        artifact.resolvedRoot,
+      );
       return {
         agent: 'antigravity',
         sourceId: artifact.sourceId,

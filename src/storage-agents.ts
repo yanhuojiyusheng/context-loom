@@ -5,7 +5,11 @@ import { snapshotCapturedReply } from './cost.ts';
 import type { CostRecord } from './cost-summary.ts';
 import { samePiRecordedReply, sameRecordedReplyMessages } from './pi-reconstructed.ts';
 import { compactSummaryForStorage, projectRecordResponse } from './storage-codec.ts';
-import { releaseRecordBodies, type StorageRequestContext } from './storage-requests.ts';
+import {
+  deleteRecordIds,
+  releaseRecordBodies,
+  type StorageRequestContext,
+} from './storage-requests.ts';
 import { completePiReplySql, object, type RecordBodies } from './storage-types.ts';
 
 export interface AgentSourceRow {
@@ -1194,6 +1198,78 @@ export function importAgentRequests(
     ctx.bumpOverviewRevision();
   }
   return results;
+}
+
+export interface AntigravityProjectionPruneInput {
+  sourceId: string;
+  sessionId: string;
+  root: string;
+  keepRecordIds: readonly string[];
+}
+
+/**
+ * Remove stale Antigravity history projections from one completed rebuild of a known source.
+ * Legacy records without source/root markers and records referenced by session trash are kept.
+ */
+export function pruneStaleAntigravityProjection(
+  ctx: StorageRequestContext,
+  input: AntigravityProjectionPruneInput,
+): number {
+  if (!hasTable(ctx.db, 'records') || !input.keepRecordIds.length) return 0;
+  const keep = new Set(input.keepRecordIds);
+  if (hasTable(ctx.db, 'session_trash') && hasColumn(ctx.db, 'session_trash', 'record_ids')) {
+    const trashRows = ctx.db
+      .prepare(
+        `SELECT record_ids FROM session_trash
+          WHERE session_id = ? AND record_ids IS NOT NULL`,
+      )
+      .all(input.sessionId) as Array<{ record_ids: unknown }>;
+    for (const row of trashRows) {
+      try {
+        const ids = JSON.parse(String(row.record_ids));
+        if (Array.isArray(ids)) for (const id of ids) keep.add(String(id));
+      } catch {
+        // Ignore malformed legacy trash ownership rows.
+      }
+    }
+  }
+  const stale = (
+    ctx.db
+      .prepare(
+        `SELECT id
+           FROM records
+          WHERE session_id = ?
+            AND json_extract(summary, '$.source') = 'antigravity-history'
+            AND json_extract(summary, '$.antigravitySourceId') = ?
+            AND json_extract(summary, '$.antigravityRoot') = ?`,
+      )
+      .all(input.sessionId, input.sourceId, input.root) as Array<{ id: unknown }>
+  )
+    .map((row) => String(row.id))
+    .filter((id) => !keep.has(id));
+  if (!stale.length) return 0;
+  const scopes = [
+    `session:${input.sessionId}`,
+    `source:${input.sourceId}`,
+    `row:source:${input.sourceId}`,
+    'clones:global',
+    'clones:group',
+  ];
+  const scopesJson = JSON.stringify(scopes);
+  let deleted = 0;
+  ctx.transaction(() => {
+    deleted = deleteRecordIds(ctx, stale, false);
+    if (deleted > 0 && hasTable(ctx.db, 'session_cost_totals')) {
+      ctx.db
+        .prepare(
+          `DELETE FROM session_cost_totals
+            WHERE scope IN (SELECT value FROM json_each(?))
+               OR scope LIKE 'clone:source:%'`,
+        )
+        .run(scopesJson);
+    }
+  });
+  return deleted;
 }
 
 /**

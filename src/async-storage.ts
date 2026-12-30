@@ -1141,6 +1141,11 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['importAgentRequests']>> {
     return this.call('importAgentRequests', args, 'background');
   }
+  pruneStaleAntigravityProjection(
+    ...args: Parameters<Storage['pruneStaleAntigravityProjection']>
+  ): Promise<ReturnType<Storage['pruneStaleAntigravityProjection']>> {
+    return this.call('pruneStaleAntigravityProjection', args, 'background');
+  }
   markAgentSourcesMissing(
     ...args: Parameters<Storage['markAgentSourcesMissing']>
   ): Promise<ReturnType<Storage['markAgentSourcesMissing']>> {

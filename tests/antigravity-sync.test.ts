@@ -1755,3 +1755,209 @@ test('Antigravity CHECKPOINT does not reinject answered USER_INPUT messages', ()
     [['user', '# Resuming from a compaction\nSummary.']],
   );
 });
+
+test('Antigravity force rescan replaces rewritten turns and treats full/compact transcripts as the same source', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-replace-'));
+  const brain = join(root, 'antigravity-cli', 'brain');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'ag-replace-session';
+  const logsDir = join(brain, sessionId, '.system_generated', 'logs');
+  const fullPath = join(logsDir, 'transcript_full.jsonl');
+  const compactPath = join(logsDir, 'transcript.jsonl');
+  const storage = new AsyncStorage(dbPath);
+  const adapter = createAntigravityHistoryAdapter({ roots: [brain] });
+  const manager = new AgentSyncManager(storage, { adapters: [adapter], intervalMs: 0 });
+  const turnEntries = (prefix: string, startStep: number) => [
+    {
+      step_index: startStep,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-28T04:00:00Z',
+      content: `<USER_REQUEST>\n${prefix} question\n</USER_REQUEST>`,
+    },
+    {
+      step_index: startStep + 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T04:00:02Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 100,
+      output_tokens: 20,
+      content: `${prefix} answer`,
+    },
+  ];
+  const writeEntries = async (filePath: string, entries: readonly unknown[]) => {
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      filePath,
+      `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+      'utf8',
+    );
+  };
+  const records = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare(
+          "SELECT id, json_extract(summary,'$.source') AS source, json_extract(summary,'$.antigravitySourceId') AS sourceKey, json_extract(summary,'$.antigravityRoot') AS root FROM records WHERE session_id = ? ORDER BY id",
+        )
+        .all(sessionId) as Array<{
+        id: string;
+        source?: string | null;
+        sourceKey?: string | null;
+        root?: string | null;
+      }>;
+    } finally {
+      db.close();
+    }
+  };
+  const sources = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare(
+          "SELECT id, status, path, root FROM agent_sources WHERE agent = 'antigravity' ORDER BY id",
+        )
+        .all() as Array<{ id: string; status: string; path: string; root: string }>;
+    } finally {
+      db.close();
+    }
+  };
+
+  try {
+    await storage.waitUntilReady();
+    await writeEntries(fullPath, [...turnEntries('Q1/A1', 0), ...turnEntries('Q2/A2', 2)]);
+    await manager.scanAgent('antigravity');
+    assert.equal(records().length, 2);
+
+    // Rewriting the same transcript drops Q1/A1 and renumbers Q2/A2; stale history must go.
+    await writeEntries(fullPath, turnEntries('Q2/A2', 0));
+    await manager.scanAgent('antigravity');
+    assert.equal(records().length, 1);
+    assert.equal(sources().length, 1);
+
+    // Switching to the compact transcript and back must keep the same source and turns.
+    const firstSourceId = sources()[0]?.id;
+    assert(firstSourceId);
+    await rm(fullPath);
+    await writeEntries(compactPath, turnEntries('Q2/A2', 0));
+    await manager.scanAgent('antigravity');
+    assert.equal(records().length, 1);
+    assert.equal(sources().length, 1);
+    assert.equal(sources()[0]?.id, firstSourceId);
+    assert.equal(sources()[0]?.path, compactPath);
+    const beforeSwitchBack = records()[0]?.id;
+    assert(beforeSwitchBack);
+    await rm(compactPath);
+    await writeEntries(fullPath, turnEntries('Q2/A2', 0));
+    await manager.scanAgent('antigravity');
+    assert.equal(records().length, 1);
+    assert.equal(sources()[0]?.id, firstSourceId);
+    assert.equal(sources()[0]?.path, fullPath);
+
+    // A malformed line must not clear previously imported history.
+    const preservedIds = records().map((row) => row.id);
+    await writeFile(
+      fullPath,
+      `${[...turnEntries('Q3/A3', 10), '{malformed json']
+        .map((entry) => (typeof entry === 'string' ? entry : JSON.stringify(entry)))
+        .join('\n')}\n`,
+      'utf8',
+    );
+    await manager.scanAgent('antigravity');
+    const afterMalformed = records();
+    for (const id of preservedIds) {
+      assert(
+        afterMalformed.some((row) => row.id === id),
+        `missing history record ${id}`,
+      );
+    }
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity replacement preserves unmarked legacy history records', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-legacy-'));
+  const brain = join(root, 'antigravity-cli', 'brain');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'ag-legacy-session';
+  const logsDir = join(brain, sessionId, '.system_generated', 'logs');
+  const fullPath = join(logsDir, 'transcript_full.jsonl');
+  const storage = new AsyncStorage(dbPath);
+  const adapter = createAntigravityHistoryAdapter({ roots: [brain] });
+  const manager = new AgentSyncManager(storage, { adapters: [adapter], intervalMs: 0 });
+  const turnEntries = (prefix: string, startStep: number) => [
+    {
+      step_index: startStep,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-29T04:00:00Z',
+      content: `<USER_REQUEST>\n${prefix} question\n</USER_REQUEST>`,
+    },
+    {
+      step_index: startStep + 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-29T04:00:02Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 50,
+      output_tokens: 10,
+      content: `${prefix} answer`,
+    },
+  ];
+  const writeEntries = async (entries: readonly unknown[]) => {
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      fullPath,
+      `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+      'utf8',
+    );
+  };
+  const readRecords = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare(
+          "SELECT id, json_extract(summary,'$.antigravitySourceId') AS sourceKey FROM records WHERE session_id = ? ORDER BY id",
+        )
+        .all(sessionId) as Array<{ id: string; sourceKey?: string | null }>;
+    } finally {
+      db.close();
+    }
+  };
+
+  try {
+    await storage.waitUntilReady();
+    await writeEntries([...turnEntries('Q1/A1', 0), ...turnEntries('Q2/A2', 2)]);
+    await manager.scanAgent('antigravity');
+    const legacyIds = readRecords().map((row) => row.id);
+    assert.equal(legacyIds.length, 2);
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare(
+        "UPDATE records SET summary = json_remove(summary, '$.antigravitySourceId', '$.antigravityRoot')",
+      ).run();
+    } finally {
+      db.close();
+    }
+
+    await writeEntries(turnEntries('Q2/A2', 0));
+    await manager.scanAgent('antigravity');
+    const after = readRecords();
+    assert.equal(after.length, 2);
+    for (const id of legacyIds) assert(after.some((row) => row.id === id));
+    assert.equal(after.filter((row) => row.sourceKey == null).length, 1);
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

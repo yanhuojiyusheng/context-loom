@@ -684,7 +684,12 @@ function antigravityTurnId(sourceId: string, seq: number, stepIndex: number): st
 export function reconstructAntigravitySession(
   parsed: AntigravityParsedSession,
   sourceId: string,
+  root?: string | null,
 ): AntigravityReconstructedSession {
+  const summaryScope = {
+    antigravitySourceId: sourceId,
+    ...(root ? { antigravityRoot: root } : {}),
+  };
   const turns: CanonicalTurn[] = [];
   const historyWireMessages: Record<string, unknown>[] = [];
   const historyMessageHashes: string[] = [];
@@ -826,6 +831,7 @@ export function reconstructAntigravitySession(
           summary: {
             source: 'antigravity-history',
             client: 'antigravity',
+            ...summaryScope,
             purpose: 'compaction',
             responseId: null,
             responseModel: model ?? null,
@@ -899,6 +905,7 @@ export function reconstructAntigravitySession(
         summary: {
           source: 'antigravity-history',
           client: 'antigravity',
+          ...summaryScope,
           responseId: null,
           responseModel: model ?? null,
           usage: null,
@@ -995,6 +1002,7 @@ export function reconstructAntigravitySession(
       summary: {
         source: 'antigravity-history',
         client: 'antigravity',
+        ...summaryScope,
         responseId: null,
         responseModel: model ?? null,
         usage,
