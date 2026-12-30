@@ -394,8 +394,13 @@ class SingleAgentSyncRunner {
 
         if (direct) {
           if (sameSourceLocation(direct, artifact)) return direct.id;
-          // The deterministic ID is already bound to another location (for example, an older
-          // location reappeared after a move): allocate a distinct ID instead of overwriting it.
+          // When the row only moved before (for example A -> B -> A), its old path is gone and it
+          // is the unique candidate for this session: reuse it so a complete rebuild can replace
+          // its stale projections instead of allocating a new source beside the missing one.
+          const reused = await reuseOldSourceId(artifact, artifact.sessionId);
+          if (reused) return reused;
+          // The deterministic ID is bound to another live location (for example, the old path
+          // reappeared while the moved path still exists): keep both locations independent.
           const id = relocatedSourceId(artifact, existingById, allocatedIds);
           allocatedIds.add(id);
           return id;
@@ -596,6 +601,10 @@ class SingleAgentSyncRunner {
 
           if (
             artifact.agent === 'antigravity' &&
+            // A valid zero-reply transcript (for example only USER_INPUT) is indistinguishable
+            // from a writer caught between truncating and flushing replies; require at least one
+            // complete parsed turn before replacing earlier projections, and let the prune helper
+            // keep its empty keep-set guard for the same half-written protection contract.
             session.turns.length > 0 &&
             !session.truncated &&
             session.warnings.length === 0 &&

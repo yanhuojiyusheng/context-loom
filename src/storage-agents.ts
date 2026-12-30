@@ -1215,6 +1215,8 @@ export function pruneStaleAntigravityProjection(
   ctx: StorageRequestContext,
   input: AntigravityProjectionPruneInput,
 ): number {
+  // An empty keep set is intentionally a no-op: a zero-reply or incomplete parse must never be
+  // treated as authoritative proof that all previously imported Antigravity history disappeared.
   if (!hasTable(ctx.db, 'records') || !input.keepRecordIds.length) return 0;
   const keep = new Set(input.keepRecordIds);
   if (hasTable(ctx.db, 'session_trash') && hasColumn(ctx.db, 'session_trash', 'record_ids')) {

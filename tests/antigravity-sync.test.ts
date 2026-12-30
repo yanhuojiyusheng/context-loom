@@ -2067,3 +2067,386 @@ test('Antigravity replacement preserves unmarked legacy history records', async 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('Antigravity A→B→A root round trip reuses the source and leaves only current projections', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-roundtrip-'));
+  const brainA = join(root, 'antigravity-cli', 'brain-a');
+  const brainB = join(root, 'antigravity-cli', 'brain-b');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'roundtrip-session';
+  const storage = new AsyncStorage(dbPath);
+  const makeManager = (brain: string) =>
+    new AgentSyncManager(storage, {
+      adapters: [createAntigravityHistoryAdapter({ roots: [brain] })],
+      intervalMs: 0,
+    });
+  let manager = makeManager(brainA);
+  const turnEntries = (prefix: string, startStep: number) => [
+    {
+      step_index: startStep,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-29T04:00:00Z',
+      content: `<USER_REQUEST>\n${prefix} question\n</USER_REQUEST>`,
+    },
+    {
+      step_index: startStep + 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-29T04:00:02Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 50,
+      output_tokens: 10,
+      content: `${prefix} answer`,
+    },
+  ];
+  const writeEntries = async (brain: string, entries: readonly unknown[]) => {
+    const logsDir = join(brain, sessionId, '.system_generated', 'logs');
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      join(logsDir, 'transcript_full.jsonl'),
+      `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+      'utf8',
+    );
+  };
+  const readRecords = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare(
+          "SELECT id, json_extract(summary,'$.antigravitySourceId') AS sourceKey, json_extract(summary,'$.antigravityRoot') AS root FROM records WHERE session_id = ? ORDER BY id",
+        )
+        .all(sessionId) as Array<{ id: string; sourceKey?: string | null; root?: string | null }>;
+    } finally {
+      db.close();
+    }
+  };
+  const readSources = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare(
+          "SELECT id, status, root FROM agent_sources WHERE agent = 'antigravity' ORDER BY id",
+        )
+        .all() as Array<{ id: string; status: string; root: string }>;
+    } finally {
+      db.close();
+    }
+  };
+
+  try {
+    await storage.waitUntilReady();
+    await writeEntries(brainA, [...turnEntries('A1', 0), ...turnEntries('A2', 2)]);
+    await manager.scanAgent('antigravity');
+    assert.equal(readRecords().length, 2);
+    const sourceId = readSources()[0]?.id;
+    assert(sourceId);
+
+    await manager.stop();
+    await rename(brainA, brainB);
+    await writeEntries(brainB, [...turnEntries('B1', 0), ...turnEntries('B2', 2)]);
+    manager = makeManager(brainB);
+    await manager.scanAgent('antigravity');
+    assert.equal(readRecords().length, 2);
+    assert.equal(readSources().length, 1);
+    assert.equal(readSources()[0]?.id, sourceId);
+
+    await manager.stop();
+    await rename(brainB, brainA);
+    await writeEntries(brainA, [...turnEntries('A3', 0), ...turnEntries('A4', 2)]);
+    manager = makeManager(brainA);
+    await manager.scanAgent('antigravity');
+
+    const afterRecords = readRecords();
+    assert.equal(afterRecords.length, 2, 'round trip must leave only current-root projections');
+    assert.equal((await storage.list([sessionId])).length, 2);
+    assert.equal(
+      afterRecords.every((row) => row.root === brainA),
+      true,
+    );
+    assert.equal(new Set(afterRecords.map((row) => row.sourceKey)).size, 1);
+    const afterSources = readSources();
+    assert.equal(afterSources.length, 1);
+    assert.equal(afterSources[0]?.id, sourceId);
+    assert.equal(afterSources[0]?.status, 'available');
+    assert.equal(afterSources[0]?.root, brainA);
+    const totals = await storage.listSessionCostTotals();
+    assert.equal(
+      totals.reduce((sum, item) => sum + item.count, 0),
+      2,
+      'round trip must not double session cost request counts',
+    );
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function roundTripEntries(prefix: string, startStep: number) {
+  return [
+    {
+      step_index: startStep,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-29T04:00:00Z',
+      content: `<USER_REQUEST>\n${prefix} question\n</USER_REQUEST>`,
+    },
+    {
+      step_index: startStep + 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-29T04:00:02Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 50,
+      output_tokens: 10,
+      content: `${prefix} answer`,
+    },
+  ];
+}
+
+async function writeRoundTripTranscript(
+  brain: string,
+  sessionId: string,
+  entries: readonly unknown[],
+): Promise<void> {
+  const logsDir = join(brain, sessionId, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+    'utf8',
+  );
+}
+
+function roundTripRecords(dbPath: string, sessionId: string) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return db
+      .prepare(
+        "SELECT id, json_extract(summary,'$.antigravitySourceId') AS sourceKey, json_extract(summary,'$.antigravityRoot') AS root FROM records WHERE session_id = ? ORDER BY id",
+      )
+      .all(sessionId) as Array<{ id: string; sourceKey?: string | null; root?: string | null }>;
+  } finally {
+    db.close();
+  }
+}
+
+test('Antigravity coexisting roots and missing migrated locations stay isolated', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-coexist-'));
+  const brainA = join(root, 'antigravity-cli', 'brain-a');
+  const brainB = join(root, 'antigravity-cli', 'brain-b');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'coexist-main';
+  const otherSessionId = 'coexist-other';
+  const storage = new AsyncStorage(dbPath);
+  const manager = new AgentSyncManager(storage, {
+    adapters: [createAntigravityHistoryAdapter({ roots: [brainA, brainB] })],
+    intervalMs: 0,
+  });
+
+  try {
+    await storage.waitUntilReady();
+    await writeRoundTripTranscript(brainA, sessionId, [
+      ...roundTripEntries('A1', 0),
+      ...roundTripEntries('A2', 2),
+    ]);
+    await writeRoundTripTranscript(brainB, sessionId, [
+      ...roundTripEntries('B1', 0),
+      ...roundTripEntries('B2', 2),
+    ]);
+    await writeRoundTripTranscript(brainA, otherSessionId, [
+      ...roundTripEntries('Other1', 0),
+      ...roundTripEntries('Other2', 2),
+    ]);
+    await manager.scanAgent('antigravity');
+
+    const initial = roundTripRecords(dbPath, sessionId);
+    assert.equal(initial.length, 4);
+    assert.equal(initial.filter((row) => row.root === brainA).length, 2);
+    assert.equal(initial.filter((row) => row.root === brainB).length, 2);
+    assert.equal(new Set(initial.map((row) => row.sourceKey)).size, 2);
+    assert.equal(roundTripRecords(dbPath, otherSessionId).length, 2);
+
+    await rm(brainB, { recursive: true, force: true });
+    await manager.scanAgent('antigravity');
+    const afterMissing = roundTripRecords(dbPath, sessionId);
+    assert.deepEqual(
+      afterMissing.map((row) => row.id),
+      initial.map((row) => row.id),
+    );
+    assert.equal(roundTripRecords(dbPath, otherSessionId).length, 2);
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const sources = db
+        .prepare(
+          "SELECT id, status FROM agent_sources WHERE agent = 'antigravity' AND session_id = ? ORDER BY status",
+        )
+        .all(sessionId) as Array<{ id: string; status: string }>;
+      assert.equal(sources.length, 2);
+      assert.equal(sources.filter((item) => item.status === 'available').length, 1);
+      assert.equal(sources.filter((item) => item.status === 'missing').length, 1);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity prune preserves records referenced by recycle-bin snapshots', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-'));
+  const brain = join(root, 'antigravity-cli', 'brain');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'trash-main';
+  const storage = new AsyncStorage(dbPath);
+  const manager = new AgentSyncManager(storage, {
+    adapters: [createAntigravityHistoryAdapter({ roots: [brain] })],
+    intervalMs: 0,
+  });
+
+  try {
+    await storage.waitUntilReady();
+    await writeRoundTripTranscript(brain, sessionId, [
+      ...roundTripEntries('A1', 0),
+      ...roundTripEntries('A2', 2),
+      ...roundTripEntries('A3', 4),
+    ]);
+    await manager.scanAgent('antigravity');
+    const old = roundTripRecords(dbPath, sessionId);
+    assert.equal(old.length, 3);
+    const trashedId = old[0]?.id;
+    assert(trashedId);
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare(
+        "INSERT INTO session_trash(key, kind, session_id, summary, deleted_at, expires_at, record_ids) VALUES(?, 'agent', ?, '{}', ?, ?, ?)",
+      ).run(
+        'agent:test-snapshot',
+        sessionId,
+        '2026-12-29T04:05:00Z',
+        '2099-01-01T00:00:00Z',
+        JSON.stringify([trashedId]),
+      );
+    } finally {
+      db.close();
+    }
+
+    await writeRoundTripTranscript(brain, sessionId, roundTripEntries('New', 10));
+    await manager.scanAgent('antigravity');
+    const after = roundTripRecords(dbPath, sessionId);
+    assert.equal(after.length, 2);
+    assert(
+      after.some((row) => row.id === trashedId),
+      'trash-referenced projection must stay',
+    );
+    assert(
+      after.some((row) => row.id !== trashedId && row.root === brain),
+      'new projection must exist',
+    );
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity zero-reply rewrite preserves previous projections', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-zero-reply-'));
+  const brain = join(root, 'antigravity-cli', 'brain');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'zero-main';
+  const storage = new AsyncStorage(dbPath);
+  const manager = new AgentSyncManager(storage, {
+    adapters: [createAntigravityHistoryAdapter({ roots: [brain] })],
+    intervalMs: 0,
+  });
+
+  try {
+    await storage.waitUntilReady();
+    await writeRoundTripTranscript(brain, sessionId, [
+      ...roundTripEntries('A1', 0),
+      ...roundTripEntries('A2', 2),
+    ]);
+    await manager.scanAgent('antigravity');
+    const before = roundTripRecords(dbPath, sessionId);
+    assert.equal(before.length, 2);
+
+    await writeRoundTripTranscript(brain, sessionId, [
+      {
+        step_index: 10,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-29T04:00:00Z',
+        content: '<USER_REQUEST>\nonly a prompt\n</USER_REQUEST>',
+      },
+    ]);
+    await manager.scanAgent('antigravity');
+    assert.deepEqual(
+      roundTripRecords(dbPath, sessionId).map((row) => row.id),
+      before.map((row) => row.id),
+    );
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity partial root discovery preserves previous projections', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-partial-'));
+  const brain = join(root, 'antigravity-cli', 'brain');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'partial-main';
+  const storage = new AsyncStorage(dbPath);
+  const base = createAntigravityHistoryAdapter({ roots: [brain] });
+  let manager = new AgentSyncManager(storage, { adapters: [base], intervalMs: 0 });
+
+  try {
+    await storage.waitUntilReady();
+    await writeRoundTripTranscript(brain, sessionId, [
+      ...roundTripEntries('A1', 0),
+      ...roundTripEntries('A2', 2),
+    ]);
+    await manager.scanAgent('antigravity');
+    const before = roundTripRecords(dbPath, sessionId);
+    assert.equal(before.length, 2);
+
+    await writeRoundTripTranscript(brain, sessionId, roundTripEntries('New', 10));
+    await manager.stop();
+    const partialAdapter: AgentHistoryAdapter = {
+      ...base,
+      discover: async (options) => ({
+        ...(await base.discover(options)),
+        partialRoots: [brain],
+      }),
+    };
+    manager = new AgentSyncManager(storage, { adapters: [partialAdapter], intervalMs: 0 });
+    await manager.scanAgent('antigravity');
+    const duringPartial = roundTripRecords(dbPath, sessionId);
+    assert.equal(duringPartial.length, 3);
+    assert(duringPartial.some((row) => row.id === before[0]?.id));
+    assert(duringPartial.some((row) => row.id === before[1]?.id));
+
+    // Change the artifact identity again so the next complete scan reparses and prunes.
+    await writeRoundTripTranscript(brain, sessionId, [
+      ...roundTripEntries('New', 10),
+      ...roundTripEntries('Next', 12),
+    ]);
+    await manager.stop();
+    manager = new AgentSyncManager(storage, { adapters: [base], intervalMs: 0 });
+    await manager.scanAgent('antigravity');
+    assert.equal(roundTripRecords(dbPath, sessionId).length, 2);
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
