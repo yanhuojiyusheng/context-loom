@@ -33,6 +33,7 @@ import {
   recoverMigration,
   rollbackMigration,
 } from './storage-migration.ts';
+import { assertVersionZeroMigratable } from './storage-migration-legacy.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
 import { storageSchemaVersion } from './storage-schema.ts';
 import {
@@ -164,6 +165,7 @@ function assertMigratePreviewSchema(database: string): void {
   if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
   if (version === storageSchemaVersion)
     throw new Error(`Database schema ${version} is already up to date; no migration needed`);
+  if (version === 0) assertVersionZeroMigratable(database);
 }
 
 function withOfflineStorage<T>(

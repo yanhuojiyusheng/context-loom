@@ -3,6 +3,10 @@ import { statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { compactSummaryForStorage } from './storage-codec.ts';
 import { ContentStore, compressWholeContent, decompressContentBlob } from './storage-content.ts';
+import {
+  classifyVersionZeroSchema,
+  unsupportedLegacyVersionZeroError,
+} from './storage-migration-legacy.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
 import { assertCurrentStorageSchema } from './storage-schema.ts';
 
@@ -55,6 +59,13 @@ function fileSize(path: string): number {
   }
 }
 
+function assertCompactableStorageSchema(db: DatabaseSync): void {
+  const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+  if (version === 0 && classifyVersionZeroSchema(db) === 'empty')
+    throw unsupportedLegacyVersionZeroError();
+  assertCurrentStorageSchema(db);
+}
+
 function hasIndex(db: DatabaseSync, name: string): boolean {
   return Boolean(
     db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?").get(name),
@@ -85,7 +96,7 @@ export function previewCompactStorage(databasePath: string): CompactPreview {
   const beforeBytes = fileSize(databasePath);
   const db = new DatabaseSync(databasePath, { readOnly: true });
   try {
-    assertCurrentStorageSchema(db);
+    assertCompactableStorageSchema(db);
     const pageSize = Number(
       (db.prepare('PRAGMA page_size').get() as { page_size?: unknown } | undefined)?.page_size ?? 0,
     );
@@ -141,7 +152,7 @@ export function compactStorage(
   assertNoPendingMigration(databasePath);
   const check = new DatabaseSync(databasePath, { readOnly: true });
   try {
-    assertCurrentStorageSchema(check);
+    assertCompactableStorageSchema(check);
   } finally {
     check.close();
   }

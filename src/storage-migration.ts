@@ -21,7 +21,7 @@ import {
   migrateStorageCopy,
   verifyStorageCopy,
 } from './storage-migration-copy.ts';
-import { upgradeLegacyCopy } from './storage-migration-legacy.ts';
+import { assertVersionZeroMigratable, upgradeLegacyCopy } from './storage-migration-legacy.ts';
 import { assertNoPendingMigration, migrationMarker } from './storage-migration-state.ts';
 import { rollbackDigest } from './storage-rollback-digest.ts';
 import { storageSchemaVersion } from './storage-schema.ts';
@@ -71,6 +71,7 @@ export function migrateStorage(dataDir: string, options: MigrationOptions = {}):
     const initialVersion = header(active).readUInt32BE(60);
     if (initialVersion >= storageSchemaVersion)
       throw new Error(`Database schema ${initialVersion} needs no supported migration`);
+    if (initialVersion === 0) assertVersionZeroMigratable(active);
     const initialBytes = [active, ...companions.map((suffix) => `${active}${suffix}`)].reduce(
       (bytes, path) => bytes + (existsSync(path) ? lstatSync(path).size : 0),
       0,

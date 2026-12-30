@@ -121,10 +121,42 @@ export function upgradeLegacyCopy(sourcePath: string, targetPath: string): void 
   }
 }
 
+/** Error for a user_version=0 database that is not a recognizable legacy EAV schema. */
+export function unsupportedLegacyVersionZeroError(): Error {
+  return new Error(
+    'Unrecognized version 0 database: empty or corrupt schema is not a supported legacy database',
+  );
+}
+
 /** Validate the structural and constraint layout of an unversioned (user_version=0) legacy DB. */
 export function validateLegacyVersionZero(db: DatabaseSync): void {
   validateLegacy(db);
   validateConstraints(db);
+}
+
+/**
+ * Classify a user_version=0 database as an empty schema or a genuine legacy EAV schema.
+ * Any non-empty schema with an unexpected shape is rejected as corrupt/unsupported.
+ */
+export function classifyVersionZeroSchema(db: DatabaseSync): 'empty' | 'legacy' {
+  const table = db
+    .prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1",
+    )
+    .get();
+  if (!table) return 'empty';
+  validateLegacyVersionZero(db);
+  return 'legacy';
+}
+
+/** Reject an empty or malformed user_version=0 database before a migration touches it. */
+export function assertVersionZeroMigratable(path: string): void {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (classifyVersionZeroSchema(db) === 'empty') throw unsupportedLegacyVersionZeroError();
+  } finally {
+    db.close();
+  }
 }
 
 function validateLegacy(db: DatabaseSync): void {
@@ -151,13 +183,13 @@ function validateLegacy(db: DatabaseSync): void {
     )
     .all();
   if (tables.map((row) => row.name).join(',') !== 'records,refs,units')
-    throw new Error('Unrecognized version 0 database');
+    throw unsupportedLegacyVersionZeroError();
   for (const [table, columns] of Object.entries(expected)) {
     const actual = db
       .prepare(`PRAGMA table_info(${table})`)
       .all()
       .map((row) => row.name);
-    if (actual.join(',') !== columns.join(',')) throw new Error('Unrecognized version 0 database');
+    if (actual.join(',') !== columns.join(',')) throw unsupportedLegacyVersionZeroError();
   }
 }
 

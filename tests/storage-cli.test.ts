@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,6 +17,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Storage } from '../src/storage.ts';
 import { migrateStorage, rollbackMigration } from '../src/storage-migration.ts';
+import { createLegacyDatabase } from './legacy-schema.ts';
 import { schema10Ddl } from './storage-migration-fixture.ts';
 
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
@@ -368,6 +370,71 @@ test('storage CLI migrate preview rejects current and unsupported schema version
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('storage CLI rejects an empty version 0 schema consistently without migration guidance', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-empty-schema-'));
+  const path = join(dir, 'loom.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec('CREATE TABLE scratch(value TEXT); DROP TABLE scratch;');
+  db.close();
+  try {
+    assert.equal(statSync(path).size, 8192);
+    const before = readFileSync(path);
+    for (const args of [
+      ['storage', 'compact'],
+      ['storage', 'compact', '--confirm'],
+      ['compact'],
+      ['compact', '--confirm'],
+      ['storage', 'migrate'],
+      ['storage', 'migrate', '--confirm'],
+    ]) {
+      const result = cliCommand(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.doesNotMatch(result.text, /Pass --confirm to apply/i, result.text);
+      assert.doesNotMatch(
+        result.text,
+        /explicit offline migration|migrate the database offline/i,
+        result.text,
+      );
+      assert.match(result.text, /empty or corrupt|not a supported legacy/i, result.text);
+      assert.deepEqual(
+        readFileSync(path),
+        before,
+        `${args.join(' ')} must not modify the database`,
+      );
+      assert.deepEqual(
+        readdirSync(dir).filter((name) => name !== '.loom-lock.sqlite'),
+        ['loom.sqlite'],
+        `${args.join(' ')} must not add files`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage CLI still migrates a genuine legacy version 0 EAV database', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-legacy-v0-'));
+  const path = join(dir, 'loom.sqlite');
+  const db = new DatabaseSync(path);
+  createLegacyDatabase(db);
+  db.close();
+  try {
+    const preview = command(dir, ['migrate']);
+    assert.equal(preview.status, 0, preview.text);
+    assert.match(preview.stdout, /Pass --confirm to apply/i, preview.text);
+    const migrated = command(dir, ['migrate', '--confirm']);
+    assert.equal(migrated.status, 0, migrated.text);
+    const check = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal(Number(check.prepare('PRAGMA user_version').get()?.user_version), 12);
+    } finally {
+      check.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
