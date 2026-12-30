@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { reconcileSessionRecords, sumSessionCosts } from '../src/cost-summary.ts';
+import type { Summary } from '../web/types.ts';
+import { loadWebAppSource, runWebApp } from './load-web-app.ts';
+
+async function loadCharts(): Promise<typeof import('../web/charts.ts')> {
+  const source = await loadWebAppSource(new URL('../web/charts.ts', import.meta.url));
+  const sandbox: Record<string, unknown> = {
+    AbortSignal,
+    AbortController,
+    URLSearchParams,
+    document: {
+      getElementById: () => ({}),
+      createElement: () => ({}),
+      createElementNS: () => ({}),
+      visibilityState: 'visible',
+    },
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+  };
+  runWebApp(`${source}\nglobalThis.__charts = __exports;`, sandbox);
+  return sandbox.__charts as typeof import('../web/charts.ts');
+}
+
+test('web chart collapses exact complete pi-offline/pi-history pairs in either order', async () => {
+  const charts = await loadCharts();
+  const base = {
+    sessionId: '[REDACTED]',
+    createdAt: '2026-11-14T00:00:10Z',
+    complete: true,
+    responseId: 'reply-1',
+    branchId: 'user',
+    model: 'deepseek-chat',
+    usage: { prompt_tokens: 135, cached_tokens: 30, completion_tokens: 20 },
+  };
+  const history: Summary[] = [
+    {
+      ...base,
+      id: 'history-1',
+      history: true,
+      historyParentId: 'user',
+      cost: { amount: 9 },
+    },
+  ];
+  for (const offlineCost of [5, 1]) {
+    const offline: Summary = {
+      ...base,
+      id: 'a-off',
+      source: 'pi-offline',
+      cost: { amount: offlineCost },
+    };
+    const imported: Summary = {
+      ...base,
+      id: 'z-imp',
+      source: 'pi-history',
+      cost: { amount: offlineCost === 5 ? 1 : 5 },
+    };
+    for (const actual of [
+      [offline, imported],
+      [imported, offline],
+    ]) {
+      for (const historyItems of [history, []]) {
+        const merged = charts.mergeCostRecords(actual, historyItems);
+        assert.equal(merged.length, 1);
+        const mergedRecord = merged[0];
+        assert.ok(mergedRecord);
+        assert.equal(mergedRecord.source, 'pi-offline');
+        assert.deepEqual(mergedRecord.cost, { amount: offlineCost });
+        const stats = charts.summaryCacheStats(mergedRecord);
+        assert.equal(stats.input, 135);
+        assert.equal(stats.output, 20);
+        assert.equal(stats.cached, 30);
+      }
+      const backend = reconcileSessionRecords(history, actual);
+      assert.equal(backend.length, 1);
+      assert.deepEqual(backend[0]?.cost, { amount: offlineCost });
+      assert.deepEqual(sumSessionCosts(history, actual), {
+        amount: offlineCost,
+        covered: 1,
+        count: 1,
+      });
+    }
+  }
+  assert.equal(
+    charts.mergeCostRecords(
+      [
+        { ...base, id: 'offline', source: 'pi-offline', cost: { amount: 1 } },
+        { ...base, id: 'incomplete', source: 'pi-history', complete: false, cost: { amount: 1 } },
+      ],
+      [],
+    ).length,
+    2,
+  );
+  assert.equal(
+    charts.mergeCostRecords(
+      [
+        { ...base, id: 'offline', source: 'pi-offline', cost: { amount: 1 } },
+        { ...base, id: 'branch', source: 'pi-history', branchId: 'other', cost: { amount: 1 } },
+      ],
+      [],
+    ).length,
+    2,
+  );
+});
+
+test('web chart preserves independent non-Pi complete replies and pi-history duplicates', async () => {
+  const charts = await loadCharts();
+  const proxy: Summary[] = [
+    {
+      id: 'proxy-1',
+      sessionId: '[REDACTED]',
+      createdAt: '2026-11-14T00:00:10Z',
+      complete: true,
+      responseId: 'chatcmpl-1',
+      branchId: null,
+      cost: { amount: 1 },
+    },
+    {
+      id: 'proxy-2',
+      sessionId: '[REDACTED]',
+      createdAt: '2026-11-14T00:00:11Z',
+      complete: true,
+      responseId: 'chatcmpl-1',
+      branchId: null,
+      cost: { amount: 1 },
+    },
+  ];
+  assert.equal(charts.mergeCostRecords(proxy, []).length, 2);
+  assert.equal(reconcileSessionRecords([], proxy).length, 2);
+  const twoHistory: Summary[] = [
+    {
+      id: 'h1',
+      sessionId: '[REDACTED]',
+      createdAt: '2026-11-14T00:00:10Z',
+      complete: true,
+      responseId: 'reply-1',
+      branchId: 'user',
+      source: 'pi-history',
+    },
+    {
+      id: 'h2',
+      sessionId: '[REDACTED]',
+      createdAt: '2026-11-14T00:00:11Z',
+      complete: true,
+      responseId: 'reply-1',
+      branchId: 'user',
+      source: 'pi-history',
+    },
+  ];
+  assert.equal(charts.mergeCostRecords(twoHistory, []).length, 2);
+  assert.equal(reconcileSessionRecords([], twoHistory).length, 2);
+});

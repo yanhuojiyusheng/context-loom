@@ -1,6 +1,7 @@
 import { officialPrice, splitQualifiedModel } from './cost.ts';
 
 export interface CostRecord {
+  source?: unknown;
   responseId?: unknown;
   responseModel?: unknown;
   branchId?: unknown;
@@ -103,8 +104,39 @@ function matches(history: CostRecord, actual: CostRecord): boolean {
     left.every((x, i) => x !== undefined && x === right[i])
   );
 }
+/**
+ * Keep the captured offline archive when one reply has exactly one complete
+ * pi-offline copy and one complete pi-history copy on the same branch.
+ * Other duplicate shapes stay untouched for the conservative matcher below.
+ */
+function dedupePiOfflineHistoryPairs(actual: CostRecord[]): CostRecord[] {
+  const groups = new Map<string, number[]>();
+  actual.forEach((record, index) => {
+    if (record.complete !== true) return;
+    if (typeof record.responseId !== 'string' || !record.responseId) return;
+    if (record.source !== 'pi-offline' && record.source !== 'pi-history') return;
+    const key = JSON.stringify([record.responseId, record.branchId ?? null]);
+    const group = groups.get(key);
+    if (group) group.push(index);
+    else groups.set(key, [index]);
+  });
+  const skipped = new Set<number>();
+  for (const group of groups.values()) {
+    const offline = group.filter((i) => actual[i]?.source === 'pi-offline');
+    const history = group.filter((i) => actual[i]?.source === 'pi-history');
+    const historyIndex = history[0];
+    if (offline.length === 1 && history.length === 1 && historyIndex !== undefined)
+      skipped.add(historyIndex);
+  }
+  return skipped.size ? actual.filter((_, i) => !skipped.has(i)) : actual;
+}
+
 /** Count a reply once only when both sides have exactly one matching candidate. */
 export function reconcileSessionRecords(history: CostRecord[], actual: CostRecord[]): CostRecord[] {
+  return reconcileUniqueSessionRecords(history, dedupePiOfflineHistoryPairs(actual));
+}
+
+function reconcileUniqueSessionRecords(history: CostRecord[], actual: CostRecord[]): CostRecord[] {
   const key = (item: CostRecord, isHistory: boolean) => {
     const branch = isHistory ? item.historyParentId : item.branchId;
     const parts = tokens(item.usage);

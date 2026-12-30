@@ -1574,7 +1574,38 @@ export function renderOverview(
   section.append(grid, overviewNote);
 }
 
+/**
+ * Keep the captured offline archive when one reply has exactly one complete
+ * pi-offline copy and one complete pi-history copy on the same branch.
+ * Other duplicate shapes stay untouched for the conservative matcher below.
+ */
+function dedupePiOfflineHistoryPairs(actual: Summary[]): Summary[] {
+  const groups = new Map<string, number[]>();
+  actual.forEach((record, index) => {
+    if (record.complete !== true) return;
+    if (typeof record.responseId !== 'string' || !record.responseId) return;
+    if (record.source !== 'pi-offline' && record.source !== 'pi-history') return;
+    const key = JSON.stringify([record.responseId, record.branchId ?? null]);
+    const group = groups.get(key);
+    if (group) group.push(index);
+    else groups.set(key, [index]);
+  });
+  const skipped = new Set<number>();
+  for (const group of groups.values()) {
+    const offline = group.filter((i) => actual[i]?.source === 'pi-offline');
+    const history = group.filter((i) => actual[i]?.source === 'pi-history');
+    const historyIndex = history[0];
+    if (offline.length === 1 && history.length === 1 && historyIndex !== undefined)
+      skipped.add(historyIndex);
+  }
+  return skipped.size ? actual.filter((_, i) => !skipped.has(i)) : actual;
+}
+
 export function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[] {
+  return mergeUniqueCostRecords(dedupePiOfflineHistoryPairs(actual), historyItems);
+}
+
+function mergeUniqueCostRecords(actual: Summary[], historyItems: Summary[]): Summary[] {
   const matching = (item: Summary, record: Summary) => {
     if (item.responseId && record.responseId) return item.responseId === record.responseId;
     if (!item.historyParentId || item.historyParentId !== record.branchId || !record.complete)

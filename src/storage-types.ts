@@ -6,12 +6,12 @@ import type { modelUsageByDay, sumSessionCosts, sumUsage } from './cost-summary.
 import type { IntegritySegment, PiScanStamp } from './pi-integrity.ts';
 
 export const piCostViewVersion = `${costCacheVersion}:model-usage-v2`;
-export const sessionTotalsVersion = `${piCostViewVersion}:model-v3`;
+export const sessionTotalsVersion = `${piCostViewVersion}:model-v4`;
 export function getPiCostViewVersion(): string {
   return `${effectiveCostCacheVersion()}:model-usage-v2`;
 }
 export function getSessionTotalsVersion(): string {
-  return `${getPiCostViewVersion()}:model-v3`;
+  return `${getPiCostViewVersion()}:model-v4`;
 }
 /** Sessions read per lazy capture query while computing overview totals. */
 export const costCaptureBatch = 32;

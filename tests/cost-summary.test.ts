@@ -330,3 +330,112 @@ test('history cost snapshot keeps the model its amount was priced with', () => {
   assert.deepEqual(records[0]?.cost, { amount: 3 });
   assert.equal(records[0]?.model, 'deepseek-flash');
 });
+
+test('exact complete pi-offline/pi-history pair merges once and keeps the offline archive', () => {
+  const base = {
+    responseId: 'reply-1',
+    branchId: 'user',
+    complete: true,
+    usage: { prompt_tokens: 135, cached_tokens: 30, completion_tokens: 20 },
+  };
+  const history = [
+    {
+      ...base,
+      history: true,
+      historyParentId: 'user',
+      cost: { amount: 9 },
+    },
+  ];
+  for (const offlineCost of [5, 1]) {
+    const offline = { ...base, source: 'pi-offline', cost: { amount: offlineCost } };
+    const imported = {
+      ...base,
+      source: 'pi-history',
+      cost: { amount: offlineCost === 5 ? 1 : 5 },
+    };
+    for (const actual of [
+      [offline, imported],
+      [imported, offline],
+    ]) {
+      const records = reconcileSessionRecords(history, actual);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]?.source, 'pi-offline');
+      assert.deepEqual(records[0]?.cost, { amount: offlineCost });
+      assert.deepEqual(sumSessionCosts(history, actual), {
+        amount: offlineCost,
+        covered: 1,
+        count: 1,
+      });
+      const withoutHistory = reconcileSessionRecords([], actual);
+      assert.equal(withoutHistory.length, 1);
+      assert.equal(withoutHistory[0]?.source, 'pi-offline');
+      assert.deepEqual(sumSessionCosts([], actual), {
+        amount: offlineCost,
+        covered: 1,
+        count: 1,
+      });
+    }
+  }
+});
+
+test('pi pair dedupe leaves incomplete copies and different branches or requests distinct', () => {
+  const base = {
+    responseId: 'reply-1',
+    branchId: 'user',
+    complete: true,
+    source: 'pi-history',
+    usage: { prompt_tokens: 135, cached_tokens: 30, completion_tokens: 20 },
+    cost: { amount: 1 },
+  };
+  const offline = { ...base, source: 'pi-offline', cost: { amount: 2 } };
+  assert.equal(reconcileSessionRecords([], [offline, { ...base, complete: false }]).length, 2);
+  assert.equal(
+    reconcileSessionRecords([], [offline, { ...base, branchId: 'other-branch' }]).length,
+    2,
+  );
+  assert.equal(
+    reconcileSessionRecords([], [offline, { ...base, responseId: 'reply-2' }]).length,
+    2,
+  );
+});
+
+test('reconcile preserves independent non-Pi complete replies with the same response id', () => {
+  const actual = [
+    {
+      responseId: 'chatcmpl-1',
+      branchId: null,
+      complete: true,
+      source: 'proxy',
+      provider: 'openai',
+      cost: { amount: 1 },
+    },
+    {
+      responseId: 'chatcmpl-1',
+      branchId: null,
+      complete: true,
+      source: 'proxy',
+      provider: 'openrouter',
+      cost: { amount: 1 },
+    },
+  ];
+  const records = reconcileSessionRecords([], actual);
+  assert.equal(records.length, 2);
+  assert.deepEqual(sumSessionCosts([], actual), { amount: 2, covered: 2, count: 2 });
+  const twoHistory = [
+    {
+      responseId: 'reply-1',
+      branchId: 'user',
+      complete: true,
+      source: 'pi-history',
+      cost: { amount: 1 },
+    },
+    {
+      responseId: 'reply-1',
+      branchId: 'user',
+      complete: true,
+      source: 'pi-history',
+      cost: { amount: 2 },
+    },
+  ];
+  assert.equal(reconcileSessionRecords([], twoHistory).length, 2);
+});
