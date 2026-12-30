@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -165,6 +173,66 @@ test('storage CLI reports an interrupted migration before missing database check
       assert.match(result.text, /Incomplete storage migration.*storage recover/i, result.text);
       assert.doesNotMatch(result.text, /No record database/i, result.text);
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage CLI rollback preview and confirm reject missing or damaged receipts clearly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-storage-cli-rollback-'));
+  const database = join(dir, 'loom.sqlite');
+  const receiptPath = join(dir, '.loom-migration-last.json');
+  const id = '04d05449-8dab-4e83-9b70-6f5bf6b9ecb9';
+  const backupName = `loom.sqlite.rollback-${id}`;
+  const backupPath = join(dir, backupName);
+  const identity = { dev: 1, ino: 1, size: 0, hash: 'a'.repeat(64) };
+  const receipt = {
+    format: 1,
+    operation: 'migrate',
+    active: 'loom.sqlite',
+    backup: backupName,
+    candidate: `loom.sqlite.migrate-${id}`,
+    old: identity,
+    next: identity,
+    contentHash: 'a'.repeat(64),
+  };
+  const db = new DatabaseSync(database);
+  db.exec(schema10Ddl);
+  db.close();
+  try {
+    for (const args of [['rollback'], ['rollback', '--confirm']]) {
+      const result = command(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, /No migration receipt/i, result.text);
+      assert.ok(result.text.includes(receiptPath), result.text);
+      assert.doesNotMatch(result.text, /ENOENT|Pass --confirm/i, result.text);
+    }
+    writeFileSync(receiptPath, '{damaged');
+    for (const args of [['rollback'], ['rollback', '--confirm']]) {
+      const result = command(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, /Invalid migration marker/i, result.text);
+      assert.doesNotMatch(result.text, /ENOENT|Pass --confirm|Unexpected token/i, result.text);
+    }
+    writeFileSync(receiptPath, JSON.stringify(receipt));
+    for (const args of [['rollback'], ['rollback', '--confirm']]) {
+      const result = command(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, /Rollback backup is missing/i, result.text);
+      assert.ok(result.text.includes(backupPath), result.text);
+      assert.doesNotMatch(result.text, /ENOENT|Pass --confirm/i, result.text);
+    }
+    mkdirSync(backupPath);
+    for (const args of [['rollback'], ['rollback', '--confirm']]) {
+      const result = command(dir, args);
+      assert.notEqual(result.status, 0, `${args.join(' ')}: ${result.text}`);
+      assert.match(result.text, /regular file/i, result.text);
+      assert.doesNotMatch(result.text, /ENOENT|Pass --confirm/i, result.text);
+    }
+    rmSync(backupPath, { recursive: true, force: true });
+    const recovered = command(dir, ['recover']);
+    assert.equal(recovered.status, 0, recovered.text);
+    assert.match(recovered.text, /recovery complete/i, recovered.text);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

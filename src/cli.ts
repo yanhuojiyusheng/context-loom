@@ -27,7 +27,12 @@ import {
 } from './service.ts';
 import { Storage, verifyBackup } from './storage.ts';
 import { compactStorage, previewCompactStorage } from './storage-compact.ts';
-import { migrateStorage, recoverMigration, rollbackMigration } from './storage-migration.ts';
+import {
+  migrateStorage,
+  preflightRollback,
+  recoverMigration,
+  rollbackMigration,
+} from './storage-migration.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
 import {
   deleteBackup,
@@ -270,6 +275,7 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
     if (action === 'recover' && confirm) throw new Error('Usage: loom storage recover');
     if (action !== 'recover' && !confirm) {
       requireRecordDatabase(options.dataDir);
+      if (action === 'rollback') preflightRollback(options.dataDir);
       const report = storageReport(options.dataDir);
       console.log(
         `Preview: ${action} ${join(options.dataDir, 'loom.sqlite')}. Service must be stopped. Pass --confirm to apply.`,

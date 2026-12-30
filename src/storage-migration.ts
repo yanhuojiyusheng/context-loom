@@ -159,16 +159,39 @@ export function recoverMigration(dataDir: string): void {
   }
 }
 
+/**
+ * Lightweight read-only checks shared by the CLI preview and the locked rollback path.
+ * Deliberately avoids hashing the whole database; full content checks stay inside the lock.
+ */
+export function preflightRollback(dataDir: string): void {
+  inspectRollback(resolve(dataDir));
+}
+
+function inspectRollback(dir: string): { last: Switch; backup: string } {
+  const active = join(dir, 'loom.sqlite');
+  assertNoPendingMigration(active);
+  const receipt = join(dir, receiptName);
+  if (!lstatSync(receipt, { throwIfNoEntry: false }))
+    throw new Error(
+      `No migration receipt at ${receipt}; nothing to roll back (run "loom storage migrate" first)`,
+    );
+  const last = readSwitch(receipt);
+  if (last.operation !== 'migrate') throw new Error('No migration is available for rollback');
+  const backup = join(dir, last.backup);
+  if (!lstatSync(backup, { throwIfNoEntry: false }))
+    throw new Error(`Rollback backup is missing: ${backup}; restore it before rolling back`);
+  regularFile(backup);
+  noCompanions(backup);
+  regularFile(active);
+  return { last, backup };
+}
+
 export function rollbackMigration(dataDir: string, options: MigrationOptions = {}): void {
   const dir = resolve(dataDir);
   const active = join(dir, 'loom.sqlite');
   const release = lockDataDirectory(dir);
   try {
-    assertNoPendingMigration(active);
-    const last = readSwitch(join(dir, receiptName));
-    if (last.operation !== 'migrate') throw new Error('No migration is available for rollback');
-    const backup = join(dir, last.backup);
-    noCompanions(backup);
+    const { last, backup } = inspectRollback(dir);
     if (!matches(backup, last.old)) throw new Error('Rollback backup changed; refusing rollback');
     regularFile(active);
     // The main file alone cannot prove which pages SQLite would recover from a journal.
@@ -416,7 +439,13 @@ function matches(path: string, expected: Identity): boolean {
 }
 function readSwitch(path: string): Switch {
   regularFile(path);
-  const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  const text = readFileSync(path, 'utf8');
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(`Invalid migration marker: ${path}`);
+  }
   const state = value as Switch;
   const name = /^loom\.sqlite\.(?:migrate|rollback|pre-rollback)-[a-f0-9-]{36}$/;
   const validCount = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 0;
