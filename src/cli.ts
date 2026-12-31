@@ -141,6 +141,7 @@ async function withOfflineDatabase<T>(
 ): Promise<T> {
   const running = await findServiceForOffline(options.baseUrl);
   if (running) throw new Error(`Service is running (pid ${running.pid}); run "loom stop" first.`);
+  requireDataDirectory(options.dataDir);
   const database = join(options.dataDir, 'loom.sqlite');
   assertNoPendingMigration(database);
   if (!existsSync(database)) throw new Error(`No record database at ${database}`);
@@ -160,6 +161,13 @@ function requireRecordDatabase(dataDir: string): void {
 }
 
 function assertMigratePreviewSchema(database: string): void {
+  let fileStat: Stats;
+  try {
+    fileStat = statSync(database);
+  } catch {
+    throw new Error(`No record database at ${database}`);
+  }
+  if (!fileStat.isFile()) throw new Error(`Not a SQLite database: ${database}`);
   const bytes = Buffer.alloc(100);
   const fd = openSync(database, 'r');
   try {
@@ -175,7 +183,7 @@ function assertMigratePreviewSchema(database: string): void {
   if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
   if (version === storageSchemaVersion)
     throw new Error(`Database schema ${version} is already up to date; no migration needed`);
-  if (version === 0) assertVersionZeroMigratable(database);
+  if (version === 0) assertVersionZeroMigratable(database, storageSchemaVersion);
 }
 
 function withOfflineStorage<T>(options: ServiceOptions, run: (storage: Storage) => T): Promise<T> {

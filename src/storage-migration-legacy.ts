@@ -150,9 +150,23 @@ export function classifyVersionZeroSchema(db: DatabaseSync): 'empty' | 'legacy' 
 }
 
 /** Reject an empty or malformed user_version=0 database before a migration touches it. */
-export function assertVersionZeroMigratable(path: string): void {
+export function assertVersionZeroMigratable(path: string, currentSchemaVersion?: number): void {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
+    // A WAL-mode database can have header user_version=0 on page 1 while its uncheckpointed WAL
+    // already holds a higher user_version; check SQLite's live view before classifying as v0.
+    const liveVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+    if (liveVersion > 0) {
+      if (currentSchemaVersion !== undefined) {
+        if (liveVersion > currentSchemaVersion)
+          throw new Error(`Unsupported database version ${liveVersion}`);
+        if (liveVersion === currentSchemaVersion)
+          throw new Error(
+            `Database schema ${liveVersion} is already up to date; no migration needed`,
+          );
+      }
+      return;
+    }
     if (classifyVersionZeroSchema(db) === 'empty') throw unsupportedLegacyVersionZeroError();
   } finally {
     db.close();

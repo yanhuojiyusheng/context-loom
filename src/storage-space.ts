@@ -13,8 +13,10 @@ export function requireDataDirectory(dataDir: string): void {
   try {
     stat = statSync(root);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    throw new Error(`Data directory does not exist: ${root}`);
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') throw new Error(`Data directory does not exist: ${root}`);
+    if (code === 'ENOTDIR') throw new Error(`Data directory is not a directory: ${root}`);
+    throw error;
   }
   if (!stat.isDirectory()) throw new Error(`Data directory is not a directory: ${root}`);
 }

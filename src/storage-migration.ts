@@ -71,7 +71,7 @@ export function migrateStorage(dataDir: string, options: MigrationOptions = {}):
     const initialVersion = header(active).readUInt32BE(60);
     if (initialVersion >= storageSchemaVersion)
       throw new Error(`Database schema ${initialVersion} needs no supported migration`);
-    if (initialVersion === 0) assertVersionZeroMigratable(active);
+    if (initialVersion === 0 && !existsSync(`${active}-wal`)) assertVersionZeroMigratable(active);
     const initialBytes = [active, ...companions.map((suffix) => `${active}${suffix}`)].reduce(
       (bytes, path) => bytes + (existsSync(path) ? lstatSync(path).size : 0),
       0,
@@ -86,6 +86,7 @@ export function migrateStorage(dataDir: string, options: MigrationOptions = {}):
     const version = header(active).readUInt32BE(60);
     if (version >= storageSchemaVersion)
       throw new Error(`Database schema ${version} needs no supported migration`);
+    if (version === 0) assertVersionZeroMigratable(active);
     const beforeBytes = lstatSync(active).size;
     let source = active;
     if (version < 10) {
