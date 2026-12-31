@@ -1,10 +1,21 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   AgentToggleError,
   detectAntigravityIntegration,
   detectCodexIntegration,
+  detectOpenClawIntegration,
+  detectPiIntegration,
   toggleAgentIntegration,
 } from './agent-integrations.ts';
 import {
@@ -12,6 +23,7 @@ import {
   installManagedCodexIntegration,
   uninstallManagedCodexIntegration,
 } from './codex-config.ts';
+import { uninstallPi } from './install.ts';
 import { projectRoot } from './runtime-paths.ts';
 
 export const CROSS_ENV_AGENT_IDS = ['codex', 'antigravity', 'pi', 'dsh', 'openclaw'] as const;
@@ -76,6 +88,7 @@ export interface CrossEnvDetectionOptions {
   procVersion?: string;
   mntRoot?: string;
   wslUncRoot?: string;
+  projectRootDir?: string;
   extraRoots?: Partial<Record<CrossEnvAgentId, string[]>>;
   runCommand?: CrossEnvCommandRunner;
 }
@@ -171,6 +184,62 @@ export function windowsPathToWsl(winPath: string, mntRoot = '/mnt'): string | nu
   const rest = (match[2] ?? '').replace(/\\/gu, '/').replace(/^\/+/u, '').replace(/\/+$/u, '');
   const base = `${mntRoot.replace(/\/+$/u, '')}/${drive}`;
   return rest ? `${base}/${rest}` : base;
+}
+
+export function wslPathToWindowsPath(
+  posixPath: string,
+  distro?: string,
+  mntRoot = '/mnt',
+): string | null {
+  const trimmed = posixPath.trim();
+  if (!trimmed.startsWith('/')) return null;
+  const normalizedMnt = mntRoot.replace(/\/+$/u, '');
+  const mntPrefix = `${normalizedMnt}/`;
+  if (trimmed.startsWith(mntPrefix)) {
+    const afterMnt = trimmed.slice(mntPrefix.length);
+    const mntMatch = /^([a-zA-Z])(?:\/(.*))?$/u.exec(afterMnt);
+    if (mntMatch?.[1]) {
+      const drive = mntMatch[1].toUpperCase();
+      const rest = (mntMatch[2] ?? '').replace(/\/+$/u, '').replace(/\//gu, '\\');
+      return rest ? `${drive}:\\${rest}` : `${drive}:\\`;
+    }
+  }
+  const cleanDistro = distro?.trim();
+  if (!cleanDistro) return null;
+  const rel = trimmed.replace(/^\/+/u, '').replace(/\/+$/u, '').replace(/\//gu, '\\');
+  return rel ? `\\\\wsl.localhost\\${cleanDistro}\\${rel}` : `\\\\wsl.localhost\\${cleanDistro}`;
+}
+
+export function wslPathToWindowsFileUrl(
+  posixPath: string,
+  distro?: string,
+  mntRoot = '/mnt',
+): string | null {
+  const trimmed = posixPath.trim();
+  if (!trimmed.startsWith('/')) return null;
+  const encodeSegments = (raw: string) =>
+    raw
+      .split('/')
+      .filter((seg) => seg.length > 0)
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+  const normalizedMnt = mntRoot.replace(/\/+$/u, '');
+  const mntPrefix = `${normalizedMnt}/`;
+  if (trimmed.startsWith(mntPrefix)) {
+    const afterMnt = trimmed.slice(mntPrefix.length);
+    const mntMatch = /^([a-zA-Z])(?:\/(.*))?$/u.exec(afterMnt);
+    if (mntMatch?.[1]) {
+      const drive = mntMatch[1].toUpperCase();
+      const encoded = encodeSegments(mntMatch[2] ?? '');
+      return encoded ? `file:///${drive}:/${encoded}` : `file:///${drive}:/`;
+    }
+  }
+  const cleanDistro = distro?.trim();
+  if (!cleanDistro) return null;
+  const encoded = encodeSegments(trimmed);
+  return encoded
+    ? `file://wsl.localhost/${encodeURIComponent(cleanDistro)}/${encoded}`
+    : `file://wsl.localhost/${encodeURIComponent(cleanDistro)}/`;
 }
 
 function isDirectory(dirPath: string): boolean {
@@ -512,37 +581,356 @@ function detectPeerAntigravity(
   };
 }
 
-function detectPeerHistoryOnlyAgent(
-  peer: PeerEnvironment,
-  agent: 'pi' | 'dsh' | 'openclaw',
-  extraRoots: string[] | undefined,
-): PeerAgentStatus {
-  let name: string;
-  let configDir: string;
-  let sessionRoot: string;
+const MANAGED_PI_SHIM_MARKER = '// Managed by Context Loom';
+const MANAGED_OPENCLAW_STATE_FILE = '.context-loom-managed.json';
+const OPENCLAW_PLUGIN_ID = 'context-loom';
 
-  if (agent === 'pi') {
-    name = 'Pi';
-    configDir = join(peer.homeDir, '.pi', 'agent');
-    sessionRoot = join(configDir, 'sessions');
-  } else if (agent === 'dsh') {
-    name = 'DeepSeek Harness (DSH)';
-    configDir = join(peer.homeDir, '.dsh');
-    sessionRoot = join(configDir, 'sessions');
-  } else {
-    name = 'OpenClaw';
-    configDir = join(peer.homeDir, '.openclaw');
-    sessionRoot = configDir;
+function resolveWindowsPiEntryPath(projectRootDir: string): string {
+  const compiled = join(resolve(projectRootDir), 'dist', 'extensions', 'pi.js');
+  if (existsSync(compiled)) return compiled;
+  return join(resolve(projectRootDir), 'extensions', 'pi.js');
+}
+
+function normalizeCrossPlatformPathKey(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(/[\\/]+$/u, '')
+    .toLowerCase();
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function installWindowsPiShim(agentDir: string, targetFileUrl: string): void {
+  const target = join(resolve(agentDir), 'extensions', 'context-loom.ts');
+  const content = `${MANAGED_PI_SHIM_MARKER}\nexport { default } from ${JSON.stringify(targetFileUrl)};\n`;
+  mkdirSync(dirname(target), { recursive: true });
+  const existingStat = lstatSync(target, { throwIfNoEntry: false });
+  if (existingStat) {
+    if (!existingStat.isFile()) {
+      throw new AgentToggleError(`Refusing to overwrite non-file Pi extension at ${target}`, 409);
+    }
+    const existing = readFileSync(target, 'utf8');
+    if (existing.split(/\r?\n/u, 1)[0] !== MANAGED_PI_SHIM_MARKER) {
+      throw new AgentToggleError(
+        `Refusing to overwrite unmanaged Pi extension at ${target}; edit or remove it manually.`,
+        409,
+      );
+    }
+    if (existing === content) return;
+  }
+  writeFileSync(target, content, 'utf8');
+}
+
+interface ManagedWindowsOpenClawState {
+  managedPath: string;
+  hadEntryBefore: boolean;
+  addedLoadPath: boolean;
+  updatedAt: string;
+}
+
+function readWindowsOpenClawManagedState(stateDir: string): ManagedWindowsOpenClawState | null {
+  const statePath = join(resolve(stateDir), MANAGED_OPENCLAW_STATE_FILE);
+  if (!existsSync(statePath)) return null;
+  try {
+    const parsed = JSON.parse(
+      readFileSync(statePath, 'utf8'),
+    ) as Partial<ManagedWindowsOpenClawState>;
+    if (typeof parsed.managedPath !== 'string' || !parsed.managedPath.trim()) return null;
+    return {
+      managedPath: parsed.managedPath,
+      hadEntryBefore: parsed.hadEntryBefore === true,
+      addedLoadPath: parsed.addedLoadPath === true,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function installWindowsOpenClawIntegration(opts: {
+  stateDir: string;
+  winPluginPath: string;
+  loomBaseUrl: string;
+}): void {
+  const configPath = join(resolve(opts.stateDir), 'openclaw.json');
+  mkdirSync(resolve(opts.stateDir), { recursive: true });
+
+  let rootObj: Record<string, unknown> = {};
+  if (existsSync(configPath)) {
+    const raw = readFileSync(configPath, 'utf8').trim();
+    if (raw) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new AgentToggleError(
+          `Refusing to rewrite ${configPath} because it uses comments or JSON5 syntax. Add "${opts.winPluginPath}" to plugins.load.paths and enable plugins.entries["context-loom"] manually.`,
+          409,
+        );
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new AgentToggleError(`Invalid OpenClaw config object in ${configPath}`, 409);
+      }
+      rootObj = parsed as Record<string, unknown>;
+    }
   }
 
+  const plugins = { ...(asPlainObject(rootObj.plugins) ?? {}) };
+  const load = { ...(asPlainObject(plugins.load) ?? {}) };
+  const existingPaths = Array.isArray(load.paths)
+    ? load.paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    : [];
+  const targetKey = normalizeCrossPlatformPathKey(opts.winPluginPath);
+  const alreadyHasPath = existingPaths.some(
+    (entry) => normalizeCrossPlatformPathKey(entry) === targetKey,
+  );
+  const nextPaths = alreadyHasPath ? existingPaths : [...existingPaths, opts.winPluginPath];
+
+  const entries = { ...(asPlainObject(plugins.entries) ?? {}) };
+  const prevEntry = asPlainObject(entries[OPENCLAW_PLUGIN_ID]);
+  const prevHooks = asPlainObject(prevEntry?.hooks) ?? {};
+  const prevConfig = asPlainObject(prevEntry?.config) ?? {};
+
+  entries[OPENCLAW_PLUGIN_ID] = {
+    ...(prevEntry ?? {}),
+    enabled: true,
+    hooks: {
+      ...prevHooks,
+      allowConversationAccess: true,
+      allowModelRequest: true,
+    },
+    config: {
+      ...prevConfig,
+      enabled: true,
+      baseUrl: opts.loomBaseUrl,
+      autoStart: false,
+    },
+  };
+
+  load.paths = nextPaths;
+  plugins.load = load;
+  plugins.entries = entries;
+  rootObj.plugins = plugins;
+
+  writeFileSync(configPath, `${JSON.stringify(rootObj, null, 2)}\n`, 'utf8');
+  const existingState = readWindowsOpenClawManagedState(opts.stateDir);
+  const state: ManagedWindowsOpenClawState = {
+    managedPath: opts.winPluginPath,
+    hadEntryBefore: existingState ? existingState.hadEntryBefore : prevEntry !== undefined,
+    addedLoadPath: existingState ? existingState.addedLoadPath : !alreadyHasPath,
+    updatedAt: new Date().toISOString(),
+  };
+  writeFileSync(
+    join(resolve(opts.stateDir), MANAGED_OPENCLAW_STATE_FILE),
+    `${JSON.stringify(state, null, 2)}\n`,
+    'utf8',
+  );
+}
+
+function uninstallWindowsOpenClawIntegration(stateDir: string): void {
+  const managedState = readWindowsOpenClawManagedState(stateDir);
+  const configPath = join(resolve(stateDir), 'openclaw.json');
+  if (existsSync(configPath)) {
+    const raw = readFileSync(configPath, 'utf8').trim();
+    if (raw) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new AgentToggleError(
+          `Refusing to rewrite ${configPath} because it uses comments or JSON5 syntax; remove context-loom manually.`,
+          409,
+        );
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rootObj = parsed as Record<string, unknown>;
+        const plugins = asPlainObject(rootObj.plugins);
+        if (plugins) {
+          const load = asPlainObject(plugins.load);
+          if (load && Array.isArray(load.paths) && managedState?.managedPath) {
+            const targetKey = normalizeCrossPlatformPathKey(managedState.managedPath);
+            const filtered = load.paths.filter(
+              (p) => typeof p !== 'string' || normalizeCrossPlatformPathKey(p) !== targetKey,
+            );
+            if (filtered.length > 0) {
+              load.paths = filtered;
+            } else {
+              delete load.paths;
+            }
+            if (Object.keys(load).length === 0) delete plugins.load;
+          }
+          const entries = asPlainObject(plugins.entries);
+          if (entries && Object.hasOwn(entries, OPENCLAW_PLUGIN_ID)) {
+            if (managedState?.hadEntryBefore) {
+              const prev = asPlainObject(entries[OPENCLAW_PLUGIN_ID]) ?? {};
+              entries[OPENCLAW_PLUGIN_ID] = { ...prev, enabled: false };
+            } else {
+              delete entries[OPENCLAW_PLUGIN_ID];
+            }
+            if (Object.keys(entries).length === 0) delete plugins.entries;
+          }
+          if (Object.keys(plugins).length === 0) delete rootObj.plugins;
+        }
+        writeFileSync(configPath, `${JSON.stringify(rootObj, null, 2)}\n`, 'utf8');
+      }
+    }
+  }
+  const statePath = join(resolve(stateDir), MANAGED_OPENCLAW_STATE_FILE);
+  if (existsSync(statePath)) unlinkSync(statePath);
+}
+
+function detectPeerPi(
+  peer: PeerEnvironment,
+  hostKind: HostEnvironmentKind,
+  hostDistro: string | undefined,
+  extraRoots: string[] | undefined,
+  projectRootDir: string,
+  mntRoot: string,
+): PeerAgentStatus {
+  const configDir = join(peer.homeDir, '.pi', 'agent');
+  const sessionRoot = join(configDir, 'sessions');
+  const pi = detectPiIntegration({
+    piAgentDir: configDir,
+    env: {},
+    platform: peer.kind === 'windows' ? 'win32' : 'linux',
+  });
+  const installed = pi.installed || existsSync(sessionRoot);
+  const existingSessionRoots = existsSync(sessionRoot) ? [sessionRoot] : [];
+  const sessionRoots = [sessionRoot];
+  const historySyncEnabled = hasAnyRootEnabled(sessionRoots, extraRoots);
+  const wslToWindows = hostKind === 'wsl' && peer.kind === 'windows';
+
+  let liveConnectionKind: PeerAgentLiveKind = 'none';
+  if (pi.connected) {
+    liveConnectionKind = pi.connectionKind === 'managed-shim' ? 'managed' : 'unmanaged';
+  }
+
+  let canLiveConnect = false;
+  let liveNote: string | undefined;
+  if (wslToWindows) {
+    const targetUrl = wslPathToWindowsFileUrl(
+      resolveWindowsPiEntryPath(projectRootDir),
+      hostDistro,
+      mntRoot,
+    );
+    if (!installed) {
+      canLiveConnect = false;
+    } else if (liveConnectionKind === 'unmanaged') {
+      canLiveConnect = false;
+      liveNote =
+        'Windows Pi already has an unmanaged extension or Pi package install; edit or remove it directly.';
+    } else if (!targetUrl) {
+      canLiveConnect = false;
+      liveNote =
+        'WSL_DISTRO_NAME is unavailable; cannot build a \\\\wsl.localhost extension path for Windows Pi.';
+    } else {
+      canLiveConnect = true;
+      liveNote = pi.connected
+        ? 'Connected via Windows .pi/agent/extensions/context-loom.ts (loads over \\\\wsl.localhost and routes to 127.0.0.1).'
+        : 'Installs a managed extension shim into Windows .pi/agent/extensions/context-loom.ts routing to WSL Context Loom over 127.0.0.1.';
+    }
+  } else if (hostKind === 'windows' && peer.kind === 'wsl' && installed) {
+    liveNote =
+      'Windows -> WSL live capture requires WSL networkingMode=mirrored; use History Sync for zero-config inspection.';
+  }
+
+  return {
+    id: 'pi',
+    name: 'Pi',
+    installed,
+    configDir,
+    sessionRoots,
+    existingSessionRoots,
+    canHistorySync: installed,
+    historySyncEnabled,
+    canLiveConnect,
+    liveConnected: pi.connected,
+    liveConnectionKind,
+    ...(liveNote ? { liveNote } : {}),
+  };
+}
+
+function detectPeerOpenClaw(
+  peer: PeerEnvironment,
+  hostKind: HostEnvironmentKind,
+  hostDistro: string | undefined,
+  extraRoots: string[] | undefined,
+  projectRootDir: string,
+  mntRoot: string,
+): PeerAgentStatus {
+  const configDir = join(peer.homeDir, '.openclaw');
+  const openclaw = detectOpenClawIntegration({
+    openclawStateDir: configDir,
+    env: {},
+    platform: peer.kind === 'windows' ? 'win32' : 'linux',
+  });
+  const installed = openclaw.installed;
+  const existingSessionRoots = existsSync(configDir) ? [configDir] : [];
+  const sessionRoots = [configDir];
+  const historySyncEnabled = hasAnyRootEnabled(sessionRoots, extraRoots);
+  const wslToWindows = hostKind === 'wsl' && peer.kind === 'windows';
+
+  let liveConnectionKind: PeerAgentLiveKind = 'none';
+  if (openclaw.connected) {
+    liveConnectionKind = openclaw.connectionKind === 'managed-shim' ? 'managed' : 'unmanaged';
+  }
+
+  let canLiveConnect = false;
+  let liveNote: string | undefined;
+  if (wslToWindows) {
+    const winPluginPath = wslPathToWindowsPath(resolve(projectRootDir), hostDistro, mntRoot);
+    if (!installed) {
+      canLiveConnect = false;
+    } else if (liveConnectionKind === 'unmanaged') {
+      canLiveConnect = false;
+      liveNote =
+        'Context Loom is installed via Windows OpenClaw plugin management; uninstall it from Windows OpenClaw directly.';
+    } else if (!winPluginPath) {
+      canLiveConnect = false;
+      liveNote =
+        'WSL_DISTRO_NAME is unavailable; cannot build a \\\\wsl.localhost plugin path for Windows OpenClaw.';
+    } else {
+      canLiveConnect = true;
+      liveNote = openclaw.connected
+        ? 'Connected via Windows .openclaw/openclaw.json (autoStart disabled, routed to WSL Loom over 127.0.0.1).'
+        : 'Updates Windows .openclaw/openclaw.json with plugins.load.paths (\\\\wsl.localhost) and routes live capture to WSL Loom over 127.0.0.1.';
+    }
+  } else if (hostKind === 'windows' && peer.kind === 'wsl' && installed) {
+    liveNote =
+      'Windows -> WSL live capture requires WSL networkingMode=mirrored; use History Sync for zero-config inspection.';
+  }
+
+  return {
+    id: 'openclaw',
+    name: 'OpenClaw',
+    installed,
+    configDir,
+    sessionRoots,
+    existingSessionRoots,
+    canHistorySync: installed,
+    historySyncEnabled,
+    canLiveConnect,
+    liveConnected: openclaw.connected,
+    liveConnectionKind,
+    ...(liveNote ? { liveNote } : {}),
+  };
+}
+
+function detectPeerDsh(peer: PeerEnvironment, extraRoots: string[] | undefined): PeerAgentStatus {
+  const configDir = join(peer.homeDir, '.dsh');
+  const sessionRoot = join(configDir, 'sessions');
   const installed = existsSync(configDir) || existsSync(sessionRoot);
   const existingSessionRoots = existsSync(sessionRoot) ? [sessionRoot] : [];
   const sessionRoots = [sessionRoot];
   const historySyncEnabled = hasAnyRootEnabled(sessionRoots, extraRoots);
 
   return {
-    id: agent,
-    name,
+    id: 'dsh',
+    name: 'DeepSeek Harness (DSH)',
     installed,
     configDir,
     sessionRoots,
@@ -555,7 +943,7 @@ function detectPeerHistoryOnlyAgent(
     ...(installed
       ? {
           liveNote:
-            'Cross-environment integration supports read-only History Sync in this release.',
+            'Cross-environment DSH supports read-only History Sync; install context-loom inside Windows DSH Plugins for live capture.',
         }
       : {}),
   };
@@ -565,16 +953,28 @@ export function detectPeerAgents(
   peer: PeerEnvironment,
   options: {
     hostKind: HostEnvironmentKind;
+    hostDistro?: string;
+    projectRootDir?: string;
+    mntRoot?: string;
     extraRoots?: Partial<Record<CrossEnvAgentId, string[]>>;
   },
 ): PeerAgentStatus[] {
   const extraRoots = options.extraRoots ?? {};
+  const rootDir = resolve(options.projectRootDir ?? projectRoot);
+  const mntRoot = options.mntRoot ?? '/mnt';
   return [
     detectPeerCodex(peer, options.hostKind, extraRoots.codex),
     detectPeerAntigravity(peer, options.hostKind, extraRoots.antigravity),
-    detectPeerHistoryOnlyAgent(peer, 'pi', extraRoots.pi),
-    detectPeerHistoryOnlyAgent(peer, 'dsh', extraRoots.dsh),
-    detectPeerHistoryOnlyAgent(peer, 'openclaw', extraRoots.openclaw),
+    detectPeerPi(peer, options.hostKind, options.hostDistro, extraRoots.pi, rootDir, mntRoot),
+    detectPeerDsh(peer, extraRoots.dsh),
+    detectPeerOpenClaw(
+      peer,
+      options.hostKind,
+      options.hostDistro,
+      extraRoots.openclaw,
+      rootDir,
+      mntRoot,
+    ),
   ];
 }
 
@@ -599,6 +999,9 @@ export async function detectCrossEnvIntegrations(
     ...peer,
     agents: detectPeerAgents(peer, {
       hostKind: host.kind,
+      ...(host.distro ? { hostDistro: host.distro } : {}),
+      ...(options.projectRootDir ? { projectRootDir: options.projectRootDir } : {}),
+      ...(options.mntRoot ? { mntRoot: options.mntRoot } : {}),
       ...(options.extraRoots ? { extraRoots: options.extraRoots } : {}),
     }),
   }));
@@ -673,9 +1076,14 @@ export async function toggleCrossEnvLiveIntegration(
         400,
       );
     }
-    if (request.agent !== 'codex' && request.agent !== 'antigravity') {
+    if (
+      request.agent !== 'codex' &&
+      request.agent !== 'antigravity' &&
+      request.agent !== 'pi' &&
+      request.agent !== 'openclaw'
+    ) {
       throw new AgentToggleError(
-        `Live cross-environment integration is only supported for Codex and Antigravity; use History Sync for ${request.agent}.`,
+        `Live cross-environment integration is supported for Codex, Antigravity, Pi, and OpenClaw; use History Sync for ${request.agent}.`,
         400,
       );
     }
@@ -686,6 +1094,7 @@ export async function toggleCrossEnvLiveIntegration(
 
     const loomBaseUrl = options.loomBaseUrl?.trim() || 'http://127.0.0.1:18900';
     const rootDir = resolve(options.projectRootDir ?? projectRoot);
+    const mntRoot = options.mntRoot ?? '/mnt';
     let message: string;
 
     if (request.agent === 'codex') {
@@ -731,7 +1140,7 @@ export async function toggleCrossEnvLiveIntegration(
           ? `Disconnected Windows Codex (${outcome.warning})`
           : 'Disconnected Windows Codex and restored .codex/config.toml. Restart Windows Codex to apply.';
       }
-    } else {
+    } else if (request.agent === 'antigravity') {
       const geminiBase = join(targetEnv.homeDir, '.gemini');
       const brainDirs = [
         join(geminiBase, 'antigravity-cli', 'brain'),
@@ -751,10 +1160,102 @@ export async function toggleCrossEnvLiveIntegration(
       message = request.enabled
         ? 'Connected Windows Antigravity via managed hook plugin (.gemini/config/plugins/context-loom). New turns will notify Context Loom over 127.0.0.1.'
         : toggled.message;
+    } else if (request.agent === 'pi') {
+      if (request.enabled) {
+        if (!targetAgent.installed) {
+          throw new AgentToggleError(
+            `Windows Pi was not detected under ${targetAgent.configDir}`,
+            400,
+          );
+        }
+        if (targetAgent.liveConnectionKind === 'unmanaged') {
+          throw new AgentToggleError(
+            targetAgent.liveNote ??
+              'Windows Pi already has an unmanaged extension or Pi package install.',
+            409,
+          );
+        }
+        const targetUrl = wslPathToWindowsFileUrl(
+          resolveWindowsPiEntryPath(rootDir),
+          detected.hostDistro,
+          mntRoot,
+        );
+        if (!targetUrl) {
+          throw new AgentToggleError(
+            'Cannot resolve a Windows-accessible \\\\wsl.localhost URL for the Pi extension (WSL_DISTRO_NAME missing).',
+            400,
+          );
+        }
+        installWindowsPiShim(targetAgent.configDir, targetUrl);
+        message =
+          'Connected Windows Pi via managed extension shim (.pi/agent/extensions/context-loom.ts). Restart Windows Pi or run /reload to apply.';
+      } else {
+        if (targetAgent.liveConnectionKind === 'unmanaged') {
+          throw new AgentToggleError(
+            targetAgent.liveNote ??
+              'Windows Pi extension is unmanaged; remove it directly on Windows.',
+            409,
+          );
+        }
+        try {
+          await uninstallPi(targetAgent.configDir);
+        } catch (error) {
+          throw new AgentToggleError(
+            error instanceof Error ? error.message : 'Failed to disconnect Windows Pi extension',
+            409,
+          );
+        }
+        message =
+          'Disconnected managed Windows Pi extension shim. Restart Windows Pi or run /reload to unload.';
+      }
+    } else {
+      if (request.enabled) {
+        if (!targetAgent.installed) {
+          throw new AgentToggleError(
+            `Windows OpenClaw was not detected under ${targetAgent.configDir}`,
+            400,
+          );
+        }
+        if (targetAgent.liveConnectionKind === 'unmanaged') {
+          throw new AgentToggleError(
+            targetAgent.liveNote ??
+              'Windows OpenClaw plugin is managed externally; uninstall it directly on Windows.',
+            409,
+          );
+        }
+        const winPluginPath = wslPathToWindowsPath(rootDir, detected.hostDistro, mntRoot);
+        if (!winPluginPath) {
+          throw new AgentToggleError(
+            'Cannot resolve a Windows-accessible \\\\wsl.localhost path for OpenClaw (WSL_DISTRO_NAME missing).',
+            400,
+          );
+        }
+        installWindowsOpenClawIntegration({
+          stateDir: targetAgent.configDir,
+          winPluginPath,
+          loomBaseUrl,
+        });
+        message =
+          'Connected Windows OpenClaw via openclaw.json (\\\\wsl.localhost plugin path, routed to WSL Context Loom over 127.0.0.1). Reload or restart Windows OpenClaw Gateway to activate.';
+      } else {
+        if (targetAgent.liveConnectionKind === 'unmanaged') {
+          throw new AgentToggleError(
+            targetAgent.liveNote ??
+              'Windows OpenClaw plugin is managed externally; remove it directly on Windows.',
+            409,
+          );
+        }
+        uninstallWindowsOpenClawIntegration(targetAgent.configDir);
+        message =
+          'Disconnected managed Windows OpenClaw plugin from openclaw.json. Reload or restart Windows OpenClaw Gateway to unload.';
+      }
     }
 
     const refreshedAgents = detectPeerAgents(targetEnv, {
       hostKind: detected.hostKind,
+      ...(detected.hostDistro ? { hostDistro: detected.hostDistro } : {}),
+      projectRootDir: rootDir,
+      mntRoot,
       ...(options.extraRoots ? { extraRoots: options.extraRoots } : {}),
     });
     const updatedEnv: PeerEnvironmentStatus = {

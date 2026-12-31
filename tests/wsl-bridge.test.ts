@@ -15,6 +15,8 @@ import {
   parseWslDistroList,
   toggleCrossEnvLiveIntegration,
   windowsPathToWsl,
+  wslPathToWindowsFileUrl,
+  wslPathToWindowsPath,
 } from '../src/wsl-bridge.ts';
 
 function makeTempDir(prefix: string): string {
@@ -79,12 +81,25 @@ describe('wsl-bridge helpers', () => {
     assert.deepEqual(parseWslDistroList(utf8), ['Ubuntu', 'Fedora']);
   });
 
-  it('converts Windows drive paths to WSL /mnt paths', () => {
+  it('converts Windows drive paths to WSL /mnt paths and WSL paths to Windows UNC/file URLs', () => {
     assert.equal(windowsPathToWsl('C:\\Users\\alice'), '/mnt/c/Users/alice');
     assert.equal(windowsPathToWsl('"D:\\Work\\User\\"'), '/mnt/d/Work/User');
     assert.equal(windowsPathToWsl('C:\\Users\\1', '/custom/mnt'), '/custom/mnt/c/Users/1');
     assert.equal(windowsPathToWsl('%USERPROFILE%'), null);
     assert.equal(windowsPathToWsl('/home/alice'), null);
+
+    assert.equal(
+      wslPathToWindowsPath('/home/wxy/project/context-loom', 'Ubuntu'),
+      '\\\\wsl.localhost\\Ubuntu\\home\\wxy\\project\\context-loom',
+    );
+    assert.equal(wslPathToWindowsPath('/mnt/c/Users/alice/app', 'Ubuntu'), 'C:\\Users\\alice\\app');
+    assert.equal(wslPathToWindowsPath('/home/wxy/project', undefined), null);
+
+    assert.equal(
+      wslPathToWindowsFileUrl('/home/wxy/my app/dist/extensions/pi.js', 'Ubuntu-24.04'),
+      'file://wsl.localhost/Ubuntu-24.04/home/wxy/my%20app/dist/extensions/pi.js',
+    );
+    assert.equal(wslPathToWindowsFileUrl('/mnt/d/tools/pi.js', 'Ubuntu'), 'file:///D:/tools/pi.js');
   });
 });
 
@@ -218,7 +233,7 @@ describe('wsl-bridge cross-environment detection', () => {
       assert.equal(pi.installed, true);
       assert.equal(pi.canHistorySync, true);
       assert.equal(pi.historySyncEnabled, false);
-      assert.equal(pi.canLiveConnect, false);
+      assert.equal(pi.canLiveConnect, true);
       assert.deepEqual(pi.sessionRoots, [piSessions]);
 
       const dsh = byId.get('dsh')!;
@@ -424,11 +439,11 @@ describe('wsl-bridge WSL-to-Windows live integration toggles', () => {
 
       const mntRoot = join(root, 'mnt');
       const winUser = join(mntRoot, 'c', 'Users', 'alice');
-      mkdirSync(join(winUser, '.pi', 'agent', 'sessions'), { recursive: true });
+      mkdirSync(join(winUser, '.dsh', 'sessions'), { recursive: true });
       await assert.rejects(
         () =>
           toggleCrossEnvLiveIntegration(
-            { environmentId: 'windows:alice', agent: 'pi', enabled: true },
+            { environmentId: 'windows:alice', agent: 'dsh', enabled: true },
             {
               platform: 'linux',
               env: { WSL_DISTRO_NAME: 'Ubuntu' },
@@ -445,6 +460,117 @@ describe('wsl-bridge WSL-to-Windows live integration toggles', () => {
           err.statusCode === 400 &&
           /History Sync/i.test(err.message),
       );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('connects and disconnects Windows Pi and OpenClaw live plugins from WSL', async () => {
+    const root = makeTempDir('loom-wsl-live-pi-openclaw-');
+    try {
+      const mntRoot = join(root, 'mnt');
+      const winUser = join(mntRoot, 'c', 'Users', 'alice');
+      const piAgentDir = join(winUser, '.pi', 'agent');
+      const openclawDir = join(winUser, '.openclaw');
+      mkdirSync(join(piAgentDir, 'sessions'), { recursive: true });
+      mkdirSync(openclawDir, { recursive: true });
+      writeFileSync(
+        join(openclawDir, 'openclaw.json'),
+        JSON.stringify(
+          { theme: 'dark', plugins: { load: { paths: ['C:\\custom\\plugin'] } } },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      const runCommand: CrossEnvCommandRunner = async () => ({
+        exitCode: 0,
+        stdout: Buffer.from('C:\\Users\\alice\r\n', 'utf8'),
+        stderr: Buffer.alloc(0),
+      });
+
+      const fakeProjectRoot = join(root, 'project-loom');
+      mkdirSync(join(fakeProjectRoot, 'dist', 'extensions'), { recursive: true });
+      writeFileSync(
+        join(fakeProjectRoot, 'dist', 'extensions', 'pi.js'),
+        'export default {};\n',
+        'utf8',
+      );
+
+      const opts = {
+        platform: 'linux' as const,
+        env: { WSL_DISTRO_NAME: 'Ubuntu' },
+        mntRoot,
+        projectRootDir: fakeProjectRoot,
+        loomBaseUrl: 'http://127.0.0.1:18900',
+        runCommand,
+      };
+
+      // 1. Connect Windows Pi -> writes managed shim referencing file://wsl.localhost/Ubuntu/...
+      const piConnected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'pi', enabled: true },
+        opts,
+      );
+      assert.equal(piConnected.agent.liveConnected, true);
+      assert.equal(piConnected.agent.liveConnectionKind, 'managed');
+      const shimPath = join(piAgentDir, 'extensions', 'context-loom.ts');
+      const shimContent = readFileSync(shimPath, 'utf8');
+      assert.match(shimContent, /^\/\/ Managed by Context Loom\n/u);
+      assert.match(shimContent, /file:\/\/wsl\.localhost\/Ubuntu\//u);
+      assert.match(shimContent, /dist\/extensions\/pi\.js/u);
+
+      const piDisconnected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'pi', enabled: false },
+        opts,
+      );
+      assert.equal(piDisconnected.agent.liveConnected, false);
+      assert.equal(existsSync(shimPath), false);
+
+      // 2. Connect Windows OpenClaw -> writes \\wsl.localhost\Ubuntu\... path & autoStart: false
+      const ocConnected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'openclaw', enabled: true },
+        opts,
+      );
+      assert.equal(ocConnected.agent.liveConnected, true);
+      assert.equal(ocConnected.agent.liveConnectionKind, 'managed');
+      const ocConfigAfter = JSON.parse(
+        readFileSync(join(openclawDir, 'openclaw.json'), 'utf8'),
+      ) as {
+        theme: string;
+        plugins: {
+          load: { paths: string[] };
+          entries: Record<
+            string,
+            { enabled: boolean; config: { baseUrl: string; autoStart: boolean } }
+          >;
+        };
+      };
+      assert.equal(ocConfigAfter.theme, 'dark');
+      const expectedUnc = wslPathToWindowsPath(fakeProjectRoot, 'Ubuntu', mntRoot);
+      assert.ok(expectedUnc && ocConfigAfter.plugins.load.paths.includes(expectedUnc));
+      assert.ok(ocConfigAfter.plugins.load.paths.includes('C:\\custom\\plugin'));
+      assert.equal(ocConfigAfter.plugins.entries['context-loom']?.enabled, true);
+      assert.equal(
+        ocConfigAfter.plugins.entries['context-loom']?.config.baseUrl,
+        'http://127.0.0.1:18900',
+      );
+      assert.equal(ocConfigAfter.plugins.entries['context-loom']?.config.autoStart, false);
+
+      const ocDisconnected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'openclaw', enabled: false },
+        opts,
+      );
+      assert.equal(ocDisconnected.agent.liveConnected, false);
+      const ocConfigRestored = JSON.parse(
+        readFileSync(join(openclawDir, 'openclaw.json'), 'utf8'),
+      ) as {
+        theme: string;
+        plugins?: { load?: { paths?: string[] }; entries?: Record<string, unknown> };
+      };
+      assert.equal(ocConfigRestored.theme, 'dark');
+      assert.deepEqual(ocConfigRestored.plugins?.load?.paths, ['C:\\custom\\plugin']);
+      assert.equal(ocConfigRestored.plugins?.entries, undefined);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
