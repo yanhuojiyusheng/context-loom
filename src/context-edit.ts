@@ -1022,7 +1022,26 @@ export function previewContextEdit(
           (piCurrentBaseline && hasOnlyReasoningBlocks(workingContents[i]))
         ) {
           const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
-          if (hasToolCalls) {
+          const keepsReasoning =
+            options.legacyResponsesPerItem &&
+            msg.role === 'assistant' &&
+            extractReasoningText(msg).trim().length > 0 &&
+            !reasoningStrippedByMsg.has(i);
+          if (
+            options.legacyResponsesPerItem &&
+            msg.role === 'assistant' &&
+            (keepsReasoning || hasToolCalls)
+          ) {
+            // Clearing assistant visible text in per-item Responses deletes only the message item;
+            // surviving reasoning and function_call wire items stay intact.
+            legacyMessageTextDeletedByMsg.add(i);
+            itemActions[i] = {
+              status: 'modified',
+              opId: op.id,
+              source: 'manual',
+              effectiveText: '',
+            };
+          } else if (hasToolCalls) {
             addModified(i, 1);
             itemActions[i] = {
               status: 'modified',
@@ -1224,7 +1243,9 @@ export function previewContextEdit(
         }
         cleanupModified = true;
       }
-      if (cleanupModified) addModified(i, 1);
+      if (cleanupModified && !(options.legacyResponsesPerItem && msg.role === 'assistant')) {
+        addModified(i, 1);
+      }
     }
   }
 
@@ -1282,7 +1303,7 @@ export function previewContextEdit(
       effectiveTokens = 0;
       if (options.legacyResponsesPerItem && msg.role === 'assistant') {
         if (act.status === 'paired-deleted' && calls.length > 0) {
-          deletedCount += calls.length;
+          deletedCount += calls.length + (legacyMessageTextDeletedByMsg.has(i) ? 1 : 0);
         } else {
           deletedCount++;
           if (act.status === 'deleted' && calls.length > 0) {
@@ -1317,12 +1338,7 @@ export function previewContextEdit(
       const legacyAssistantCallDeletes =
         options.legacyResponsesPerItem && msg.role === 'assistant' && deletedCallIds.length > 0;
       if (legacyAssistantCallDeletes) deletedCount += deletedCallIds.length;
-      const legacyCallDeletesOnly =
-        legacyAssistantCallDeletes &&
-        !workingChanged &&
-        placeholderContrib === 0 &&
-        !strippedReasoning;
-      if (!legacyCallDeletesOnly) modifiedCount += modifiedContrib;
+      modifiedCount += modifiedContrib;
       if (strippedReasoning) strippedReasoningCount++;
       if (
         effectiveStatus === 'unchanged' &&
