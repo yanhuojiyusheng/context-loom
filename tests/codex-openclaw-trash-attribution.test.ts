@@ -1278,3 +1278,51 @@ test('Codex append-only dual-root legacy data stays visible through revive and p
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('purging replaced legacy Codex turns after shortened revival does not block future turns', async () => {
+  const root = tempDir('loom-codex-legacy-short-purge-');
+  const rootA = join(root, 'codex-a');
+  const dbPath = join(root, 'loom.sqlite');
+  const sessionId = 'codex-legacy-short-purge';
+  const storage = new AsyncStorage(dbPath);
+  const manager = new AgentSyncManager(storage, {
+    adapters: [createCodexHistoryAdapter({ roots: [rootA] })],
+    intervalMs: 0,
+  });
+
+  try {
+    await storage.waitUntilReady();
+    writeRollout(rootA, sessionId, [
+      { q: 'Old 1', a: 'Old reply 1' },
+      { q: 'Old 2', a: 'Old reply 2' },
+    ]);
+    await manager.scanAgent('codex');
+    stripMarkers(dbPath, sessionId);
+    assert.equal(rawRecords(dbPath, sessionId).length, 2);
+
+    const key = `session:${sessionId}`;
+    await storage.deleteHomeSessions([{ sessionId, key }]);
+
+    // Revive the same Codex source with shortened history (1 turn), then purge Trash.
+    writeRollout(rootA, sessionId, [{ q: 'Revived 1', a: 'Revived reply 1' }]);
+    await manager.scanAgent('codex');
+    assert.equal((await storage.list([sessionId])).length, 1);
+
+    const purged = await storage.purgeTrashedSessions([{ sessionId, key }]);
+    assert(purged.purged.includes(key));
+    assert.equal(rawRecords(dbPath, sessionId).length, 1);
+
+    // Adding a new turn 2 later must not be blocked by deleted_requests.
+    writeRollout(rootA, sessionId, [
+      { q: 'Revived 1', a: 'Revived reply 1' },
+      { q: 'New 2', a: 'New reply 2' },
+    ]);
+    await manager.scanAgent('codex');
+    const finalList = await storage.list([sessionId]);
+    assert.equal(finalList.length, 2, 'future turn 2 must import cleanly after purging stale turn');
+  } finally {
+    await manager.stop();
+    await storage.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

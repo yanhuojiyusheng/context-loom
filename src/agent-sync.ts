@@ -336,9 +336,21 @@ class SingleAgentSyncRunner {
       const locationRows = artifacts.map((artifact) => {
         const target = artifactLocationTarget(artifact);
         if (artifact.sessionId) {
-          return sourcesByExactLocation.get(
+          const exact = sourcesByExactLocation.get(
             `${artifact.agent}\0${artifact.sessionId}\0${artifact.backend}\0${artifact.resolvedRoot}\0${target}`,
           );
+          if (exact) return exact;
+          // Antigravity sessions can switch between transcript.jsonl and transcript_full.jsonl
+          // inside the same brain directory even after a previous root move changed the source ID.
+          if (artifact.agent === 'antigravity') {
+            const alias = (
+              sourcesBySessionBackend.get(`${artifact.sessionId}\0${artifact.backend}`) ?? []
+            ).find(
+              (row) => row.status !== 'cleaned' && sameAntigravityTranscriptAlias(row, artifact),
+            );
+            if (alias) return alias;
+          }
+          return undefined;
         }
         return sourcesByLocation.get(
           `${artifact.agent}\0${artifact.backend}\0${artifact.resolvedRoot}\0${target}`,

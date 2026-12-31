@@ -3017,40 +3017,44 @@ function purgeTrashEntriesInTransaction(
         ctx.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
       }
     } else if (kind === 'dsh' || kind === 'agent') {
-      const owned = new Set(
-        classifyAgentTrashOwnedRecords(ctx.db, {
-          key,
-          session_id: sessionId,
-          source_id: sourceId ?? null,
-          record_ids: item.recordIds,
-          deleted_at: item.deletedAt,
-        }).hidden,
-      );
+      const attribution = classifyAgentTrashOwnedRecords(ctx.db, {
+        key,
+        session_id: sessionId,
+        source_id: sourceId ?? null,
+        record_ids: item.recordIds,
+        deleted_at: item.deletedAt,
+      });
+      const owned = new Set(attribution.hidden);
+      const replacedLegacy = new Set(attribution.replacedLegacy);
       if (owned.size > 0) {
         const ownedJson = JSON.stringify([...owned]);
-        ctx.db
-          .prepare(
-            `INSERT OR IGNORE INTO deleted_requests(id)
-              SELECT id FROM records WHERE session_id=?
-              AND id IN (SELECT value FROM json_each(?))`,
-          )
-          .run(sessionId, ownedJson);
-        ctx.db
-          .prepare(
-            `INSERT OR IGNORE INTO deleted_requests(id)
-              SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
-              WHERE records.session_id=? AND records.id IN (SELECT value FROM json_each(?))
-              AND merged.type='text'`,
-          )
-          .run(sessionId, ownedJson);
-        ctx.db
-          .prepare(
-            `INSERT OR IGNORE INTO deleted_requests(id)
-              SELECT merged.value FROM records, json_each(records.summary,'$.dshMergedHistoryIds') merged
-              WHERE records.session_id=? AND records.id IN (SELECT value FROM json_each(?))
-              AND merged.type='text'`,
-          )
-          .run(sessionId, ownedJson);
+        const suppressIds = [...owned].filter((id) => !replacedLegacy.has(id));
+        if (suppressIds.length > 0) {
+          const suppressJson = JSON.stringify(suppressIds);
+          ctx.db
+            .prepare(
+              `INSERT OR IGNORE INTO deleted_requests(id)
+                SELECT id FROM records WHERE session_id=?
+                AND id IN (SELECT value FROM json_each(?))`,
+            )
+            .run(sessionId, suppressJson);
+          ctx.db
+            .prepare(
+              `INSERT OR IGNORE INTO deleted_requests(id)
+                SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
+                WHERE records.session_id=? AND records.id IN (SELECT value FROM json_each(?))
+                AND merged.type='text'`,
+            )
+            .run(sessionId, suppressJson);
+          ctx.db
+            .prepare(
+              `INSERT OR IGNORE INTO deleted_requests(id)
+                SELECT merged.value FROM records, json_each(records.summary,'$.dshMergedHistoryIds') merged
+                WHERE records.session_id=? AND records.id IN (SELECT value FROM json_each(?))
+                AND merged.type='text'`,
+            )
+            .run(sessionId, suppressJson);
+        }
         for (const row of deleteOwnedRecords.all(sessionId, ownedJson) as unknown as RecordBodies[])
           deletedBodies.push(row);
       }

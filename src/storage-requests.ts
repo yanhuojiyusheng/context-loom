@@ -353,7 +353,9 @@ export function replayPiRequestOutcome(
       typeof assistant?.responseId === 'string' && assistant.responseId
         ? assistant.responseId
         : null;
-    const probeId = responseId ?? input.responseId;
+    const inputResponseId =
+      typeof input.responseId === 'string' && input.responseId ? input.responseId : null;
+    const probeId = responseId ?? inputResponseId;
     if (typeof probeId === 'string') {
       const confirmed = ctx.db
         .prepare(`SELECT id FROM records
@@ -372,11 +374,13 @@ export function replayPiRequestOutcome(
       // A probe alone cannot authorize dropping an archive based on an incomplete row.
       const hasFinalReply =
         assistant && assistant.stopReason !== 'error' && assistant.stopReason !== 'aborted';
+      const summaryResponseId =
+        typeof summary.responseId === 'string' && summary.responseId ? summary.responseId : null;
       if (
         (!complete && (!input.request || hasFinalReply)) ||
         (typeof probeId === 'string' &&
-          typeof summary.responseId === 'string' &&
-          probeId !== summary.responseId)
+          typeof summaryResponseId === 'string' &&
+          probeId !== summaryResponseId)
       )
         return { kind: 'pending' };
       return { kind: 'existing', recordId: input.id, complete };
@@ -415,15 +419,17 @@ export function replayPiRequestOutcome(
       };
     // Only a complete copy may stand in for the archived reply. A truncated capture that kept the
     // response ID is still a real attempt, so the archive must be written next to it.
-    const matching = captures.find((capture) =>
-      matchesPiReply(
+    const matching = captures.find((capture) => {
+      const captureReplyId =
+        typeof capture.reply_id === 'string' && capture.reply_id ? capture.reply_id : null;
+      return matchesPiReply(
         ctx,
         capture,
         responseId,
         response,
-        responseId === null || capture.reply_id == null,
-      ),
-    );
+        responseId === null || captureReplyId === null,
+      );
+    });
     if (matching)
       return {
         kind: 'existing',
@@ -739,7 +745,7 @@ export function completeRecord(
             json_extract(summary,'$.piHistory.captureFallback') AS fallback_allowed FROM records WHERE session_id=?
           AND json_extract(summary,'$.source')='pi-history' AND (
             (? IS NOT NULL AND json_extract(summary,'$.responseId')=?) OR (
-              (json_extract(summary,'$.responseId') IS NULL OR ? IS NULL) AND branch_id IS ?
+              (json_extract(summary,'$.responseId') IS NULL OR json_extract(summary,'$.responseId')='' OR ? IS NULL) AND branch_id IS ?
               AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400))`)
         .all(
           String(identity.session_id),
@@ -764,7 +770,7 @@ export function completeRecord(
           FROM records WHERE session_id=?
           AND json_extract(summary,'$.source')='dsh-history' AND (
             (? IS NOT NULL AND json_extract(summary,'$.responseId')=?) OR (
-              (json_extract(summary,'$.responseId') IS NULL OR ? IS NULL)
+              (json_extract(summary,'$.responseId') IS NULL OR json_extract(summary,'$.responseId')='' OR ? IS NULL)
               AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400))`)
         .all(
           String(identity.session_id),
@@ -789,6 +795,10 @@ export function completeRecord(
           .prepare(`SELECT id,status,response,json_extract(summary,'$.responseId') AS reply_id
               FROM records WHERE id=? AND session_id=? AND json_extract(summary,'$.source')='pi-offline'`)
           .get(summary.piRequestId, String(identity.session_id));
+        const archivedReplyId =
+          archived && typeof archived.reply_id === 'string' && archived.reply_id
+            ? archived.reply_id
+            : null;
         if (
           archived &&
           (matchesPiReply(
@@ -796,7 +806,7 @@ export function completeRecord(
             archived,
             responseId,
             completion.response,
-            responseId === null || archived.reply_id == null,
+            responseId === null || archivedReplyId === null,
           ) ||
             isEmptyInterruptedOfflineArchive(ctx, archived))
         )
@@ -882,20 +892,31 @@ function inferLegacyCodexSourceId(
   if (!match) return null;
   const sourceId = match[1];
   if (!sourceId) return null;
-  return sources.some((source) => source.id === sourceId && source.agent === 'codex')
-    ? sourceId
-    : null;
+  if (sources.some((source) => source.id === sourceId && source.agent === 'codex')) {
+    return sourceId;
+  }
+  // Pre-upgrade Codex source IDs start with `codex_`: even if the source row was removed,
+  // treat it as an inferred Codex source so it stays hidden rather than reviving beside a sibling.
+  return /^codex_[0-9a-f]+$/i.test(sourceId) ? sourceId : null;
 }
 
 function agentMarkerKind(summary: Record<string, unknown>): string {
   if (summary.source === 'codex-history' || summary.codexHistory != null) return 'codex';
   if (summary.source === 'openclaw-history' || summary.openclawHistory != null) return 'openclaw';
+  if (summary.source === 'antigravity-history' || summary.antigravitySourceId != null)
+    return 'antigravity';
   return '';
 }
 
 export type AgentTrashRecordAttribution = {
   hidden: string[];
   revived: string[];
+  /**
+   * Subset of `hidden` that is hidden solely because an active/available source replaced a legacy
+   * unmarked projection. Purging these must delete the stale row without inserting its ID into
+   * `deleted_requests` (so positional turn IDs like Codex `<sourceId>_turn_<n>` are not blocked).
+   */
+  replacedLegacy: string[];
 };
 
 /**
@@ -908,9 +929,9 @@ export function classifyAgentTrashOwnedRecords(
   row: TrashOwnershipRow,
 ): AgentTrashRecordAttribution {
   const ids = parseTrashRecordIds(row.record_ids);
-  if (ids.length === 0) return { hidden: [], revived: [] };
+  if (ids.length === 0) return { hidden: [], revived: [], replacedLegacy: [] };
   if (!hasTable(db, 'agent_sources') || !hasTable(db, 'records')) {
-    return { hidden: ids, revived: [] };
+    return { hidden: ids, revived: [], replacedLegacy: [] };
   }
   const sessionId = row.session_id == null ? '' : String(row.session_id);
   const sourceRows = db
@@ -928,6 +949,11 @@ export function classifyAgentTrashOwnedRecords(
   const trashAgent = trashSource?.agent ?? '';
   const activeSourceExists = (agent: string): boolean =>
     sources.some((source) => source.status !== 'cleaned' && (!agent || source.agent === agent));
+  // Fast path: when no non-cleaned source exists for this session (or for the known trash agent),
+  // every trashed record is guaranteed hidden; avoid querying `records` and parsing summaries.
+  if (!activeSourceExists(trashAgent)) {
+    return { hidden: [...new Set(ids)], revived: [], replacedLegacy: [] };
+  }
   const availablePeerExists = (markedId: string, agent: string): boolean =>
     sources.some(
       (source) =>
@@ -948,28 +974,44 @@ export function classifyAgentTrashOwnedRecords(
     agent: string;
     sourceId: string;
   };
+  type MarkedAgentKind = 'codex' | 'openclaw' | 'antigravity';
   const markedHistoryByAgent = new Map<string, MarkedHistoryRow[]>();
-  const markedHistoryRows = (agent: 'codex' | 'openclaw'): MarkedHistoryRow[] => {
+  const markedHistoryRows = (agent: MarkedAgentKind): MarkedHistoryRow[] => {
     const cached = markedHistoryByAgent.get(agent);
     if (cached) return cached;
-    const historyKey = agent === 'codex' ? 'codexHistory' : 'openclawHistory';
-    const source = agent === 'codex' ? 'codex-history' : 'openclaw-history';
-    const rows = db
-      .prepare(
-        `SELECT id, summary FROM records
-          WHERE session_id = ?
-            AND (
-              json_extract(summary, '$.${historyKey}.sourceId') IS NOT NULL
-              OR (
-                json_extract(summary, '$.sourceId') IS NOT NULL
-                AND (
-                  json_extract(summary, '$.source') = ?2
-                  OR json_extract(summary, '$.${historyKey}') IS NOT NULL
+    let rows: Array<{ id?: unknown; summary?: unknown }>;
+    if (agent === 'antigravity') {
+      rows = db
+        .prepare(
+          `SELECT id, summary FROM records
+            WHERE session_id = ?
+              AND json_extract(summary, '$.source') = 'antigravity-history'
+              AND (
+                json_extract(summary, '$.antigravitySourceId') IS NOT NULL
+                OR json_extract(summary, '$.sourceId') IS NOT NULL
+              )`,
+        )
+        .all(sessionId) as Array<{ id?: unknown; summary?: unknown }>;
+    } else {
+      const historyKey = agent === 'codex' ? 'codexHistory' : 'openclawHistory';
+      const source = agent === 'codex' ? 'codex-history' : 'openclaw-history';
+      rows = db
+        .prepare(
+          `SELECT id, summary FROM records
+            WHERE session_id = ?
+              AND (
+                json_extract(summary, '$.${historyKey}.sourceId') IS NOT NULL
+                OR (
+                  json_extract(summary, '$.sourceId') IS NOT NULL
+                  AND (
+                    json_extract(summary, '$.source') = ?2
+                    OR json_extract(summary, '$.${historyKey}') IS NOT NULL
+                  )
                 )
-              )
-            )`,
-      )
-      .all(sessionId, source) as Array<{ id?: unknown; summary?: unknown }>;
+              )`,
+        )
+        .all(sessionId, source) as Array<{ id?: unknown; summary?: unknown }>;
+    }
     const markedHistory: MarkedHistoryRow[] = [];
     for (const record of rows) {
       const summary = recordSummaryObject(record.summary);
@@ -982,14 +1024,14 @@ export function classifyAgentTrashOwnedRecords(
     return markedHistory;
   };
   const hasValidMarkedReplacement = (
-    agent: 'codex' | 'openclaw',
-    codexSourceId: string | null,
+    agent: MarkedAgentKind,
+    onlySourceId: string | null,
   ): boolean => {
     for (const marker of markedHistoryRows(agent)) {
       if (marker.agent !== agent) continue;
       const source = sourceById.get(marker.sourceId);
       if (!source || source.status === 'cleaned') continue;
-      if (codexSourceId !== null && marker.sourceId !== codexSourceId) continue;
+      if (onlySourceId !== null && marker.sourceId !== onlySourceId) continue;
       if (source.status === 'missing' && availablePeerExists(marker.sourceId, agent)) continue;
       if (source.status !== 'available' && source.status !== 'missing') continue;
       return true;
@@ -998,6 +1040,7 @@ export function classifyAgentTrashOwnedRecords(
   };
   const hidden: string[] = [];
   const revived: string[] = [];
+  const replacedLegacy: string[] = [];
   for (const id of ids) {
     if (!summaryById.has(id)) {
       hidden.push(id);
@@ -1025,44 +1068,58 @@ export function classifyAgentTrashOwnedRecords(
       }
       continue;
     }
-    if (trashAgent === 'codex' && summary.source === 'codex-history') {
+    const recordAgent = trashAgent || agentMarkerKind(summary);
+    if (recordAgent === 'codex' && summary.source === 'codex-history') {
       const codexSourceId = inferLegacyCodexSourceId(id, sources);
       if (codexSourceId !== null) {
         const inferred = sourceById.get(codexSourceId);
-        if (inferred?.status === 'cleaned') {
+        if (!inferred || inferred.status === 'cleaned') {
           hidden.push(id);
           continue;
         }
-        if (inferred?.status === 'missing' && availablePeerExists(codexSourceId, 'codex')) {
+        if (inferred.status === 'missing' && availablePeerExists(codexSourceId, 'codex')) {
           hidden.push(id);
           continue;
         }
         if (hasValidMarkedReplacement('codex', codexSourceId)) {
           hidden.push(id);
+          if (inferred.status === 'available') replacedLegacy.push(id);
           continue;
         }
       }
     }
-    if (trashAgent === 'openclaw' && summary.source === 'openclaw-history') {
-      const hasReplacement = hasValidMarkedReplacement('openclaw', null);
+    if (
+      (recordAgent === 'openclaw' && summary.source === 'openclaw-history') ||
+      (recordAgent === 'antigravity' && summary.source === 'antigravity-history')
+    ) {
+      const kind: 'openclaw' | 'antigravity' =
+        recordAgent === 'openclaw' ? 'openclaw' : 'antigravity';
+      const hasReplacement = hasValidMarkedReplacement(kind, null);
       const unprojectedAvailableSource = sources.some(
         (source) =>
-          source.agent === 'openclaw' &&
+          source.agent === kind &&
           source.status === 'available' &&
-          !hasValidMarkedReplacement('openclaw', source.id),
+          !hasValidMarkedReplacement(kind, source.id),
       );
       if (hasReplacement && !unprojectedAvailableSource) {
         hidden.push(id);
+        if (sources.some((source) => source.agent === kind && source.status === 'available')) {
+          replacedLegacy.push(id);
+        }
         continue;
       }
     }
-    if (activeSourceExists(trashAgent)) {
+    if (activeSourceExists(recordAgent)) {
       revived.push(id);
     } else {
       hidden.push(id);
     }
   }
-  return { hidden: [...new Set(hidden)], revived: [...new Set(revived)] };
+  return {
+    hidden: [...new Set(hidden)],
+    revived: [...new Set(revived)],
+    replacedLegacy: [...new Set(replacedLegacy)],
+  };
 }
 
 // A Loom trash row owns the records present when it was created (or the legacy
