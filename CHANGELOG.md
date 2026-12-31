@@ -5,6 +5,7 @@
 ### Added
 
 - Cross-environment (Windows / WSL) on-demand detection and integration in Settings: running inside WSL detects Windows host users and installed agents (`codex`, `antigravity`, `pi`, `dsh`, `openclaw`) with hot-reloaded read-only History Sync and WSL-to-Windows live capture for Codex (Desktop & CLI) and Antigravity; running on Windows detects WSL distributions on demand via `wsl.exe` without waking sleeping VMs at startup and enables read-only History Sync over `\\wsl.localhost`.
+- Home session list now distinguishes **Windows** and **WSL** sessions with environment badges (`Windows` / `WSL`, with WSL distro tooltips) and an **All Environments / Windows / WSL** filter dropdown whenever sessions span both environments (staying hidden on single-environment setups).
 - Session Detail toolbar now includes an **Export** dropdown menu on the active request, supporting downloading as Markdown (`.md`), downloading as plain text (`.txt`), or copying either format directly to the clipboard.
 
 ### Changed

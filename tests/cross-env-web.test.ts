@@ -379,3 +379,211 @@ test('Settings Cross-Environment panel detects on demand and toggles history and
     enabled: true,
   });
 });
+
+test('Home session list renders Windows/WSL badges and filters by environment', async () => {
+  const elements = new Map<string, Element>();
+  const el = (id: string) => {
+    let found = elements.get(id);
+    if (!found) {
+      found = new Element();
+      found.id = id;
+      elements.set(id, found);
+    }
+    return found;
+  };
+  el('home').hidden = false;
+  el('session-page').hidden = true;
+  el('settings-page').hidden = true;
+  el('session-env').hidden = true;
+
+  const storage = new Map<string, string>();
+  const requestedUrls: string[] = [];
+
+  const rows = [
+    {
+      key: 'session:win-1',
+      sessionId: 'win-1',
+      sourceId: null,
+      conflict: false,
+      cwd: 'C:\\Users\\alice\\app',
+      sessionName: 'Windows Codex Session',
+      firstUser: 'Windows Codex Session',
+      question: null,
+      client: 'codex',
+      requests: 3,
+      interrupted: 0,
+      tokens: 1200,
+      tokenCount: 3,
+      model: 'gpt-5.3-codex',
+      updated: '2026-12-31T02:00:00.000Z',
+      cost: { amount: 0.01, covered: 3, count: 3 },
+      env: 'windows',
+    },
+    {
+      key: 'session:wsl-1',
+      sessionId: 'wsl-1',
+      sourceId: null,
+      conflict: false,
+      cwd: '/home/wxy/context-loom',
+      sessionName: 'WSL Codex Session',
+      firstUser: 'WSL Codex Session',
+      question: null,
+      client: 'codex',
+      requests: 5,
+      interrupted: 0,
+      tokens: 2400,
+      tokenCount: 5,
+      model: 'gpt-5.3-codex',
+      updated: '2026-12-31T01:00:00.000Z',
+      cost: { amount: 0.02, covered: 5, count: 5 },
+      env: 'wsl',
+      envDistro: 'Ubuntu',
+    },
+  ];
+
+  const document = {
+    documentElement: new Element(),
+    body: new Element(),
+    hidden: false,
+    title: 'Context Loom',
+    getElementById: (id: string) => el(id),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: (tag: string) => {
+      const node = new Element();
+      node.tagName = tag;
+      return node;
+    },
+    createElementNS: (_ns: string, tag: string) => {
+      const node = new Element();
+      node.tagName = tag;
+      return node;
+    },
+    createTextNode: (text: string) => {
+      const node = new Element();
+      node.textContent = text;
+      return node;
+    },
+  };
+
+  const windowObj = {
+    location: { href: 'http://127.0.0.1:18900/', pathname: '/', search: '', hash: '' },
+    history: { pushState: () => {}, replaceState: () => {} },
+    innerHeight: 900,
+    innerWidth: 1200,
+    scrollY: 0,
+    scrollTo: () => {},
+    addEventListener: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    },
+  };
+
+  runInNewContext(await loadWebAppSource(), {
+    window: windowObj,
+    document,
+    navigator: { language: 'en-US' },
+    location: windowObj.location,
+    history: windowObj.history,
+    localStorage: windowObj.localStorage,
+    URL,
+    URLSearchParams,
+    AbortController,
+    AbortSignal,
+    Response,
+    Headers,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: (cb: () => void) => cb(),
+    console,
+    fetch: async (url: string) => {
+      requestedUrls.push(url);
+      if (url.startsWith('/api/home/sessions')) {
+        const parsed = new URL(url, 'http://127.0.0.1:18900');
+        const envFilter = parsed.searchParams.get('env');
+        const filteredRows = envFilter ? rows.filter((r) => r.env === envFilter) : rows;
+        return Response.json({
+          format: 'summary',
+          total: filteredRows.length,
+          activeTotal: filteredRows.length,
+          trashTotal: 0,
+          rows: filteredRows,
+          groups: [],
+          workspaces: [],
+          availableAgents: ['codex'],
+          availableEnvs: ['windows', 'wsl'],
+          hostEnv: 'wsl',
+          hidden: [],
+          stale: false,
+          pending: 0,
+        });
+      }
+      if (url.startsWith('/api/home/overview')) {
+        return Response.json({
+          days: 30,
+          buckets: [],
+          generatedAt: '2026-12-31T00:00:00.000Z',
+          stale: false,
+          error: null,
+        });
+      }
+      if (url === '/api/cost-totals/snapshot') return Response.json(null);
+      if (url === '/api/cost-totals') return Response.json([]);
+      if (url === '/api/status') return Response.json({ warnings: [] });
+      if (url === '/api/pi/sync')
+        return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
+      if (url.startsWith('/api/pi/sessions')) return Response.json({ sources: [], next: null });
+      if (url.startsWith('/api/pi/current'))
+        return Response.json({ state: 'offline', sessionId: null, instances: [] });
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  await settle();
+  await settle();
+
+  const envSelect = el('session-env');
+  assert.equal(envSelect.hidden, false);
+  assert.deepEqual(
+    envSelect.children.map((opt) => opt.value),
+    ['', 'windows', 'wsl'],
+  );
+
+  const badges = descendants(el('sessions')).filter((node) =>
+    node.className.includes('session-env-badge'),
+  );
+  assert.deepEqual(
+    badges.map((b) => b.textContent),
+    ['Windows', 'WSL'],
+  );
+  assert.match(badges[1]?.title ?? '', /Ubuntu/u);
+
+  envSelect.value = 'windows';
+  for (const listener of (
+    envSelect as unknown as {
+      listenerMap: Map<string, Array<(event?: unknown) => unknown>>;
+    }
+  ).listenerMap.get('change') ?? []) {
+    listener({ target: envSelect });
+  }
+  await settle();
+  await settle();
+
+  assert.ok(
+    requestedUrls.some((u) => u.startsWith('/api/home/sessions') && u.includes('&env=windows')),
+    'Changing environment filter should request &env=windows',
+  );
+  const filteredBadges = descendants(el('sessions')).filter((node) =>
+    node.className.includes('session-env-badge'),
+  );
+  assert.deepEqual(
+    filteredBadges.map((b) => b.textContent),
+    ['Windows'],
+  );
+});

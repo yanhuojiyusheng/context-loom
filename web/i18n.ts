@@ -179,6 +179,14 @@ export function applyStaticI18n(): void {
       firstOpt.textContent = t('全部路径', 'All Workspaces');
     }
   }
+  setAttr('session-env', 'aria-label', '按环境筛选', 'Filter by environment');
+  const envSelect = document.getElementById('session-env') as HTMLSelectElement | null;
+  if (envSelect && typeof envSelect.querySelector === 'function') {
+    const firstOpt = envSelect.querySelector('option[value=""]');
+    if (firstOpt) {
+      firstOpt.textContent = t('全部环境', 'All Environments');
+    }
+  }
   setAttr('session-search', 'placeholder', '搜索会话标题…', 'Search session titles…');
   setAttr('session-search', 'aria-label', '搜索会话标题', 'Search session titles');
   setText('session-search-clear', '清除', 'Clear');

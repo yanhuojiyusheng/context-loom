@@ -918,6 +918,26 @@ header span {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+.session-env-select {
+  flex: 0 0 auto;
+  min-width: 112px;
+  min-height: var(--control-h);
+  padding: 6px 10px;
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.session-env-select.is-filtered {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.session-env-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .session-selection-hint {
   font-size: var(--text-xs);
 }
@@ -1375,6 +1395,45 @@ header span {
   text-overflow: ellipsis;
   white-space: nowrap;
   vertical-align: middle;
+}
+.session-env-badge {
+  display: inline-block;
+  margin-top: 5px;
+  margin-inline-end: 6px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  vertical-align: middle;
+  border: 1px solid transparent;
+}
+.session-env-badge.is-windows {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369a1;
+  border-color: rgba(14, 165, 233, 0.28);
+}
+.session-env-badge.is-wsl {
+  background: rgba(234, 88, 12, 0.11);
+  color: #c2410c;
+  border-color: rgba(234, 88, 12, 0.28);
+}
+:root[data-theme="pine-dark"] .session-env-badge.is-windows,
+:root[data-theme="midnight"] .session-env-badge.is-windows {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.34);
+}
+:root[data-theme="pine-dark"] .session-env-badge.is-wsl,
+:root[data-theme="midnight"] .session-env-badge.is-wsl {
+  background: rgba(251, 146, 60, 0.14);
+  color: #fb923c;
+  border-color: rgba(251, 146, 60, 0.34);
+}
+.session-dup-head .session-env-badge {
+  margin-top: 0;
+  margin-inline-end: 0;
 }
 /* 路径后面还有来源或回收站徽标时给它们留出空间，尽量排在同一行。 */
 .session-workspace-badge:has(~ .pi-no-history-badge) {

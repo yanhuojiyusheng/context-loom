@@ -46,11 +46,13 @@ import type {
   HomeSelectionEntry,
   HomeSessionAgentFilter,
   HomeSessionDeleteKind,
+  HomeSessionEnvFilter,
   HomeSessionQuickFilter,
   HomeSessionRow,
   HomeView,
   HomeWorkspaceSummary,
   PiSource,
+  SessionEnvironmentKind,
   SessionSort,
   Summary,
 } from './types.js';
@@ -165,6 +167,8 @@ let sessionWorkspace = '';
 let homeRenderedWorkspace = '';
 let homeWorkspaces: HomeWorkspaceSummary[] = [];
 let homeAvailableAgents: SessionAgentKind[] = [];
+let homeAvailableEnvs: SessionEnvironmentKind[] = [];
+let homeHostEnv: 'wsl' | 'windows' | 'other' = 'other';
 let homeSessionTotal = 0;
 let homeTrashTotal = 0;
 let homeSelectableTotal = 0;
@@ -195,6 +199,8 @@ let homeRenderedModel = '';
 let homeRenderedProvider = '';
 let sessionAgentFilter: HomeSessionAgentFilter = '';
 let homeRenderedAgent: HomeSessionAgentFilter = '';
+let sessionEnvFilter: HomeSessionEnvFilter = '';
+let homeRenderedEnv: HomeSessionEnvFilter = '';
 let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
 let sessionSearchComposing = false;
 let homeSessionOrder: { sessionId: string; sourceId: string | null }[] = [];
@@ -292,6 +298,7 @@ interface HomeControlElements {
   homeViewActiveButton: HTMLButtonElement;
   homeViewTrashButton: HTMLButtonElement;
   sessionWorkspaceSelect: HTMLSelectElement;
+  sessionEnvSelect: HTMLSelectElement | null;
   sessionAgentSelect: HTMLSelectElement | null;
   sessionSearchInput: HTMLInputElement;
   sessionSearchClear: HTMLButtonElement;
@@ -460,6 +467,70 @@ function renderAgentFilterControl(): void {
     if (sessionAgentFilter) addClass(headerCell, 'is-filtered');
     else removeClass(headerCell, 'is-filtered');
   }
+}
+
+function envBadgeLabel(env: SessionEnvironmentKind): string {
+  return env === 'windows' ? 'Windows' : 'WSL';
+}
+
+function envBadgeTitle(env: SessionEnvironmentKind, distro?: string): string {
+  if (env === 'wsl') {
+    return distro
+      ? t(`运行环境：WSL (${distro})`, `Environment: WSL (${distro})`)
+      : t('运行环境：WSL', 'Environment: WSL');
+  }
+  return t('运行环境：Windows', 'Environment: Windows');
+}
+
+function shouldShowEnvBadge(
+  rowEnv: SessionEnvironmentKind | undefined,
+): rowEnv is SessionEnvironmentKind {
+  if (rowEnv !== 'windows' && rowEnv !== 'wsl') return false;
+  return (
+    homeAvailableEnvs.length > 1 ||
+    sessionEnvFilter !== '' ||
+    (homeHostEnv !== 'other' && rowEnv !== homeHostEnv)
+  );
+}
+
+function createSessionEnvBadge(env: SessionEnvironmentKind, distro?: string): HTMLElement {
+  const badge = node('small', envBadgeLabel(env), `session-env-badge is-${env}`);
+  badge.title = envBadgeTitle(env, distro);
+  return badge;
+}
+
+function renderEnvFilterControl(): void {
+  const { sessionEnvSelect } = controls();
+  if (!sessionEnvSelect) return;
+  const shouldShow = homeAvailableEnvs.length > 1 || sessionEnvFilter !== '';
+  sessionEnvSelect.hidden = !shouldShow;
+  const options: HTMLOptionElement[] = [];
+  const allOption = node('option', t('全部环境', 'All Environments'));
+  allOption.value = '';
+  options.push(allOption);
+  let selectedFound = sessionEnvFilter === '';
+  for (const env of homeAvailableEnvs) {
+    if (env === sessionEnvFilter) selectedFound = true;
+    const option = node('option', envBadgeLabel(env));
+    option.value = env;
+    options.push(option);
+  }
+  if (!selectedFound && sessionEnvFilter) {
+    const fallback = node('option', envBadgeLabel(sessionEnvFilter));
+    fallback.value = sessionEnvFilter;
+    options.push(fallback);
+  }
+  sessionEnvSelect.replaceChildren(...options);
+  sessionEnvSelect.value = sessionEnvFilter;
+  sessionEnvSelect.setAttribute('aria-label', t('按环境筛选', 'Filter by environment'));
+  sessionEnvSelect.title = sessionEnvFilter
+    ? t(
+        `当前仅显示来自「${envBadgeLabel(sessionEnvFilter)}」的会话`,
+        `Showing sessions from ${envBadgeLabel(sessionEnvFilter)}`,
+      )
+    : t('按环境筛选', 'Filter by environment');
+  if (sessionEnvFilter) addClass(sessionEnvSelect, 'is-filtered');
+  else removeClass(sessionEnvSelect, 'is-filtered');
 }
 
 function renderWorkspaceOptions(): void {
@@ -1179,6 +1250,7 @@ function syncHomeSelectionControls(): void {
       sessionModelFilter ||
       sessionProviderFilter ||
       sessionAgentFilter ||
+      sessionEnvFilter ||
       (homeView === 'active' && sessionQuickFilter !== ''),
   );
   const scopeLabel = hasScopeFilter ? t('全部匹配', 'all matching') : t('全部', 'all');
@@ -2159,6 +2231,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           ...(activeProvider ? { provider: activeProvider } : {}),
           ...(activeDeleteFilter ? { filter: activeDeleteFilter } : {}),
           ...(activeAgent ? { agent: activeAgent } : {}),
+          ...(sessionEnvFilter ? { env: sessionEnvFilter } : {}),
           ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
           ...(shouldArchiveDshFiles ? { archiveDshFiles: true, archiveLocalFiles: true } : {}),
         },
@@ -2582,6 +2655,7 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
         ...(scope.model ? { model: scope.model } : {}),
         ...(scope.provider ? { provider: scope.provider } : {}),
         ...(scope.agent ? { agent: scope.agent } : {}),
+        ...(sessionEnvFilter ? { env: sessionEnvFilter } : {}),
       }
     : {
         sessions: targetChosen.map((item) => ({
@@ -2766,6 +2840,7 @@ export function initHomeControls(): void {
     homeViewActiveButton: el('home-view-active') as HTMLButtonElement,
     homeViewTrashButton: el('home-view-trash') as HTMLButtonElement,
     sessionWorkspaceSelect: el('session-workspace') as HTMLSelectElement,
+    sessionEnvSelect: document.getElementById('session-env') as HTMLSelectElement | null,
     sessionAgentSelect: document.getElementById('session-agent-filter') as HTMLSelectElement | null,
     sessionSearchInput: el('session-search') as HTMLInputElement,
     sessionSearchClear: el('session-search-clear') as HTMLButtonElement,
@@ -2810,6 +2885,20 @@ export function initHomeControls(): void {
       scopedOverviewController?.abort();
       scopedOverviewController = undefined;
     }
+    void homeEnv.onRefresh();
+  });
+
+  elements.sessionEnvSelect?.addEventListener('change', () => {
+    const raw = elements.sessionEnvSelect?.value.trim() ?? '';
+    const next: HomeSessionEnvFilter = raw === 'windows' || raw === 'wsl' ? raw : '';
+    if (next === sessionEnvFilter) return;
+    sessionEnvFilter = next;
+    selectAllMatching = false;
+    selectOlderDuplicatesMatching = false;
+    selectedHomeSessions.clear();
+    sessionPage = 0;
+    renderEnvFilterControl();
+    syncHomeSelectionControls();
     void homeEnv.onRefresh();
   });
 
@@ -3316,6 +3405,7 @@ function renderHomeSummary(): void {
   renderOverview([], [], true, [], homePageCapturedCount());
   syncHomeViewControls();
   renderWorkspaceOptions();
+  renderEnvFilterControl();
   renderAgentFilterControl();
   renderSessionModelFilterChip();
   const staleSuffix = homeState.rowsStale ? t('（更新中）', ' (updating)') : '';
@@ -3325,6 +3415,7 @@ function renderHomeSummary(): void {
       sessionProviderFilter ||
       sessionWorkspace ||
       sessionAgentFilter ||
+      sessionEnvFilter ||
       (homeView === 'active' && sessionQuickFilter !== ''),
   );
   const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
@@ -3658,6 +3749,9 @@ function renderHomeSummary(): void {
     ) {
       title.append(node('small', t('无回复', 'No replies'), 'session-quick-badge'));
     }
+    if (shouldShowEnvBadge(data.env)) {
+      title.append(createSessionEnvBadge(data.env, data.envDistro));
+    }
     const workspaceCwd =
       typeof data.cwd === 'string' && data.cwd.trim()
         ? data.cwd.trim()
@@ -3866,7 +3960,17 @@ function renderHomeSummary(): void {
         expandedDuplicateGroups.add(group.groupKey);
         renderHomeSummary();
       });
-      headWrap.append(toggleBtn, titleSpan, countBadge, keepNewestBtn);
+      headWrap.append(toggleBtn, titleSpan, countBadge);
+      const groupEnvMap = new Map<SessionEnvironmentKind, string | undefined>();
+      for (const item of group.rows) {
+        if (shouldShowEnvBadge(item.env) && !groupEnvMap.has(item.env)) {
+          groupEnvMap.set(item.env, item.envDistro);
+        }
+      }
+      for (const [envKind, distro] of groupEnvMap) {
+        headWrap.append(createSessionEnvBadge(envKind, distro));
+      }
+      headWrap.append(keepNewestBtn);
       titleCell.append(headWrap);
 
       groupRow.addEventListener('click', () => {
@@ -4366,6 +4470,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
   const requestModel = sessionModelFilter;
   const requestProvider = sessionProviderFilter;
   const requestAgent = sessionAgentFilter;
+  const requestEnv = sessionEnvFilter;
   const requestQuickFilter: HomeSessionQuickFilter =
     requestView === 'active' ? sessionQuickFilter : '';
   const queryParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : '';
@@ -4375,6 +4480,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
   const providerParam = requestProvider ? `&provider=${encodeURIComponent(requestProvider)}` : '';
   const filterParam = requestQuickFilter ? `&filter=${encodeURIComponent(requestQuickFilter)}` : '';
   const agentParam = requestAgent ? `&agent=${encodeURIComponent(requestAgent)}` : '';
+  const envParam = requestEnv ? `&env=${encodeURIComponent(requestEnv)}` : '';
   const page = await api<{
     total: number;
     trashTotal?: number;
@@ -4407,6 +4513,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     groups?: HomeDuplicateGroup[];
     workspaces?: HomeWorkspaceSummary[];
     availableAgents?: SessionAgentKind[];
+    availableEnvs?: SessionEnvironmentKind[];
+    hostEnv?: 'wsl' | 'windows' | 'other';
     sources: PiSource[];
     records: Summary[];
     hidden: PiSource[];
@@ -4416,7 +4524,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     stale?: boolean;
     pending?: number;
   }>(
-    `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}${filterParam}${agentParam}`,
+    `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}${filterParam}${agentParam}${envParam}`,
   );
   if (!isCurrentSeq()) return;
   if (page.format === 'summary' && Array.isArray(page.rows)) {
@@ -4467,6 +4575,13 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     const nextAvailableAgents = Array.isArray(page.availableAgents)
       ? normalizeAvailableAgents(page.availableAgents)
       : normalizeAvailableAgents(fallbackAgentRows.map((row) => resolveSessionAgent(row)));
+    const nextAvailableEnvs: SessionEnvironmentKind[] = Array.isArray(page.availableEnvs)
+      ? page.availableEnvs.filter(
+          (item): item is SessionEnvironmentKind => item === 'windows' || item === 'wsl',
+        )
+      : [];
+    const nextHostEnv: 'wsl' | 'windows' | 'other' =
+      page.hostEnv === 'wsl' || page.hostEnv === 'windows' ? page.hostEnv : 'other';
     const duplicateFilter =
       requestQuickFilter === 'duplicates' && Array.isArray(page.groups)
         ? applyPendingDuplicateGroups(
@@ -4744,6 +4859,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         homePiHistoryTotal,
         homeWorkspaces,
         homeAvailableAgents,
+        homeAvailableEnvs,
+        homeHostEnv,
         homeState.rowsStale,
         homeState.rowsPending,
         homeState.hiddenSources,
@@ -4754,6 +4871,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         homeRenderedProvider,
         homeRenderedQuickFilter,
         homeRenderedAgent,
+        homeRenderedEnv,
       ]) !==
       JSON.stringify([
         effective.rows,
@@ -4774,6 +4892,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         rawPiHistoryTotal,
         nextWorkspaces,
         nextAvailableAgents,
+        nextAvailableEnvs,
+        nextHostEnv,
         page.stale,
         page.pending,
         page.hidden ?? [],
@@ -4784,6 +4904,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         requestProvider,
         requestQuickFilter,
         requestAgent,
+        requestEnv,
       ]);
     homeState.rows = effective.rows;
     homeDuplicateGroups = nextGroups;
@@ -4827,6 +4948,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homePiHistoryTotal = rawPiHistoryTotal;
     homeWorkspaces = nextWorkspaces;
     homeAvailableAgents = nextAvailableAgents;
+    homeAvailableEnvs = nextAvailableEnvs;
+    homeHostEnv = nextHostEnv;
     homeState.rowsStale = page.stale ?? false;
     homeState.rowsPending = page.pending ?? 0;
     homeState.hiddenSources = page.hidden ?? [];
@@ -4837,6 +4960,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeRenderedProvider = requestProvider;
     homeRenderedQuickFilter = requestQuickFilter;
     homeRenderedAgent = requestAgent;
+    homeRenderedEnv = requestEnv;
     piState.sources = effective.rows.flatMap((row) => (row.source ? [row.source] : []));
     piState.sourcesAvailable = true;
     if (sessionPage > Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1)) {

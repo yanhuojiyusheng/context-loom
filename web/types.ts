@@ -513,6 +513,8 @@ export interface HomeSessionRow {
     compressedBytes: number;
   };
   workspaceStatus?: 'missing' | 'temporary';
+  env?: SessionEnvironmentKind;
+  envDistro?: string;
 }
 
 export interface BackendProfile {
@@ -672,6 +674,8 @@ export interface PiSyncStatus {
 export type MetaTone = 'ok' | 'warn' | 'danger' | 'mono' | 'muted' | 'accent';
 export type HomeView = 'active' | 'trash';
 export type HomeSessionAgentFilter = '' | KnownAgentId | 'proxy';
+export type SessionEnvironmentKind = 'windows' | 'wsl';
+export type HomeSessionEnvFilter = '' | SessionEnvironmentKind;
 export type HomeSessionQuickFilter =
   | ''
   | 'duplicates'
