@@ -55,6 +55,7 @@ let serviceDetailsExpanded = false;
 let savingSettings = false;
 let templateDraftValue: string | null = null;
 let proxyUpstreamDraft: string = PROXY_PRESETS[0].url;
+let codexChainUpstreamDraft = 'https://api.openai.com/v1';
 const busyAgentKeys = new Set<string>();
 const busyCrossEnvKeys = new Set<string>();
 
@@ -618,6 +619,98 @@ function buildProxyUrl(proxyBase: string, rawUpstream: string): { url: string; v
   return { url: `${proxyBase}${encodeURIComponent(trimmed)}`, valid: true };
 }
 
+function buildCodexChainProxyUrl(
+  proxyBase: string,
+  rawUpstream: string,
+): { url: string; valid: boolean } {
+  const trimmed = rawUpstream.trim().replace(/\/+$/, '');
+  if (!trimmed) return { url: '', valid: false };
+  let originAndPath = trimmed;
+  if (typeof URL === 'function') {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { url: '', valid: false };
+      }
+      originAndPath = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      return { url: '', valid: false };
+    }
+  } else if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) {
+    return { url: '', valid: false };
+  }
+  if (originAndPath.endsWith('/backend-api/codex')) {
+    const prefix = originAndPath.slice(0, -'/backend-api/codex'.length);
+    return {
+      url: `${proxyBase}@codex/${encodeURIComponent(prefix)}/backend-api/codex`,
+      valid: true,
+    };
+  }
+  return { url: `${proxyBase}@codex/${encodeURIComponent(originAndPath)}`, valid: true };
+}
+
+function renderCodexExternalProxyHelper(idPrefix: string): HTMLElement {
+  const proxyBase = currentData?.info?.proxyBase || 'http://127.0.0.1:18900/proxy/';
+  const wrap = node('div', undefined, 'codex-chain-helper');
+  wrap.append(
+    node(
+      'div',
+      t(
+        '上游串联地址（填入现有本地代理的 Provider Base URL，无需改 config.toml）',
+        'Chained Upstream URL (paste into your existing local proxy provider Base URL; leaves config.toml untouched)',
+      ),
+      'agent-profiles-title muted',
+    ),
+  );
+  const inputRow = node('div', undefined, 'codex-chain-row');
+  const upstreamInput = node('input', undefined, 'settings-input mono') as HTMLInputElement;
+  upstreamInput.id = `${idPrefix}-chain-upstream`;
+  upstreamInput.type = 'url';
+  upstreamInput.placeholder = 'https://api.openai.com/v1';
+  upstreamInput.value = codexChainUpstreamDraft;
+  upstreamInput.setAttribute(
+    'aria-label',
+    t('Codex 真实上游 Base URL', 'Codex real upstream Base URL'),
+  );
+
+  const outputCode = node('code', '', 'agent-cmd-code mono');
+  outputCode.id = `${idPrefix}-chain-output`;
+  const copyBtn = node(
+    'button',
+    t('复制串联地址', 'Copy Chained URL'),
+    'settings-copy-btn',
+  ) as HTMLButtonElement;
+  copyBtn.id = `${idPrefix}-chain-copy`;
+  copyBtn.type = 'button';
+
+  const sync = () => {
+    const built = buildCodexChainProxyUrl(proxyBase, upstreamInput.value);
+    outputCode.textContent = built.valid
+      ? built.url
+      : t('请输入有效的 http:// 或 https:// 上游地址', 'Enter a valid http:// or https:// URL');
+    copyBtn.disabled = !built.valid;
+  };
+  upstreamInput.addEventListener('input', () => {
+    codexChainUpstreamDraft = upstreamInput.value;
+    sync();
+  });
+  copyBtn.addEventListener('click', () => {
+    const built = buildCodexChainProxyUrl(proxyBase, upstreamInput.value);
+    if (!built.valid) return;
+    void copyTextToClipboard(built.url).then((ok) => {
+      if (ok) showToast(t('已复制 @codex 串联代理地址', '@codex chained proxy URL copied'));
+      else showToast(t('复制失败，请手动选中复制', 'Copy failed; please copy manually'));
+    });
+  });
+  sync();
+
+  const outRow = node('div', undefined, 'agent-cmd-row');
+  outRow.append(outputCode, copyBtn);
+  inputRow.append(upstreamInput);
+  wrap.append(inputRow, outRow);
+  return wrap;
+}
+
 function createCopyAction(getValue: () => string, label: string, copiedToast: string): HTMLElement {
   const btn = node('button', label, 'settings-copy-btn') as HTMLButtonElement;
   btn.type = 'button';
@@ -770,6 +863,12 @@ function localizedAgentNote(agent: AgentIntegrationStatus): string | null {
         `检测到 ${agent.configDir}/config.toml 已手动指向 Context Loom；为避免覆盖自定义配置，请手动编辑。`,
         agent.note ??
           'Codex config.toml manually points to Context Loom; edit it manually to disconnect.',
+      );
+    }
+    if (agent.externalProxy) {
+      return t(
+        `检测到 ${agent.configDir}/config.toml 当前由其他本地代理（${agent.externalProxy.url}）接管。为避免互相覆写配置，未启用一键修改；可在该代理的上游地址填入下方 @codex 串联代理地址，或使用只读历史同步 / loom wrap codex。`,
+        `Codex config.toml is currently routed through another local proxy (${agent.externalProxy.url}). Automatic editing is paused to prevent conflicts; chain the @codex proxy URL below as that proxy's upstream, run "loom wrap codex", or use read-only History Sync.`,
       );
     }
     if (!agent.installed) {
@@ -990,6 +1089,17 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
       actions.append(
         node('span', t('由 Codex 配置管理', 'Managed by Codex'), 'settings-badge is-muted'),
       );
+    } else if (agent.externalProxy) {
+      actions.append(
+        node(
+          'span',
+          t(
+            `已有本地代理 (${agent.externalProxy.host})`,
+            `Local proxy (${agent.externalProxy.host})`,
+          ),
+          'settings-badge is-warn',
+        ),
+      );
     }
     if (actions.children.length > 0) head.append(actions);
   }
@@ -1023,6 +1133,10 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
   const noteText = localizedAgentNote(agent);
   if (noteText) {
     item.append(node('div', noteText, 'agent-note muted'));
+  }
+
+  if (agent.id === 'codex' && agent.externalProxy) {
+    item.append(renderCodexExternalProxyHelper('local-codex'));
   }
 
   if (agent.id === 'hermes' && agent.connected && agent.hermes) {
@@ -1282,6 +1396,12 @@ function localizedPeerAgentNote(
             'Windows Codex config.toml manually points to Context Loom; edit it directly.',
         );
       }
+      if (agent.externalProxy) {
+        return t(
+          `检测到 Windows 端 config.toml 当前由其他本地代理（${agent.externalProxy.url}）接管。直接覆写会与该代理冲突（且 WSL NAT 模式下无法访问 Windows 127.0.0.1）；推荐开启「历史同步」实现零冲突查看，或将下方 @codex 串联代理地址填入该本地代理的上游地址。`,
+          `Windows Codex config.toml is already routed through another local proxy (${agent.externalProxy.url}). Overwriting config.toml would conflict with it (and WSL NAT cannot reach Windows 127.0.0.1). Enable History Sync for zero-conflict inspection, or paste the @codex chained proxy URL below into that proxy's upstream.`,
+        );
+      }
       return agent.liveConnected
         ? t(
             '已通过 Windows 端 .codex/config.toml 路由至本机 127.0.0.1（利用 WSL2 localhost 转发），支持 Codex 桌面端与 CLI。',
@@ -1357,7 +1477,19 @@ function renderCrossEnvAgentRow(
       ),
     );
   }
-  if (!agent.historySyncEnabled && !agent.liveConnected) {
+  if (agent.externalProxy) {
+    titleWrap.append(
+      node(
+        'span',
+        t(
+          `已有本地代理 (${agent.externalProxy.host})`,
+          `Local proxy (${agent.externalProxy.host})`,
+        ),
+        'settings-badge is-warn',
+      ),
+    );
+  }
+  if (!agent.historySyncEnabled && !agent.liveConnected && !agent.externalProxy) {
     titleWrap.append(node('span', t('未接入', 'Not connected'), 'settings-badge is-muted'));
   }
 
@@ -1416,6 +1548,11 @@ function renderCrossEnvAgentRow(
   const note = localizedPeerAgentNote(hostKind, env, agent);
   if (note) {
     item.append(node('div', note, 'agent-note muted'));
+  }
+  if (agent.id === 'codex' && agent.externalProxy) {
+    item.append(
+      renderCodexExternalProxyHelper(`cross-env-${env.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-codex`),
+    );
   }
 
   return item;

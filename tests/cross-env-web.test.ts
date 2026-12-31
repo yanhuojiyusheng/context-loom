@@ -587,3 +587,198 @@ test('Home session list renders Windows/WSL badges and filters by environment', 
     ['Windows'],
   );
 });
+
+test('Settings Cross-Environment panel shows chained @codex proxy helper when external local proxy is detected', async () => {
+  const elements = new Map<string, Element>();
+  const el = (id: string) => {
+    let found = elements.get(id);
+    if (!found) {
+      found = new Element();
+      found.id = id;
+      elements.set(id, found);
+    }
+    return found;
+  };
+  el('home').hidden = false;
+  el('session-page').hidden = true;
+  el('settings-page').hidden = true;
+
+  const storage = new Map<string, string>();
+
+  const document = {
+    documentElement: new Element(),
+    body: new Element(),
+    hidden: false,
+    title: 'Context Loom',
+    getElementById: (id: string) => el(id),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: (tag: string) => {
+      const node = new Element();
+      node.tagName = tag;
+      return node;
+    },
+    createElementNS: (_ns: string, tag: string) => {
+      const node = new Element();
+      node.tagName = tag;
+      return node;
+    },
+    createTextNode: (text: string) => {
+      const node = new Element();
+      node.textContent = text;
+      return node;
+    },
+  };
+
+  const windowObj = {
+    location: { href: 'http://127.0.0.1:18900/', pathname: '/', search: '', hash: '' },
+    history: { pushState: () => {}, replaceState: () => {} },
+    innerHeight: 900,
+    innerWidth: 1200,
+    scrollY: 0,
+    scrollTo: () => {},
+    addEventListener: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    },
+  };
+
+  runInNewContext(await loadWebAppSource(), {
+    window: windowObj,
+    document,
+    navigator: { language: 'en-US' },
+    location: windowObj.location,
+    history: windowObj.history,
+    localStorage: windowObj.localStorage,
+    URL,
+    URLSearchParams,
+    AbortController,
+    AbortSignal,
+    Response,
+    Headers,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: (cb: () => void) => cb(),
+    console,
+    fetch: async (url: string) => {
+      if (url === '/api/settings') {
+        return Response.json({
+          settings: {
+            edit: { defaultApplyMode: 'manual', toolPlaceholderTemplate: '' },
+            pi: { writebackEnabled: false, writebackMode: 'export-branch' },
+            crossEnv: { extraRoots: {} },
+          },
+          info: {
+            dataDir: '/tmp/loom',
+            piRoots: [],
+            proxyBase: 'http://127.0.0.1:18900/proxy/',
+          },
+        });
+      }
+      if (url === '/api/agents') {
+        return Response.json({ agents: [], detectedAt: '2026-12-31T00:00:00.000Z' });
+      }
+      if (url === '/api/settings/cross-env') {
+        return Response.json({
+          hostKind: 'wsl',
+          hostDistro: 'Ubuntu',
+          supported: true,
+          detectedAt: '2026-12-31T00:00:00.000Z',
+          environments: [
+            {
+              id: 'windows:alice',
+              kind: 'windows',
+              label: 'Windows (alice)',
+              username: 'alice',
+              homeDir: '/mnt/c/Users/alice',
+              agents: [
+                {
+                  id: 'codex',
+                  name: 'Codex',
+                  installed: true,
+                  configDir: '/mnt/c/Users/alice/.codex',
+                  sessionRoots: ['/mnt/c/Users/alice/.codex'],
+                  existingSessionRoots: ['/mnt/c/Users/alice/.codex'],
+                  canHistorySync: true,
+                  historySyncEnabled: false,
+                  canLiveConnect: false,
+                  liveConnected: false,
+                  liveConnectionKind: 'none',
+                  externalProxy: {
+                    url: 'http://127.0.0.1:3425/backend-api/codex',
+                    host: '127.0.0.1:3425',
+                    source: 'openai-base-url',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.startsWith('/api/home/overview')) {
+        return Response.json({
+          days: 30,
+          buckets: [],
+          generatedAt: '2026-12-31T00:00:00.000Z',
+          stale: false,
+          error: null,
+        });
+      }
+      if (url === '/api/cost-totals/snapshot') return Response.json(null);
+      if (url === '/api/cost-totals') return Response.json([]);
+      if (url === '/api/status') return Response.json({ warnings: [] });
+      if (url === '/api/pi/sync')
+        return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
+      if (url.startsWith('/api/pi/sessions')) return Response.json({ sources: [], next: null });
+      if (url.startsWith('/api/pi/current'))
+        return Response.json({ state: 'offline', sessionId: null, instances: [] });
+      if (url.startsWith('/api/home/sessions')) {
+        return Response.json({
+          format: 'summary',
+          total: 0,
+          activeTotal: 0,
+          trashTotal: 0,
+          rows: [],
+          groups: [],
+          workspaces: [],
+          hidden: [],
+          stale: false,
+          pending: 0,
+        });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  await settle();
+  el('settings-btn').click();
+  await settle();
+  await settle();
+
+  const settingsPage = el('settings-page');
+  const detectBtn = findById(settingsPage, 'setting-cross-env-detect');
+  assert.ok(detectBtn);
+  detectBtn.click();
+  await settle();
+  await settle();
+
+  // Live connect button is hidden/disabled when external loopback proxy owns config.toml,
+  // while History Sync button and @codex chained proxy URL helper are available.
+  assert.equal(findById(settingsPage, 'cross-env-live-windows_alice-codex'), undefined);
+  const histBtn = findById(settingsPage, 'cross-env-history-windows_alice-codex');
+  assert.ok(histBtn);
+  assert.equal(histBtn.disabled, false);
+
+  const chainOutput = findById(settingsPage, 'cross-env-windows_alice-codex-chain-output');
+  assert.ok(chainOutput);
+  assert.equal(
+    chainOutput.textContent,
+    'http://127.0.0.1:18900/proxy/@codex/https%3A%2F%2Fapi.openai.com%2Fv1',
+  );
+});

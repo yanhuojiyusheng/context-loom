@@ -117,6 +117,13 @@ export interface HermesIntegrationDetails {
   contextEditEnabled: boolean;
 }
 
+export interface ExternalLoopbackProxyInfo {
+  url: string;
+  host: string;
+  source: 'openai-base-url' | 'model-provider';
+  providerId?: string;
+}
+
 export interface AgentIntegrationStatus {
   id: AgentId;
   name: string;
@@ -132,6 +139,7 @@ export interface AgentIntegrationStatus {
   uninstallCommand: string;
   profiles?: DshProfileIntegrationStatus[];
   hermes?: HermesIntegrationDetails;
+  externalProxy?: ExternalLoopbackProxyInfo;
 }
 
 export interface AgentsResponse {
@@ -162,6 +170,7 @@ export interface PeerAgentStatus {
   liveConnected: boolean;
   liveConnectionKind: PeerAgentLiveKind;
   liveNote?: string;
+  externalProxy?: ExternalLoopbackProxyInfo;
 }
 
 export interface PeerEnvironmentStatus {

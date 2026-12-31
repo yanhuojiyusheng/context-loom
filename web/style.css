@@ -5470,6 +5470,22 @@ p.request-metadata {
   font-size: var(--text-xs);
   line-height: 1.5;
 }
+.codex-chain-helper {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+.codex-chain-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.codex-chain-row .settings-input {
+  flex: 1;
+  min-width: 180px;
+}
 .settings-row {
   display: flex;
   align-items: center;
