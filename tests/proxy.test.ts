@@ -769,10 +769,10 @@ test('write failure does not interrupt successful upstream response and is visib
     assert.equal(response.status, 200);
     assert.equal((await response.json()).choices[0].message.content, 'ok');
     let status: { warnings: string[] } = { warnings: [] };
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 200; i++) {
       status = await (await fetch(`${base}/api/status`)).json();
-      if (status.warnings.length) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (status.warnings.some((w) => w.includes('Record failed'))) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
     assert.match(status.warnings.join(' '), /Record failed/);
     const storageStatus = (await (await fetch(`${base}/api/status`)).json()).storage;

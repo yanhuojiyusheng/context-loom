@@ -583,7 +583,7 @@ test('extensions/antigravity manifest and hooks.json meet Antigravity native plu
 });
 
 test('Antigravity Trash defers native `agy conversations clean --yes` until permanent purge, handles idempotent not-found, and protects App sessions', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-')));
   const cliBrain = join(root, 'antigravity-cli', 'brain');
   const appBrain = join(root, 'antigravity', 'brain');
   const dataDir = join(root, 'loom-data');
@@ -1766,7 +1766,7 @@ test('Antigravity CHECKPOINT does not reinject answered USER_INPUT messages', ()
 });
 
 test('Antigravity force rescan replaces rewritten turns and treats full/compact transcripts as the same source', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-replace-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-replace-')));
   const brain = join(root, 'antigravity-cli', 'brain');
   const dbPath = join(root, 'loom.sqlite');
   const sessionId = 'ag-replace-session';
@@ -1891,7 +1891,7 @@ test('Antigravity force rescan replaces rewritten turns and treats full/compact 
 });
 
 test('Antigravity root migration with rewritten transcript removes stale old-root projections', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-migrate-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-migrate-')));
   const oldBrain = join(root, 'antigravity-cli', 'brain-a');
   const migratedBrain = join(root, 'antigravity-cli', 'brain-b');
   const dbPath = join(root, 'loom.sqlite');
@@ -1988,7 +1988,7 @@ test('Antigravity root migration with rewritten transcript removes stale old-roo
 });
 
 test('Antigravity replacement preserves unmarked legacy history records', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-legacy-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-legacy-')));
   const brain = join(root, 'antigravity-cli', 'brain');
   const dbPath = join(root, 'loom.sqlite');
   const sessionId = 'ag-legacy-session';
@@ -2069,7 +2069,7 @@ test('Antigravity replacement preserves unmarked legacy history records', async 
 });
 
 test('Antigravity A→B→A root round trip reuses the source and leaves only current projections', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-roundtrip-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-roundtrip-')));
   const brainA = join(root, 'antigravity-cli', 'brain-a');
   const brainB = join(root, 'antigravity-cli', 'brain-b');
   const dbPath = join(root, 'loom.sqlite');
@@ -2237,7 +2237,7 @@ function roundTripRecords(dbPath: string, sessionId: string) {
 }
 
 test('Antigravity coexisting roots and missing migrated locations stay isolated', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-coexist-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-coexist-')));
   const brainA = join(root, 'antigravity-cli', 'brain-a');
   const brainB = join(root, 'antigravity-cli', 'brain-b');
   const dbPath = join(root, 'loom.sqlite');
@@ -2301,7 +2301,7 @@ test('Antigravity coexisting roots and missing migrated locations stay isolated'
 });
 
 test('Antigravity prune preserves records referenced by recycle-bin snapshots', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-')));
   const brain = join(root, 'antigravity-cli', 'brain');
   const dbPath = join(root, 'loom.sqlite');
   const sessionId = 'ag-trash-rewrite-session';
@@ -2347,7 +2347,7 @@ test('Antigravity prune preserves records referenced by recycle-bin snapshots', 
 });
 
 test('Antigravity zero-reply rewrite preserves previous projections', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-zero-reply-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-zero-reply-')));
   const brain = join(root, 'antigravity-cli', 'brain');
   const dbPath = join(root, 'loom.sqlite');
   const sessionId = 'zero-main';
@@ -2390,7 +2390,7 @@ test('Antigravity zero-reply rewrite preserves previous projections', async () =
 });
 
 test('Antigravity partial root discovery preserves previous projections', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-partial-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-partial-')));
   const brain = join(root, 'antigravity-cli', 'brain');
   const dbPath = join(root, 'loom.sqlite');
   const sessionId = 'partial-main';
@@ -2441,7 +2441,9 @@ test('Antigravity partial root discovery preserves previous projections', async 
 });
 
 async function verifyAntigravityTrashReviveRewrite(variant: 'full-to-compact' | 'renumber') {
-  const root = await mkdtemp(join(tmpdir(), `loom-antigravity-trash-rewrite-${variant}-`));
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), `loom-antigravity-trash-rewrite-${variant}-`)),
+  );
   const brain = join(root, 'antigravity-cli', 'brain');
   const dbPath = join(root, 'loom.sqlite');
   const sessionId = 'ag-trash-rewrite-session';
@@ -2544,7 +2546,7 @@ test('Antigravity revived trash session replaces rewritten turns after step renu
 });
 
 test('Antigravity trashed projections survive until revive, then restore and purge stay consistent', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-controls-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-controls-')));
   const brain = join(root, 'antigravity-cli', 'brain');
   const dbPath = join(root, 'loom.sqlite');
   const sessionId = 'ag-trash-rewrite-session';
@@ -2635,7 +2637,7 @@ function antigravityTrashVisibility(storage: AsyncStorage, dbPath: string, sessi
 }
 
 test('Antigravity cross-root trash revive hides old root projections and purge does not resurrect them', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-cross-root-trash-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-cross-root-trash-')));
   const brainA = join(root, 'antigravity-cli', 'brain-a');
   const brainB = join(root, 'antigravity-cli', 'brain-b');
   const dbPath = join(root, 'loom.sqlite');
@@ -2710,7 +2712,7 @@ test('Antigravity cross-root trash revive hides old root projections and purge d
 });
 
 test('Antigravity multi-root single-root revive hides non-revived trash projections', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-multi-root-trash-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loom-antigravity-multi-root-trash-')));
   const brainA = join(root, 'antigravity-cli', 'brain-a');
   const brainB = join(root, 'antigravity-cli', 'brain-b');
   const dbPath = join(root, 'loom.sqlite');
