@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
 ### Added
 
 - JSON viewer now supports level-based folding/expanding (`−`, quick level buttons `1`/`2`/`3`, `All`, `+`) plus per-line gutter fold toggles and clickable collapsed summary chips (`… N items }`), preserving original line numbers and clean JSON copy-paste.

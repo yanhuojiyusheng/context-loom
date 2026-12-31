@@ -2,7 +2,7 @@
   "id": "context-loom",
   "name": "Context Loom",
   "description": "Local context inspector and non-destructive context editor for OpenClaw — captures model requests and responses to localhost Context Loom without modifying transcripts.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "activation": {
     "onStartup": true
   },

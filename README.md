@@ -10,7 +10,7 @@
 
 Inspect requests from Pi, DeepSeek Harness (DSH), Hermes Agent, OpenCode, Codex CLI, OpenClaw, and Google Antigravity, track token usage and cache hits, and trim long tool outputs without restarting your session.
 
-Status: **v0.2.1**
+Status: **v0.2.2**
 
 [![npm version](https://img.shields.io/npm/v/context-loom.svg?style=flat-square)](https://www.npmjs.com/package/context-loom)
 [![Node.js >=24](https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
