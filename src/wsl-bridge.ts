@@ -8,6 +8,7 @@ import {
   toggleAgentIntegration,
 } from './agent-integrations.ts';
 import {
+  type ExternalLoopbackProxyInfo,
   installManagedCodexIntegration,
   uninstallManagedCodexIntegration,
 } from './codex-config.ts';
@@ -42,6 +43,7 @@ export interface PeerAgentStatus {
   liveConnected: boolean;
   liveConnectionKind: PeerAgentLiveKind;
   liveNote?: string;
+  externalProxy?: ExternalLoopbackProxyInfo;
 }
 
 export interface PeerEnvironmentStatus extends PeerEnvironment {
@@ -407,6 +409,9 @@ function detectPeerCodex(
       canLiveConnect = false;
       liveNote =
         'Windows Codex config.toml manually points to Context Loom; edit it directly to disconnect.';
+    } else if (codex.externalProxy) {
+      canLiveConnect = false;
+      liveNote = `Windows Codex config.toml is already routed through another local proxy (${codex.externalProxy.url}). Overwriting config.toml would conflict with that proxy (and WSL cannot reach Windows 127.0.0.1 under NAT). Chain Context Loom (/proxy/@codex/...) as that proxy's upstream or use History Sync.`;
     } else {
       canLiveConnect = true;
       liveNote = codex.connected
@@ -431,6 +436,7 @@ function detectPeerCodex(
     liveConnected: codex.connected,
     liveConnectionKind,
     ...(liveNote ? { liveNote } : {}),
+    ...(codex.externalProxy ? { externalProxy: codex.externalProxy } : {}),
   };
 }
 
@@ -694,6 +700,13 @@ export async function toggleCrossEnvLiveIntegration(
           throw new AgentToggleError(
             targetAgent.liveNote ??
               'Windows Codex config.toml manually points to Context Loom; edit it directly.',
+            409,
+          );
+        }
+        if (targetAgent.externalProxy) {
+          throw new AgentToggleError(
+            targetAgent.liveNote ??
+              `Windows Codex config.toml is already routed through another local proxy (${targetAgent.externalProxy.url}); refusing to overwrite it.`,
             409,
           );
         }

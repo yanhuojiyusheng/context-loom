@@ -995,6 +995,36 @@ test('detectCodexIntegration and toggleAgentIntegration preserve ChatGPT backend
         ),
       (error: unknown) => error instanceof AgentToggleError && error.statusCode === 409,
     );
+
+    // 4. Another local loopback proxy in config.toml is detected generically and protected from overwrite.
+    const extProxyHome = join(root, '.codex-ext-proxy');
+    mkdirSync(extProxyHome, { recursive: true });
+    const extProxyToml = [
+      'model_provider = "localgw"',
+      '',
+      '[model_providers.localgw]',
+      'base_url = "http://localhost:3425/v1"',
+      '',
+    ].join('\n');
+    writeFileSync(join(extProxyHome, 'config.toml'), extProxyToml, 'utf8');
+    const extDetected = detectCodexIntegration({
+      env: { PATH: emptyBin },
+      codexHomeDir: extProxyHome,
+    });
+    assert.equal(extDetected.connected, false);
+    assert.equal(extDetected.canToggle, false);
+    assert.equal(extDetected.externalProxy?.host, 'localhost:3425');
+    assert.equal(extDetected.externalProxy?.providerId, 'localgw');
+
+    await assert.rejects(
+      () =>
+        toggleAgentIntegration(
+          { agent: 'codex', enabled: true },
+          { env: { PATH: emptyBin }, codexHomeDir: extProxyHome },
+        ),
+      (error: unknown) => error instanceof AgentToggleError && error.statusCode === 409,
+    );
+    assert.equal(readFileSync(join(extProxyHome, 'config.toml'), 'utf8'), extProxyToml);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

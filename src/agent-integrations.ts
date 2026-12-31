@@ -25,6 +25,8 @@ import { unwrapProxyUrl } from './agent-registry.ts';
 import { defaultAntigravityBrainRoots, getAntigravityConfigDir } from './antigravity-history.ts';
 import {
   detectCodexDefaultUpstream,
+  detectCodexExternalLoopbackProxy,
+  type ExternalLoopbackProxyInfo,
   getCodexConfigPath,
   getCodexHomeDir,
   installManagedCodexIntegration,
@@ -95,6 +97,7 @@ export interface AgentIntegrationStatus {
   uninstallCommand: string;
   profiles?: DshProfileIntegrationStatus[];
   hermes?: HermesIntegrationDetails;
+  externalProxy?: ExternalLoopbackProxyInfo;
 }
 
 export interface AgentDetectionOptions {
@@ -957,6 +960,7 @@ export function detectCodexIntegration(
       : parsedConfig?.openaiBaseUrl;
   const unwrappedActive = activeUrl ? unwrapProxyUrl(activeUrl) : null;
   const pointsToLoom = unwrappedActive !== null;
+  const externalProxy = !pointsToLoom ? detectCodexExternalLoopbackProxy(parsedConfig) : null;
 
   let connectionKind: AgentConnectionKind = 'none';
   let connected = false;
@@ -975,6 +979,9 @@ export function detectCodexIntegration(
   } else if (!installed) {
     canToggle = false;
     note = 'Codex CLI was not detected on PATH or under ~/.codex.';
+  } else if (externalProxy) {
+    canToggle = false;
+    note = `Codex config.toml is already routed through another local proxy (${externalProxy.url}). To avoid config conflicts, chain Context Loom (/proxy/@codex/...) as that proxy's upstream, use "loom wrap codex", or rely on read-only History Sync.`;
   } else {
     const detected = detectCodexDefaultUpstream({ codexHome: configDir, env });
     if (detected.source === 'auth-chatgpt') {
@@ -996,6 +1003,7 @@ export function detectCodexIntegration(
     connectionKind,
     canToggle,
     ...(note ? { note } : {}),
+    ...(externalProxy ? { externalProxy } : {}),
     installCommand: 'loom wrap codex',
     uninstallCommand: 'loom wrap codex',
   };
@@ -1668,6 +1676,13 @@ export async function toggleAgentIntegration(
             agent: current,
             message: 'Codex CLI is already connected via manual config.toml settings.',
           };
+        }
+        if (current.externalProxy) {
+          throw new AgentToggleError(
+            current.note ??
+              `Refusing to overwrite Codex config.toml because it is currently routed through another local proxy (${current.externalProxy.url}).`,
+            409,
+          );
         }
         const rootDir = resolve(options.projectRootDir ?? projectRoot);
         const port = env.LOOM_PORT?.trim() || '18900';

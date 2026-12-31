@@ -449,4 +449,70 @@ describe('wsl-bridge WSL-to-Windows live integration toggles', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('detects external loopback proxy in Windows Codex config.toml and blocks overwrite while keeping remote relays connectable', async () => {
+    const root = makeTempDir('loom-wsl-ext-proxy-');
+    try {
+      const mntRoot = join(root, 'mnt');
+      const winUser = join(mntRoot, 'c', 'Users', 'alice');
+      const codexDir = join(winUser, '.codex');
+      mkdirSync(codexDir, { recursive: true });
+
+      const runCommand: CrossEnvCommandRunner = async () => ({
+        exitCode: 0,
+        stdout: Buffer.from('C:\\Users\\alice\r\n', 'utf8'),
+        stderr: Buffer.alloc(0),
+      });
+
+      const opts = {
+        platform: 'linux' as const,
+        env: { WSL_DISTRO_NAME: 'Ubuntu' },
+        mntRoot,
+        loomBaseUrl: 'http://127.0.0.1:18900',
+        runCommand,
+      };
+
+      // Case 1: Another local loopback proxy owns config.toml -> refuse overwrite (409).
+      const externalProxyToml = 'openai_base_url = "http://127.0.0.1:3425/backend-api/codex"\n';
+      writeFileSync(join(codexDir, 'config.toml'), externalProxyToml, 'utf8');
+
+      const detected = await detectCrossEnvIntegrations(opts);
+      const codexBlocked = detected.environments[0]?.agents.find((a) => a.id === 'codex');
+      assert.equal(codexBlocked?.canLiveConnect, false);
+      assert.equal(codexBlocked?.canHistorySync, true);
+      assert.equal(codexBlocked?.externalProxy?.host, '127.0.0.1:3425');
+
+      await assert.rejects(
+        () =>
+          toggleCrossEnvLiveIntegration(
+            { environmentId: 'windows:alice', agent: 'codex', enabled: true },
+            opts,
+          ),
+        (err: unknown) =>
+          err instanceof AgentToggleError &&
+          err.statusCode === 409 &&
+          /127\.0\.0\.1:3425/u.test(err.message),
+      );
+      assert.equal(readFileSync(join(codexDir, 'config.toml'), 'utf8'), externalProxyToml);
+
+      // Case 2: Remote/LAN upstream (no local loopback proxy) -> connects cleanly as normal.
+      writeFileSync(
+        join(codexDir, 'config.toml'),
+        'openai_base_url = "http://10.159.235.203:8317/v1"\n',
+        'utf8',
+      );
+      const detectedRemote = await detectCrossEnvIntegrations(opts);
+      const codexAllowed = detectedRemote.environments[0]?.agents.find((a) => a.id === 'codex');
+      assert.equal(codexAllowed?.canLiveConnect, true);
+      assert.equal(codexAllowed?.externalProxy, undefined);
+
+      const connected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'codex', enabled: true },
+        opts,
+      );
+      assert.equal(connected.agent.liveConnected, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

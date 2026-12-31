@@ -30,6 +30,13 @@ export interface DetectedCodexUpstream {
   modelProvider?: string;
 }
 
+export interface ExternalLoopbackProxyInfo {
+  url: string;
+  host: string;
+  source: 'openai-base-url' | 'model-provider';
+  providerId?: string;
+}
+
 export function getCodexHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.CODEX_HOME?.trim();
   if (configured) return configured;
@@ -728,6 +735,52 @@ function getActiveCodexRoutingUrl(parsed: ParsedCodexConfigRouting): string | un
     return parsed.providerBaseUrls[parsed.modelProvider];
   }
   return parsed.openaiBaseUrl;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, '');
+  return (
+    lower === 'localhost' || lower === '::1' || lower === '127.0.0.1' || lower.startsWith('127.')
+  );
+}
+
+/**
+ * Detect whether Codex's active routing URL already points at another local loopback proxy
+ * (not Context Loom). Used to avoid fighting over `config.toml` or wrapping an unreachable
+ * peer-side loopback address across WSL/Windows.
+ */
+export function detectCodexExternalLoopbackProxy(
+  parsedConfig: ParsedCodexConfigRouting | undefined,
+): ExternalLoopbackProxyInfo | null {
+  if (!parsedConfig) return null;
+  const usesProvider =
+    Boolean(parsedConfig.modelProvider) &&
+    parsedConfig.modelProvider !== 'openai' &&
+    Boolean(parsedConfig.providerBaseUrls[parsedConfig.modelProvider ?? '']);
+  const activeUrl = usesProvider
+    ? parsedConfig.providerBaseUrls[parsedConfig.modelProvider ?? '']
+    : parsedConfig.openaiBaseUrl;
+  if (!activeUrl) return null;
+  if (unwrapProxyUrl(activeUrl) !== null) return null;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(activeUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return null;
+  if (!isLoopbackHostname(parsedUrl.hostname)) return null;
+  return {
+    url: activeUrl.trim(),
+    host: parsedUrl.host,
+    source: usesProvider ? 'model-provider' : 'openai-base-url',
+    ...(usesProvider && parsedConfig.modelProvider
+      ? { providerId: parsedConfig.modelProvider }
+      : {}),
+  };
 }
 
 function getManagedTargetUrl(
