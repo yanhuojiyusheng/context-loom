@@ -164,9 +164,11 @@ describe('session environment classification (Windows vs WSL)', () => {
       assert.equal(allRes.status, 200);
       const allBody = (await allRes.json()) as {
         availableEnvs?: string[];
+        availableAgentEnvs?: Record<string, string[]>;
         rows: Array<{ sessionId: string; env?: string; envDistro?: string }>;
       };
       assert.deepEqual(allBody.availableEnvs, ['windows', 'wsl']);
+      assert.deepEqual(allBody.availableAgentEnvs?.codex, ['windows', 'wsl']);
       const winRow = allBody.rows.find((r) => r.sessionId === 'sess-win-1');
       const wslRow = allBody.rows.find((r) => r.sessionId === 'sess-wsl-1');
       assert.equal(winRow?.env, 'windows');

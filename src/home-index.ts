@@ -922,14 +922,34 @@ export class HomeIndex {
   private availableEnvsForView(
     view: HomeSessionView,
     hostEnv: ReturnType<typeof getCachedHostEnvironment>,
-  ): SessionEnvironmentKind[] {
+  ): {
+    availableEnvs: SessionEnvironmentKind[];
+    availableAgentEnvs: Partial<Record<HomeSessionAgentKind, SessionEnvironmentKind[]>>;
+  } {
     const filter =
       view === 'trash'
         ? "json_extract(summary, '$.loomDeleted') = 1"
         : "COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1";
+    const knownAgentSqlList = KNOWN_AGENT_IDS.map((id) => `'${id}'`).join(',');
     const rows = this.db
       .prepare(
         `SELECT DISTINCT
+          CASE
+            WHEN json_extract(summary, '$.agentSource.agent') IN (${knownAgentSqlList})
+              THEN json_extract(summary, '$.agentSource.agent')
+            WHEN json_extract(summary, '$.client') IN (${knownAgentSqlList})
+              THEN json_extract(summary, '$.client')
+            WHEN json_extract(summary, '$.dshSource') IS NOT NULL
+              OR (json_extract(summary, '$.dshFileArchived') IS NOT NULL AND json_extract(summary, '$.dshFileArchived') <> 0)
+              OR json_extract(summary, '$.trashKind') = 'dsh'
+              THEN 'dsh'
+            WHEN json_extract(summary, '$.source') IS NOT NULL
+              OR (json_extract(summary, '$.sourceId') IS NOT NULL AND json_extract(summary, '$.sourceId') <> '')
+              OR (json_extract(summary, '$.piCapture') IS NOT NULL AND json_extract(summary, '$.piCapture') <> 0)
+              OR json_extract(summary, '$.trashKind') = 'pi'
+              THEN 'pi'
+            ELSE 'proxy'
+          END AS agent,
           cwd,
           json_extract(summary, '$.agentSource.root') AS agent_root,
           json_extract(summary, '$.dshSource.root') AS dsh_root,
@@ -939,6 +959,7 @@ export class HomeIndex {
         WHERE ${filter}`,
       )
       .all() as Array<{
+      agent?: unknown;
       cwd?: unknown;
       agent_root?: unknown;
       dsh_root?: unknown;
@@ -947,6 +968,7 @@ export class HomeIndex {
     }>;
     let hasWindows = false;
     let hasWsl = false;
+    const perAgent = new Map<HomeSessionAgentKind, Set<SessionEnvironmentKind>>();
     for (const row of rows) {
       const info = inferSessionEnvironment(
         {
@@ -964,14 +986,29 @@ export class HomeIndex {
         },
         hostEnv,
       );
-      if (info?.env === 'windows') hasWindows = true;
-      else if (info?.env === 'wsl') hasWsl = true;
-      if (hasWindows && hasWsl) break;
+      if (!info) continue;
+      if (info.env === 'windows') hasWindows = true;
+      else if (info.env === 'wsl') hasWsl = true;
+      if (isHomeSessionAgentFilter(row.agent) && row.agent !== '') {
+        let set = perAgent.get(row.agent);
+        if (!set) {
+          set = new Set<SessionEnvironmentKind>();
+          perAgent.set(row.agent, set);
+        }
+        set.add(info.env);
+      }
     }
-    const found: SessionEnvironmentKind[] = [];
-    if (hasWindows) found.push('windows');
-    if (hasWsl) found.push('wsl');
-    return found;
+    const availableEnvs: SessionEnvironmentKind[] = [];
+    if (hasWindows) availableEnvs.push('windows');
+    if (hasWsl) availableEnvs.push('wsl');
+    const availableAgentEnvs: Partial<Record<HomeSessionAgentKind, SessionEnvironmentKind[]>> = {};
+    for (const [agentKind, set] of perAgent) {
+      const list: SessionEnvironmentKind[] = [];
+      if (set.has('windows')) list.push('windows');
+      if (set.has('wsl')) list.push('wsl');
+      if (list.length > 0) availableAgentEnvs[agentKind] = list;
+    }
+    return { availableEnvs, availableAgentEnvs };
   }
 
   page(
@@ -1042,7 +1079,7 @@ export class HomeIndex {
       const globalActivePiTotal = Number(globalPiCounts?.active_pi_total ?? 0);
       const globalTrashPiTotal = Number(globalPiCounts?.trash_pi_total ?? 0);
       const availableAgents = this.availableAgentsForView(view);
-      const availableEnvs = this.availableEnvsForView(view, hostEnv);
+      const { availableEnvs, availableAgentEnvs } = this.availableEnvsForView(view, hostEnv);
       if (duplicateMode) {
         let activeTotal = 0;
         let trashTotal = 0;
@@ -1356,6 +1393,7 @@ export class HomeIndex {
           workspaces,
           availableAgents,
           availableEnvs,
+          availableAgentEnvs,
           hostEnv: hostEnv.kind,
           rows: pagedGroups.flatMap((group) => group.rows),
           generatedAt,
@@ -1489,6 +1527,7 @@ export class HomeIndex {
           workspaces,
           availableAgents,
           availableEnvs,
+          availableAgentEnvs,
           hostEnv: hostEnv.kind,
           rows: rows.map((row) => {
             const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;

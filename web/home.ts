@@ -168,6 +168,7 @@ let homeRenderedWorkspace = '';
 let homeWorkspaces: HomeWorkspaceSummary[] = [];
 let homeAvailableAgents: SessionAgentKind[] = [];
 let homeAvailableEnvs: SessionEnvironmentKind[] = [];
+let homeAvailableAgentEnvs: Partial<Record<SessionAgentKind, SessionEnvironmentKind[]>> = {};
 let homeHostEnv: 'wsl' | 'windows' | 'other' = 'other';
 let homeSessionTotal = 0;
 let homeTrashTotal = 0;
@@ -298,7 +299,6 @@ interface HomeControlElements {
   homeViewActiveButton: HTMLButtonElement;
   homeViewTrashButton: HTMLButtonElement;
   sessionWorkspaceSelect: HTMLSelectElement;
-  sessionEnvSelect: HTMLSelectElement | null;
   sessionAgentSelect: HTMLSelectElement | null;
   sessionSearchInput: HTMLInputElement;
   sessionSearchClear: HTMLButtonElement;
@@ -434,55 +434,15 @@ function agentFilterLabel(agent: HomeSessionAgentFilter): string {
   return agentDisplayLabel(agent);
 }
 
-function renderAgentFilterControl(): void {
-  const { sessionAgentSelect } = controls();
-  if (!sessionAgentSelect) return;
-  const options: HTMLOptionElement[] = [];
-  const allOption = node('option', 'Agent');
-  allOption.value = '';
-  options.push(allOption);
-  let selectedFound = sessionAgentFilter === '';
-  for (const agent of homeAvailableAgents) {
-    if (agent === sessionAgentFilter) selectedFound = true;
-    const option = node('option', agentFilterOptionLabel(agent));
-    option.value = agent;
-    options.push(option);
-  }
-  if (!selectedFound && sessionAgentFilter) {
-    const fallback = node('option', agentFilterOptionLabel(sessionAgentFilter));
-    fallback.value = sessionAgentFilter;
-    options.push(fallback);
-  }
-  sessionAgentSelect.replaceChildren(...options);
-  sessionAgentSelect.value = sessionAgentFilter;
-  const label = agentFilterLabel(sessionAgentFilter);
-  sessionAgentSelect.setAttribute('aria-label', t('按 Agent 筛选', 'Filter by Agent'));
-  sessionAgentSelect.title = sessionAgentFilter
-    ? t(`当前仅显示来自「${label}」的会话`, `Showing sessions from ${label}`)
-    : t('按 Agent 筛选', 'Filter by Agent');
-  if (sessionAgentFilter) addClass(sessionAgentSelect, 'is-filtered');
-  else removeClass(sessionAgentSelect, 'is-filtered');
-  const headerCell = sessionAgentSelect.parentElement;
-  if (headerCell) {
-    if (sessionAgentFilter) addClass(headerCell, 'is-filtered');
-    else removeClass(headerCell, 'is-filtered');
-  }
+function envShortLabel(env: SessionEnvironmentKind): string {
+  return env === 'windows' ? 'Win' : 'WSL';
 }
 
-function envBadgeLabel(env: SessionEnvironmentKind): string {
+function envFullLabel(env: SessionEnvironmentKind): string {
   return env === 'windows' ? 'Windows' : 'WSL';
 }
 
-function envBadgeTitle(env: SessionEnvironmentKind, distro?: string): string {
-  if (env === 'wsl') {
-    return distro
-      ? t(`运行环境：WSL (${distro})`, `Environment: WSL (${distro})`)
-      : t('运行环境：WSL', 'Environment: WSL');
-  }
-  return t('运行环境：Windows', 'Environment: Windows');
-}
-
-function shouldShowEnvBadge(
+function shouldShowAgentEnv(
   rowEnv: SessionEnvironmentKind | undefined,
 ): rowEnv is SessionEnvironmentKind {
   if (rowEnv !== 'windows' && rowEnv !== 'wsl') return false;
@@ -493,44 +453,121 @@ function shouldShowEnvBadge(
   );
 }
 
-function createSessionEnvBadge(env: SessionEnvironmentKind, distro?: string): HTMLElement {
-  const badge = node('small', envBadgeLabel(env), `session-env-badge is-${env}`);
-  badge.title = envBadgeTitle(env, distro);
-  return badge;
+function currentAgentSelectValue(): string {
+  if (sessionAgentFilter && sessionEnvFilter) {
+    return `${sessionAgentFilter}@${sessionEnvFilter}`;
+  }
+  if (sessionAgentFilter) return sessionAgentFilter;
+  if (sessionEnvFilter) return `env:${sessionEnvFilter}`;
+  return '';
 }
 
-function renderEnvFilterControl(): void {
-  const { sessionEnvSelect } = controls();
-  if (!sessionEnvSelect) return;
-  const shouldShow = homeAvailableEnvs.length > 1 || sessionEnvFilter !== '';
-  sessionEnvSelect.hidden = !shouldShow;
+function parseAgentSelectValue(raw: string): {
+  agent: HomeSessionAgentFilter;
+  env: HomeSessionEnvFilter;
+} {
+  if (!raw) return { agent: '', env: '' };
+  if (raw === 'env:windows') return { agent: '', env: 'windows' };
+  if (raw === 'env:wsl') return { agent: '', env: 'wsl' };
+  const at = raw.indexOf('@');
+  if (at > 0) {
+    const agentPart = raw.slice(0, at);
+    const envPart = raw.slice(at + 1);
+    if (
+      isSessionAgentFilter(agentPart) &&
+      agentPart !== '' &&
+      (envPart === 'windows' || envPart === 'wsl')
+    ) {
+      return { agent: agentPart, env: envPart };
+    }
+  }
+  if (isSessionAgentFilter(raw)) {
+    return { agent: raw, env: '' };
+  }
+  return { agent: '', env: '' };
+}
+
+function renderAgentFilterControl(): void {
+  const { sessionAgentSelect } = controls();
+  if (!sessionAgentSelect) return;
+  const crossEnvActive = homeAvailableEnvs.length > 1 || sessionEnvFilter !== '';
+  const selectedValue = currentAgentSelectValue();
   const options: HTMLOptionElement[] = [];
-  const allOption = node('option', t('全部环境', 'All Environments'));
+  const allOption = node('option', 'Agent');
   allOption.value = '';
   options.push(allOption);
-  let selectedFound = sessionEnvFilter === '';
-  for (const env of homeAvailableEnvs) {
-    if (env === sessionEnvFilter) selectedFound = true;
-    const option = node('option', envBadgeLabel(env));
-    option.value = env;
+  let selectedFound = selectedValue === '';
+
+  const pushOption = (value: string, label: string) => {
+    if (value === selectedValue) selectedFound = true;
+    const option = node('option', label);
+    option.value = value;
     options.push(option);
+  };
+
+  if (crossEnvActive) {
+    for (const env of homeAvailableEnvs) {
+      pushOption(`env:${env}`, envFullLabel(env));
+    }
   }
-  if (!selectedFound && sessionEnvFilter) {
-    const fallback = node('option', envBadgeLabel(sessionEnvFilter));
-    fallback.value = sessionEnvFilter;
-    options.push(fallback);
+
+  for (const agent of homeAvailableAgents) {
+    const baseLabel = agentFilterOptionLabel(agent);
+    const agentEnvs = homeAvailableAgentEnvs[agent] ?? [];
+    if (crossEnvActive && agentEnvs.length > 1) {
+      pushOption(agent, baseLabel);
+      for (const env of agentEnvs) {
+        pushOption(`${agent}@${env}`, `${baseLabel} · ${envShortLabel(env)}`);
+      }
+    } else if (crossEnvActive && agentEnvs.length === 1 && agentEnvs[0]) {
+      pushOption(`${agent}@${agentEnvs[0]}`, `${baseLabel} · ${envShortLabel(agentEnvs[0])}`);
+    } else {
+      pushOption(agent, baseLabel);
+    }
   }
-  sessionEnvSelect.replaceChildren(...options);
-  sessionEnvSelect.value = sessionEnvFilter;
-  sessionEnvSelect.setAttribute('aria-label', t('按环境筛选', 'Filter by environment'));
-  sessionEnvSelect.title = sessionEnvFilter
-    ? t(
-        `当前仅显示来自「${envBadgeLabel(sessionEnvFilter)}」的会话`,
-        `Showing sessions from ${envBadgeLabel(sessionEnvFilter)}`,
-      )
-    : t('按环境筛选', 'Filter by environment');
-  if (sessionEnvFilter) addClass(sessionEnvSelect, 'is-filtered');
-  else removeClass(sessionEnvSelect, 'is-filtered');
+
+  if (!selectedFound && selectedValue) {
+    const fallbackLabel =
+      sessionAgentFilter && sessionEnvFilter
+        ? `${agentFilterOptionLabel(sessionAgentFilter)} · ${envShortLabel(sessionEnvFilter)}`
+        : sessionAgentFilter
+          ? agentFilterOptionLabel(sessionAgentFilter)
+          : sessionEnvFilter
+            ? envFullLabel(sessionEnvFilter)
+            : selectedValue;
+    pushOption(selectedValue, fallbackLabel);
+  }
+
+  sessionAgentSelect.replaceChildren(...options);
+  sessionAgentSelect.value = selectedValue;
+  const isFiltered = Boolean(sessionAgentFilter || sessionEnvFilter);
+  const filterDesc =
+    sessionAgentFilter && sessionEnvFilter
+      ? `${agentFilterLabel(sessionAgentFilter)} (${envFullLabel(sessionEnvFilter)})`
+      : sessionAgentFilter
+        ? agentFilterLabel(sessionAgentFilter)
+        : sessionEnvFilter
+          ? envFullLabel(sessionEnvFilter)
+          : '';
+  sessionAgentSelect.setAttribute('aria-label', t('按 Agent 筛选', 'Filter by Agent'));
+  sessionAgentSelect.title = isFiltered
+    ? t(`当前仅显示来自「${filterDesc}」的会话`, `Showing sessions from ${filterDesc}`)
+    : t('按 Agent 筛选', 'Filter by Agent');
+  if (isFiltered) addClass(sessionAgentSelect, 'is-filtered');
+  else removeClass(sessionAgentSelect, 'is-filtered');
+  const headerCell = sessionAgentSelect.parentElement;
+  if (headerCell) {
+    if (isFiltered) addClass(headerCell, 'is-filtered');
+    else removeClass(headerCell, 'is-filtered');
+  }
+  const table =
+    typeof sessionAgentSelect.closest === 'function'
+      ? (sessionAgentSelect.closest('table') as HTMLElement | null)
+      : null;
+  if (table) {
+    if (crossEnvActive) addClass(table, 'has-cross-env');
+    else removeClass(table, 'has-cross-env');
+  }
 }
 
 function renderWorkspaceOptions(): void {
@@ -2840,7 +2877,6 @@ export function initHomeControls(): void {
     homeViewActiveButton: el('home-view-active') as HTMLButtonElement,
     homeViewTrashButton: el('home-view-trash') as HTMLButtonElement,
     sessionWorkspaceSelect: el('session-workspace') as HTMLSelectElement,
-    sessionEnvSelect: document.getElementById('session-env') as HTMLSelectElement | null,
     sessionAgentSelect: document.getElementById('session-agent-filter') as HTMLSelectElement | null,
     sessionSearchInput: el('session-search') as HTMLInputElement,
     sessionSearchClear: el('session-search-clear') as HTMLButtonElement,
@@ -2888,25 +2924,12 @@ export function initHomeControls(): void {
     void homeEnv.onRefresh();
   });
 
-  elements.sessionEnvSelect?.addEventListener('change', () => {
-    const raw = elements.sessionEnvSelect?.value.trim() ?? '';
-    const next: HomeSessionEnvFilter = raw === 'windows' || raw === 'wsl' ? raw : '';
-    if (next === sessionEnvFilter) return;
-    sessionEnvFilter = next;
-    selectAllMatching = false;
-    selectOlderDuplicatesMatching = false;
-    selectedHomeSessions.clear();
-    sessionPage = 0;
-    renderEnvFilterControl();
-    syncHomeSelectionControls();
-    void homeEnv.onRefresh();
-  });
-
   elements.sessionAgentSelect?.addEventListener('change', () => {
     const raw = elements.sessionAgentSelect?.value.trim() ?? '';
-    const next: HomeSessionAgentFilter = isSessionAgentFilter(raw) ? raw : '';
-    if (next === sessionAgentFilter) return;
-    sessionAgentFilter = next;
+    const parsed = parseAgentSelectValue(raw);
+    if (parsed.agent === sessionAgentFilter && parsed.env === sessionEnvFilter) return;
+    sessionAgentFilter = parsed.agent;
+    sessionEnvFilter = parsed.env;
     selectAllMatching = false;
     selectOlderDuplicatesMatching = false;
     selectedHomeSessions.clear();
@@ -3405,7 +3428,6 @@ function renderHomeSummary(): void {
   renderOverview([], [], true, [], homePageCapturedCount());
   syncHomeViewControls();
   renderWorkspaceOptions();
-  renderEnvFilterControl();
   renderAgentFilterControl();
   renderSessionModelFilterChip();
   const staleSuffix = homeState.rowsStale ? t('（更新中）', ' (updating)') : '';
@@ -3749,9 +3771,6 @@ function renderHomeSummary(): void {
     ) {
       title.append(node('small', t('无回复', 'No replies'), 'session-quick-badge'));
     }
-    if (shouldShowEnvBadge(data.env)) {
-      title.append(createSessionEnvBadge(data.env, data.envDistro));
-    }
     const workspaceCwd =
       typeof data.cwd === 'string' && data.cwd.trim()
         ? data.cwd.trim()
@@ -3848,7 +3867,14 @@ function renderHomeSummary(): void {
       time.dataset.updatedAt = data.updated;
       time.title = new Date(data.updated).toLocaleString(locale());
     }
-    const agentCell = createSessionAgentCell([resolveSessionAgent(data)]);
+    const agentCell = createSessionAgentCell([
+      {
+        kind: resolveSessionAgent(data),
+        ...(shouldShowAgentEnv(data.env)
+          ? { env: data.env, ...(data.envDistro ? { envDistro: data.envDistro } : {}) }
+          : {}),
+      },
+    ]);
     row.append(selectCell, title, agentCell, count, tokens, cost, modelCell, time);
     return row;
   };
@@ -3960,17 +3986,7 @@ function renderHomeSummary(): void {
         expandedDuplicateGroups.add(group.groupKey);
         renderHomeSummary();
       });
-      headWrap.append(toggleBtn, titleSpan, countBadge);
-      const groupEnvMap = new Map<SessionEnvironmentKind, string | undefined>();
-      for (const item of group.rows) {
-        if (shouldShowEnvBadge(item.env) && !groupEnvMap.has(item.env)) {
-          groupEnvMap.set(item.env, item.envDistro);
-        }
-      }
-      for (const [envKind, distro] of groupEnvMap) {
-        headWrap.append(createSessionEnvBadge(envKind, distro));
-      }
-      headWrap.append(keepNewestBtn);
+      headWrap.append(toggleBtn, titleSpan, countBadge, keepNewestBtn);
       titleCell.append(headWrap);
 
       groupRow.addEventListener('click', () => {
@@ -4009,7 +4025,12 @@ function renderHomeSummary(): void {
         timeCell.title = new Date(group.latestUpdated).toLocaleString(locale());
       }
 
-      const groupAgents = group.rows.map((item) => resolveSessionAgent(item));
+      const groupAgents = group.rows.map((item) => ({
+        kind: resolveSessionAgent(item),
+        ...(shouldShowAgentEnv(item.env)
+          ? { env: item.env, ...(item.envDistro ? { envDistro: item.envDistro } : {}) }
+          : {}),
+      }));
       const agentCell = createSessionAgentCell(groupAgents);
       groupRow.append(
         selectCell,
@@ -4514,6 +4535,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     workspaces?: HomeWorkspaceSummary[];
     availableAgents?: SessionAgentKind[];
     availableEnvs?: SessionEnvironmentKind[];
+    availableAgentEnvs?: Partial<Record<SessionAgentKind, SessionEnvironmentKind[]>>;
     hostEnv?: 'wsl' | 'windows' | 'other';
     sources: PiSource[];
     records: Summary[];
@@ -4580,6 +4602,16 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
           (item): item is SessionEnvironmentKind => item === 'windows' || item === 'wsl',
         )
       : [];
+    const nextAvailableAgentEnvs: Partial<Record<SessionAgentKind, SessionEnvironmentKind[]>> = {};
+    if (page.availableAgentEnvs && typeof page.availableAgentEnvs === 'object') {
+      for (const [agentKey, rawEnvs] of Object.entries(page.availableAgentEnvs)) {
+        if (!isSessionAgentFilter(agentKey) || agentKey === '' || !Array.isArray(rawEnvs)) continue;
+        const filtered = rawEnvs.filter(
+          (item): item is SessionEnvironmentKind => item === 'windows' || item === 'wsl',
+        );
+        if (filtered.length > 0) nextAvailableAgentEnvs[agentKey] = filtered;
+      }
+    }
     const nextHostEnv: 'wsl' | 'windows' | 'other' =
       page.hostEnv === 'wsl' || page.hostEnv === 'windows' ? page.hostEnv : 'other';
     const duplicateFilter =
@@ -4860,6 +4892,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         homeWorkspaces,
         homeAvailableAgents,
         homeAvailableEnvs,
+        homeAvailableAgentEnvs,
         homeHostEnv,
         homeState.rowsStale,
         homeState.rowsPending,
@@ -4893,6 +4926,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         nextWorkspaces,
         nextAvailableAgents,
         nextAvailableEnvs,
+        nextAvailableAgentEnvs,
         nextHostEnv,
         page.stale,
         page.pending,
@@ -4949,6 +4983,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeWorkspaces = nextWorkspaces;
     homeAvailableAgents = nextAvailableAgents;
     homeAvailableEnvs = nextAvailableEnvs;
+    homeAvailableAgentEnvs = nextAvailableAgentEnvs;
     homeHostEnv = nextHostEnv;
     homeState.rowsStale = page.stale ?? false;
     homeState.rowsPending = page.pending ?? 0;

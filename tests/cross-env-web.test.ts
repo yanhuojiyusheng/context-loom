@@ -380,7 +380,7 @@ test('Settings Cross-Environment panel detects on demand and toggles history and
   });
 });
 
-test('Home session list renders Windows/WSL badges and filters by environment', async () => {
+test('Home session list distinguishes Windows/WSL inside the Agent column pills and selector', async () => {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
     let found = elements.get(id);
@@ -394,7 +394,6 @@ test('Home session list renders Windows/WSL badges and filters by environment', 
   el('home').hidden = false;
   el('session-page').hidden = true;
   el('settings-page').hidden = true;
-  el('session-env').hidden = true;
 
   const storage = new Map<string, string>();
   const requestedUrls: string[] = [];
@@ -506,8 +505,11 @@ test('Home session list renders Windows/WSL badges and filters by environment', 
       requestedUrls.push(url);
       if (url.startsWith('/api/home/sessions')) {
         const parsed = new URL(url, 'http://127.0.0.1:18900');
+        const agentFilter = parsed.searchParams.get('agent');
         const envFilter = parsed.searchParams.get('env');
-        const filteredRows = envFilter ? rows.filter((r) => r.env === envFilter) : rows;
+        const filteredRows = rows.filter(
+          (r) => (!agentFilter || r.client === agentFilter) && (!envFilter || r.env === envFilter),
+        );
         return Response.json({
           format: 'summary',
           total: filteredRows.length,
@@ -518,6 +520,7 @@ test('Home session list renders Windows/WSL badges and filters by environment', 
           workspaces: [],
           availableAgents: ['codex'],
           availableEnvs: ['windows', 'wsl'],
+          availableAgentEnvs: { codex: ['windows', 'wsl'] },
           hostEnv: 'wsl',
           hidden: [],
           stale: false,
@@ -548,43 +551,62 @@ test('Home session list renders Windows/WSL badges and filters by environment', 
   await settle();
   await settle();
 
-  const envSelect = el('session-env');
-  assert.equal(envSelect.hidden, false);
+  // Agent column selector includes system variants directly (no separate toolbar env dropdown).
+  const agentSelect = el('session-agent-filter');
   assert.deepEqual(
-    envSelect.children.map((opt) => opt.value),
-    ['', 'windows', 'wsl'],
+    agentSelect.children.map((opt) => ({ value: opt.value, text: opt.textContent })),
+    [
+      { value: '', text: 'Agent' },
+      { value: 'env:windows', text: 'Windows' },
+      { value: 'env:wsl', text: 'WSL' },
+      { value: 'codex', text: 'Codex' },
+      { value: 'codex@windows', text: 'Codex · Win' },
+      { value: 'codex@wsl', text: 'Codex · WSL' },
+    ],
   );
 
-  const badges = descendants(el('sessions')).filter((node) =>
-    node.className.includes('session-env-badge'),
+  // Environment suffix renders inside the Agent pill itself, NOT as an extra badge in the title column.
+  const allNodes = descendants(el('sessions'));
+  assert.equal(
+    allNodes.some((node) => node.className.includes('session-env-badge')),
+    false,
   );
+  const envSuffixes = allNodes.filter((node) => node.className.includes('session-agent-env'));
   assert.deepEqual(
-    badges.map((b) => b.textContent),
-    ['Windows', 'WSL'],
+    envSuffixes.map((s) => s.textContent),
+    ['Win', 'WSL'],
   );
-  assert.match(badges[1]?.title ?? '', /Ubuntu/u);
+  const agentPills = allNodes.filter((node) => node.className.includes('session-agent-pill'));
+  assert.match(agentPills[0]?.title ?? '', /Windows/u);
+  assert.match(agentPills[1]?.title ?? '', /Ubuntu/u);
 
-  envSelect.value = 'windows';
+  // Selecting 'codex@windows' queries both &agent=codex and &env=windows.
+  agentSelect.value = 'codex@windows';
   for (const listener of (
-    envSelect as unknown as {
+    agentSelect as unknown as {
       listenerMap: Map<string, Array<(event?: unknown) => unknown>>;
     }
   ).listenerMap.get('change') ?? []) {
-    listener({ target: envSelect });
+    listener({ target: agentSelect });
   }
   await settle();
   await settle();
 
   assert.ok(
-    requestedUrls.some((u) => u.startsWith('/api/home/sessions') && u.includes('&env=windows')),
-    'Changing environment filter should request &env=windows',
+    requestedUrls.some(
+      (u) =>
+        u.startsWith('/api/home/sessions') &&
+        u.includes('&agent=codex') &&
+        u.includes('&env=windows'),
+    ),
+    'Selecting codex@windows should request &agent=codex&env=windows',
   );
-  const filteredBadges = descendants(el('sessions')).filter((node) =>
-    node.className.includes('session-env-badge'),
+  const filteredSuffixes = descendants(el('sessions')).filter((node) =>
+    node.className.includes('session-agent-env'),
   );
   assert.deepEqual(
-    filteredBadges.map((b) => b.textContent),
-    ['Windows'],
+    filteredSuffixes.map((s) => s.textContent),
+    ['Win'],
   );
 });
 

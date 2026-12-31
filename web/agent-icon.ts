@@ -1,6 +1,13 @@
 import { node, svg } from './dom.js';
 import { t } from './i18n.js';
-import type { AgentId, HomeSessionAgentFilter, KnownAgentId, PiSource, Summary } from './types.js';
+import type {
+  AgentId,
+  HomeSessionAgentFilter,
+  KnownAgentId,
+  PiSource,
+  SessionEnvironmentKind,
+  Summary,
+} from './types.js';
 
 const PI_ICON_PATH = 'M0 0v24h6v-6h6v-6H6V6h6v6h6V0Zm18 12v12h6V12Z';
 const HERMES_ICON_PATHS: ReadonlyArray<{ d: string; evenodd?: boolean }> = [
@@ -341,7 +348,30 @@ export function resolveSessionAgent(data: {
   return 'proxy';
 }
 
-export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
+export interface SessionAgentBadgeEntry {
+  kind: SessionAgentKind;
+  env?: SessionEnvironmentKind;
+  envDistro?: string;
+}
+
+function appendAgentEnvSuffix(
+  pill: HTMLElement,
+  env?: SessionEnvironmentKind,
+  envDistro?: string,
+): void {
+  if (env !== 'windows' && env !== 'wsl') return;
+  const label = env === 'windows' ? 'Win' : 'WSL';
+  const suffix = node('span', label, `session-agent-env is-${env}`);
+  pill.append(suffix);
+  const envFull = env === 'windows' ? 'Windows' : envDistro ? `WSL (${envDistro})` : 'WSL';
+  pill.title = pill.title ? `${pill.title} · ${envFull}` : envFull;
+}
+
+export function createSessionAgentBadge(
+  kind: SessionAgentKind,
+  env?: SessionEnvironmentKind,
+  envDistro?: string,
+): HTMLElement {
   const pill = node('span', undefined, `session-agent-pill is-${kind}`);
   if (kind === 'pi') {
     const iconWrap = node('span', undefined, 'session-agent-icon is-pi');
@@ -349,6 +379,7 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('pi', 11));
     pill.append(iconWrap, node('span', 'Pi'));
     pill.title = t('来自 Pi 的会话', 'Session from Pi');
+    appendAgentEnvSuffix(pill, env, envDistro);
     return pill;
   }
   if (kind === 'dsh') {
@@ -357,6 +388,7 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('dsh', 13));
     pill.append(iconWrap, node('span', 'DSH'));
     pill.title = t('来自 DeepSeek Harness（DSH）的会话', 'Session from DeepSeek Harness (DSH)');
+    appendAgentEnvSuffix(pill, env, envDistro);
     return pill;
   }
   if (kind === 'hermes') {
@@ -365,6 +397,7 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('hermes', 13));
     pill.append(iconWrap, node('span', 'Hermes'));
     pill.title = t('来自 Hermes Agent 的会话', 'Session from Hermes Agent');
+    appendAgentEnvSuffix(pill, env, envDistro);
     return pill;
   }
   if (kind === 'opencode') {
@@ -373,6 +406,7 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('opencode', 12));
     pill.append(iconWrap, node('span', 'OpenCode'));
     pill.title = t('来自 OpenCode 的会话', 'Session from OpenCode');
+    appendAgentEnvSuffix(pill, env, envDistro);
     return pill;
   }
   if (kind === 'codex') {
@@ -380,7 +414,8 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.setAttribute('aria-hidden', 'true');
     iconWrap.append(createAgentSvg('codex', 13));
     pill.append(iconWrap, node('span', 'Codex'));
-    pill.title = t('来自 Codex CLI 的会话', 'Session from Codex CLI');
+    pill.title = t('来自 Codex 的会话', 'Session from Codex');
+    appendAgentEnvSuffix(pill, env, envDistro);
     return pill;
   }
   if (kind === 'openclaw') {
@@ -389,6 +424,7 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('openclaw', 13));
     pill.append(iconWrap, node('span', 'OpenClaw'));
     pill.title = t('来自 OpenClaw 的会话', 'Session from OpenClaw');
+    appendAgentEnvSuffix(pill, env, envDistro);
     return pill;
   }
   if (kind === 'antigravity') {
@@ -397,6 +433,7 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('antigravity', 13));
     pill.append(iconWrap, node('span', 'Antigravity'));
     pill.title = t('来自 Google Antigravity 的会话', 'Session from Google Antigravity');
+    appendAgentEnvSuffix(pill, env, envDistro);
     return pill;
   }
   if (kind === 'proxy') {
@@ -405,20 +442,32 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
       '通过本地代理直接转发的会话（未携带 Agent 标识）',
       'Direct local proxy session without an agent header',
     );
+    appendAgentEnvSuffix(pill, env, envDistro);
     return pill;
   }
   const fullLabel = agentDisplayLabel(kind);
   pill.append(node('span', agentShortLabel(kind)));
   pill.title = t(`来自 ${fullLabel} 的会话`, `Session from ${fullLabel}`);
+  appendAgentEnvSuffix(pill, env, envDistro);
   return pill;
 }
 
-export function createSessionAgentCell(kinds: SessionAgentKind[]): HTMLTableCellElement {
+export function createSessionAgentCell(
+  items: Array<SessionAgentKind | SessionAgentBadgeEntry>,
+): HTMLTableCellElement {
   const cell = node('td', undefined, 'session-agent-col');
-  const unique = [...new Set(kinds)];
+  const seen = new Set<string>();
+  const unique: SessionAgentBadgeEntry[] = [];
+  for (const item of items) {
+    const entry: SessionAgentBadgeEntry = typeof item === 'string' ? { kind: item } : item;
+    const key = `${entry.kind}\0${entry.env ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(entry);
+  }
   const list = node('div', undefined, 'session-agent-list');
-  for (const kind of unique.length ? unique : (['proxy'] as SessionAgentKind[])) {
-    list.append(createSessionAgentBadge(kind));
+  for (const entry of unique.length ? unique : [{ kind: 'proxy' as SessionAgentKind }]) {
+    list.append(createSessionAgentBadge(entry.kind, entry.env, entry.envDistro));
   }
   cell.append(list);
   return cell;
