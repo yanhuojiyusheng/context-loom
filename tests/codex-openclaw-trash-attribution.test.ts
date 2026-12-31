@@ -13,7 +13,8 @@ import { AsyncStorage } from '../src/async-storage.ts';
 import { classifyAgentTrashOwnedRecords } from '../src/storage-requests.ts';
 
 function tempDir(prefix: string): string {
-  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  // Use `.native` so Windows 8.3 short paths (e.g. RUNNER~1) expand to match fs/promises realpath.
+  return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
 }
 
 let mtimeBump = 0;
