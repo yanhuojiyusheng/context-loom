@@ -105,7 +105,12 @@ test('formatRequestExport renders complete Markdown with safe fences and image p
   assert.match(md, /12345678-aaaa-4bbb-8ccc-1234567890ab/);
   assert.match(md, /claude-opus-4/);
   assert.match(md, /75\.0%/);
-  assert.match(md, /## .*1.*[\s\S]*### read/);
+  assert.match(md, /## 系统提示词 \(1\)[\s\S]*You are a helpful assistant\./);
+  assert.ok(
+    md.indexOf('## 系统提示词 (1)') < md.indexOf('## 工具定义 (1)'),
+    'system prompt section appears prominently before tool definitions',
+  );
+  assert.match(md, /## 工具定义 \(1\)[\s\S]*### read/);
   assert.match(md, /Read a file from disk\./);
   assert.match(md, /\[image: image\/png\]/);
   assert.doesNotMatch(md, /AAAA/);
@@ -114,6 +119,18 @@ test('formatRequestExport renders complete Markdown with safe fences and image p
   assert.match(md, /export const x = 1;/);
   assert.match(md, /The file exports `x = 1`\./);
   assert.equal(exportFilename(detail, 'markdown'), 'loom-request-12345678-aaa.md');
+});
+
+test('formatRequestExport extracts top-level system and instructions fields when messages has none', () => {
+  const { formatRequestExport } = loadExporter();
+  const detail = sampleDetail();
+  detail.forwardedRequest = {
+    model: 'claude-opus-4',
+    system: [{ type: 'text', text: 'Top-level Anthropic system prompt' }],
+    messages: [{ role: 'user', content: 'hello' }],
+  };
+  const md = formatRequestExport(detail, 'markdown', 'Anthropic');
+  assert.match(md, /## 系统提示词 \(1\)[\s\S]*Top-level Anthropic system prompt/);
 });
 
 test('formatRequestExport renders readable plain text and escapes nested backticks in Markdown', () => {

@@ -222,6 +222,27 @@ function renderMessageText(
   return sections.join('\n\n');
 }
 
+function extractTopLevelSystem(request: Record<string, unknown>): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const key of ['system', 'instructions', 'system_instruction'] as const) {
+    const value = request[key];
+    if (value == null) continue;
+    if (typeof value === 'string' && value.trim()) {
+      out.push({ role: 'system', content: value });
+    } else if (Array.isArray(value) && value.length > 0) {
+      out.push({ role: 'system', content: value });
+    } else if (typeof value === 'object') {
+      const obj = object(value);
+      if (Array.isArray(obj?.parts) && obj.parts.length > 0) {
+        out.push({ role: 'system', content: obj.parts });
+      } else if (typeof obj?.text === 'string' && obj.text.trim()) {
+        out.push({ role: 'system', content: obj.text });
+      }
+    }
+  }
+  return out;
+}
+
 export function formatRequestExport(
   detail: Detail,
   format: RequestExportFormat,
@@ -229,11 +250,20 @@ export function formatRequestExport(
 ): string {
   const request =
     object(detail.forwardedRequest == null ? detail.request : detail.forwardedRequest) ?? {};
-  const messages = Array.isArray(request.messages)
+  const allMessages = Array.isArray(request.messages)
     ? request.messages
         .map((item) => object(item))
         .filter((item): item is Record<string, unknown> => Boolean(item))
     : [];
+  // Separate leading system/developer instructions into a dedicated top-level section so they
+  // appear right at the top instead of being buried behind long tool-definition schemas.
+  const isInstruction = (msg: Record<string, unknown>) =>
+    msg.role === 'system' || msg.role === 'developer';
+  let split = 0;
+  while (split < allMessages.length && isInstruction(allMessages[split] as Record<string, unknown>))
+    split++;
+  const systemMessages = split > 0 ? allMessages.slice(0, split) : extractTopLevelSystem(request);
+  const conversationMessages = allMessages.slice(split);
   const tools = Array.isArray(request.tools) ? request.tools : [];
   const responseMessages = Array.isArray(detail.response?.messages)
     ? detail.response.messages
@@ -275,6 +305,15 @@ export function formatRequestExport(
   if (format === 'markdown') {
     out.push(`# ${title}`);
     out.push(metaRows.map(([k, v]) => `- **${k}**: \`${v}\``).join('\n'));
+    if (systemMessages.length > 0) {
+      const sysBlocks = [
+        `## ${t(`系统提示词 (${systemMessages.length})`, `System Prompt (${systemMessages.length})`)}`,
+        ...systemMessages.map((msg, idx) =>
+          renderMessageMarkdown(String(idx + 1).padStart(2, '0'), msg),
+        ),
+      ];
+      out.push(sysBlocks.join('\n\n'));
+    }
     if (tools.length > 0) {
       const toolBlocks: string[] = [
         `## ${t(`工具定义 (${tools.length})`, `Tool Definitions (${tools.length})`)}`,
@@ -292,14 +331,14 @@ export function formatRequestExport(
       });
       out.push(toolBlocks.join('\n\n'));
     }
-    if (messages.length > 0) {
+    if (conversationMessages.length > 0) {
       const msgBlocks = [
-        `## ${t(`请求上下文 (${messages.length} 条消息)`, `Request Context (${messages.length} messages)`)}`,
-        ...messages.map((msg, idx) =>
+        `## ${t(`对话上下文 (${conversationMessages.length} 条消息)`, `Conversation Context (${conversationMessages.length} messages)`)}`,
+        ...conversationMessages.map((msg, idx) =>
           renderMessageMarkdown(
-            String(idx + 1).padStart(2, '0'),
+            String(split + idx + 1).padStart(2, '0'),
             msg,
-            detail.piThinking?.[String(idx)],
+            detail.piThinking?.[String(split + idx)],
           ),
         ),
       ];
@@ -328,6 +367,13 @@ export function formatRequestExport(
   // Plain text (.txt)
   out.push(`${title}\n${'='.repeat(Math.min(72, Math.max(12, title.length)))}`);
   out.push(metaRows.map(([k, v]) => `${k}: ${v}`).join('\n'));
+  if (systemMessages.length > 0) {
+    const sysLines = [
+      `=== ${t(`系统提示词 (${systemMessages.length})`, `System Prompt (${systemMessages.length})`)} ===`,
+      ...systemMessages.map((msg, idx) => renderMessageText(String(idx + 1).padStart(2, '0'), msg)),
+    ];
+    out.push(sysLines.join('\n\n'));
+  }
   if (tools.length > 0) {
     const toolLines: string[] = [
       `=== ${t(`工具定义 (${tools.length})`, `Tool Definitions (${tools.length})`)} ===`,
@@ -345,11 +391,15 @@ export function formatRequestExport(
     });
     out.push(toolLines.join('\n\n'));
   }
-  if (messages.length > 0) {
+  if (conversationMessages.length > 0) {
     const msgLines = [
-      `=== ${t(`请求上下文 (${messages.length} 条消息)`, `Request Context (${messages.length} messages)`)} ===`,
-      ...messages.map((msg, idx) =>
-        renderMessageText(String(idx + 1).padStart(2, '0'), msg, detail.piThinking?.[String(idx)]),
+      `=== ${t(`对话上下文 (${conversationMessages.length} 条消息)`, `Conversation Context (${conversationMessages.length} messages)`)} ===`,
+      ...conversationMessages.map((msg, idx) =>
+        renderMessageText(
+          String(split + idx + 1).padStart(2, '0'),
+          msg,
+          detail.piThinking?.[String(split + idx)],
+        ),
       ),
     ];
     out.push(msgLines.join('\n\n'));
