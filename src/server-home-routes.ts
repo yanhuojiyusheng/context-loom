@@ -9,10 +9,12 @@ import { type ArchivedDshDirMeta, removeArchivedDshSessionDir } from './dsh-tras
 import {
   type HomeSessionAgentFilter,
   type HomeSessionDeleteFilter,
+  type HomeSessionEnvFilter,
   type HomeSessionQuickFilter,
   type HomeSessionView,
   isHomeSessionAgentFilter,
   isHomeSessionDeleteFilter,
+  isHomeSessionEnvFilter,
   isHomeSessionQuickFilter,
 } from './home-index.ts';
 import type { PiSync } from './pi-sync.ts';
@@ -596,6 +598,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           return true;
         }
         const agentFilter: HomeSessionAgentFilter = rawAgent;
+        const rawEnv = body.env === undefined ? '' : body.env;
+        if (!isHomeSessionEnvFilter(rawEnv)) {
+          json(res, 400, { error: 'Invalid env' });
+          return true;
+        }
+        const envFilter: HomeSessionEnvFilter = rawEnv;
         deleteInput = {
           allMatching: true,
           query,
@@ -605,6 +613,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           ...(provider ? { provider } : {}),
           ...(deleteFilter ? { filter: deleteFilter } : {}),
           ...(agentFilter ? { agent: agentFilter } : {}),
+          ...(envFilter ? { env: envFilter } : {}),
         };
         touchesPi = kind !== 'loom';
       } else {
@@ -1118,6 +1127,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           return true;
         }
         const agentFilter: HomeSessionAgentFilter = rawAgent;
+        const rawEnv = body.env === undefined ? '' : body.env;
+        if (!isHomeSessionEnvFilter(rawEnv)) {
+          json(res, 400, { error: 'Invalid env' });
+          return true;
+        }
+        const envFilter: HomeSessionEnvFilter = rawEnv;
         purgeInput = {
           allMatching: true,
           query,
@@ -1126,6 +1141,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           ...(model ? { model } : {}),
           ...(provider ? { provider } : {}),
           ...(agentFilter ? { agent: agentFilter } : {}),
+          ...(envFilter ? { env: envFilter } : {}),
         };
       } else {
         const list = Array.isArray(body.sessions) ? body.sessions : null;
@@ -1424,6 +1440,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             return true;
           }
           const agentFilter: HomeSessionAgentFilter = rawAgent;
+          const rawEnv = body.env === undefined ? '' : body.env;
+          if (!isHomeSessionEnvFilter(rawEnv)) {
+            json(res, 400, { error: 'Invalid env' });
+            return true;
+          }
+          const envFilter: HomeSessionEnvFilter = rawEnv;
           restoreInput = {
             allMatching: true,
             query,
@@ -1432,6 +1454,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             ...(model ? { model } : {}),
             ...(provider ? { provider } : {}),
             ...(agentFilter ? { agent: agentFilter } : {}),
+            ...(envFilter ? { env: envFilter } : {}),
           };
         } else {
           const list = Array.isArray(body.sessions) ? body.sessions : null;
@@ -2028,6 +2051,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         return true;
       }
       const agent: HomeSessionAgentFilter = rawAgent;
+      const rawEnv = (params.get('env') ?? '').trim();
+      if (!isHomeSessionEnvFilter(rawEnv)) {
+        json(res, 400, { error: 'Invalid env' });
+        return true;
+      }
+      const env: HomeSessionEnvFilter = rawEnv;
       if (params.get('format') === 'summary') {
         const result = await storage.homeSummaryPage(
           page,
@@ -2041,6 +2070,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           provider,
           filter,
           agent,
+          env,
         );
         warmHomeCache();
         const hiddenRows = await storage.listHiddenPiSessions();

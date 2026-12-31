@@ -10,6 +10,14 @@ import type { DshSessionOrigin, LoomClient } from './dsh-wire.ts';
 import type { PiCapture } from './pi-request-journal.ts';
 import type { ArchivedPiFileMeta } from './pi-trash.ts';
 import {
+  annotateHomeRowEnvironment,
+  getCachedHostEnvironment,
+  type HomeSessionEnvFilter,
+  inferSessionEnvironment,
+  isHomeSessionEnvFilter,
+  type SessionEnvironmentKind,
+} from './session-env.ts';
+import {
   duplicateTitleKey,
   homeRowTitle,
   isAutomatedSession,
@@ -23,6 +31,12 @@ export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
 export type HomeSessionAgentFilter = '' | KnownAgentId | 'proxy';
 export type HomeSessionAgentKind = Exclude<HomeSessionAgentFilter, ''>;
+export {
+  type HomeSessionEnvFilter,
+  isHomeSessionEnvFilter,
+  type SessionEnvironmentKind,
+} from './session-env.ts';
+
 const HOME_AGENT_ORDER: readonly HomeSessionAgentKind[] = [
   'pi',
   'dsh',
@@ -182,6 +196,8 @@ export interface HomeSessionRow {
   dshFileArchived?: ArchivedDshDirMeta;
   localFileArchived?: ArchivedLocalMeta;
   workspaceStatus?: 'missing' | 'temporary';
+  env?: SessionEnvironmentKind;
+  envDistro?: string;
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 function currentHomeIndexVersion(): string {
@@ -733,12 +749,15 @@ export class HomeIndex {
     provider = '',
     deleteFilter: HomeSessionDeleteFilter = '',
     agent: HomeSessionAgentFilter = '',
+    env: HomeSessionEnvFilter = '',
   ): Array<{ key: string; sessionId: string; sourceId: string | null }> {
     const needle = query.trim();
     const workspace = cwd.trim();
     const modelFilter = model.trim();
     const providerFilter = provider.trim();
     const agentFilter: HomeSessionAgentFilter = isHomeSessionAgentFilter(agent) ? agent : '';
+    const envFilter: HomeSessionEnvFilter = isHomeSessionEnvFilter(env) ? env : '';
+    const hostEnv = getCachedHostEnvironment();
     const filter =
       view === 'trash'
         ? "json_extract(summary, '$.loomDeleted') = 1"
@@ -767,6 +786,7 @@ export class HomeIndex {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
         if (agentFilter && homeRowAgent(parsed) !== agentFilter) continue;
+        if (envFilter && inferSessionEnvironment(parsed, hostEnv)?.env !== envFilter) continue;
         if (
           (modelFilter || providerFilter) &&
           !matchesModelFilter(parsed, modelFilter, providerFilter)
@@ -817,10 +837,21 @@ export class HomeIndex {
       `SELECT key, session_id, source_id, cwd, summary FROM home_session_rows WHERE ${filter}${cwdClause}${kindClause}`,
     );
     for (const row of statement.iterate(...cwdParams)) {
-      if (needle || modelFilter || providerFilter || rowQuickMatcher || agentFilter) {
+      if (needle || modelFilter || providerFilter || rowQuickMatcher || agentFilter || envFilter) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
         if (agentFilter && homeRowAgent(parsed) !== agentFilter) continue;
+        if (envFilter) {
+          const rowCwd =
+            row.cwd !== null
+              ? String(row.cwd)
+              : typeof parsed.cwd === 'string' && parsed.cwd.trim()
+                ? parsed.cwd.trim()
+                : null;
+          const withCwd =
+            parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed;
+          if (inferSessionEnvironment(withCwd, hostEnv)?.env !== envFilter) continue;
+        }
         if (
           (modelFilter || providerFilter) &&
           !matchesModelFilter(parsed, modelFilter, providerFilter)
@@ -888,6 +919,61 @@ export class HomeIndex {
     return found;
   }
 
+  private availableEnvsForView(
+    view: HomeSessionView,
+    hostEnv: ReturnType<typeof getCachedHostEnvironment>,
+  ): SessionEnvironmentKind[] {
+    const filter =
+      view === 'trash'
+        ? "json_extract(summary, '$.loomDeleted') = 1"
+        : "COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1";
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT
+          cwd,
+          json_extract(summary, '$.agentSource.root') AS agent_root,
+          json_extract(summary, '$.dshSource.root') AS dsh_root,
+          json_extract(summary, '$.source.root') AS source_root,
+          json_extract(summary, '$.source.cwd') AS source_cwd
+        FROM home_session_rows
+        WHERE ${filter}`,
+      )
+      .all() as Array<{
+      cwd?: unknown;
+      agent_root?: unknown;
+      dsh_root?: unknown;
+      source_root?: unknown;
+      source_cwd?: unknown;
+    }>;
+    let hasWindows = false;
+    let hasWsl = false;
+    for (const row of rows) {
+      const info = inferSessionEnvironment(
+        {
+          cwd: typeof row.cwd === 'string' ? row.cwd : null,
+          ...(typeof row.agent_root === 'string' ? { agentSource: { root: row.agent_root } } : {}),
+          ...(typeof row.dsh_root === 'string' ? { dshSource: { root: row.dsh_root } } : {}),
+          ...(typeof row.source_root === 'string' || typeof row.source_cwd === 'string'
+            ? {
+                source: {
+                  ...(typeof row.source_root === 'string' ? { root: row.source_root } : {}),
+                  ...(typeof row.source_cwd === 'string' ? { cwd: row.source_cwd } : {}),
+                },
+              }
+            : {}),
+        },
+        hostEnv,
+      );
+      if (info?.env === 'windows') hasWindows = true;
+      else if (info?.env === 'wsl') hasWsl = true;
+      if (hasWindows && hasWsl) break;
+    }
+    const found: SessionEnvironmentKind[] = [];
+    if (hasWindows) found.push('windows');
+    if (hasWsl) found.push('wsl');
+    return found;
+  }
+
   page(
     page: number,
     limit: number,
@@ -900,6 +986,7 @@ export class HomeIndex {
     provider = '',
     quickFilter: HomeSessionQuickFilter = '',
     agent: HomeSessionAgentFilter = '',
+    env: HomeSessionEnvFilter = '',
   ) {
     if (
       !Number.isSafeInteger(page) ||
@@ -919,7 +1006,8 @@ export class HomeIndex {
       typeof provider !== 'string' ||
       provider.trim().length > 200 ||
       !isHomeSessionQuickFilter(quickFilter) ||
-      !isHomeSessionAgentFilter(agent)
+      !isHomeSessionAgentFilter(agent) ||
+      !isHomeSessionEnvFilter(env)
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
@@ -928,6 +1016,8 @@ export class HomeIndex {
     const modelFilter = model.trim();
     const providerFilter = provider.trim();
     const agentFilter: HomeSessionAgentFilter = agent;
+    const envFilter: HomeSessionEnvFilter = env;
+    const hostEnv = getCachedHostEnvironment();
     const duplicateMode = quickFilter === 'duplicates' && view === 'active';
     const rowQuickFilter =
       view === 'active' && quickFilter !== '' && quickFilter !== 'duplicates' ? quickFilter : '';
@@ -952,6 +1042,7 @@ export class HomeIndex {
       const globalActivePiTotal = Number(globalPiCounts?.active_pi_total ?? 0);
       const globalTrashPiTotal = Number(globalPiCounts?.trash_pi_total ?? 0);
       const availableAgents = this.availableAgentsForView(view);
+      const availableEnvs = this.availableEnvsForView(view, hostEnv);
       if (duplicateMode) {
         let activeTotal = 0;
         let trashTotal = 0;
@@ -991,6 +1082,10 @@ export class HomeIndex {
               : typeof parsed.cwd === 'string' && parsed.cwd.trim()
                 ? parsed.cwd.trim()
                 : null;
+          const withCwd =
+            parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed;
+          const annotated = annotateHomeRowEnvironment(withCwd, hostEnv);
+          if (envFilter && annotated.env !== envFilter) continue;
           const isTrashed = parsed.loomDeleted === true;
           if (!isTrashed) {
             const existing = workspaceBuckets.get(rowCwd);
@@ -1009,8 +1104,7 @@ export class HomeIndex {
             continue;
           }
           activeTotal++;
-          const normalizedRow =
-            parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed;
+          const normalizedRow = annotated;
           if (
             normalizedRow.titleNeedsContext &&
             !normalizedRow.titleResolved &&
@@ -1261,6 +1355,8 @@ export class HomeIndex {
           groups: pagedGroups,
           workspaces,
           availableAgents,
+          availableEnvs,
+          hostEnv: hostEnv.kind,
           rows: pagedGroups.flatMap((group) => group.rows),
           generatedAt,
           revision: this.revision(),
@@ -1268,7 +1364,14 @@ export class HomeIndex {
           pending,
         };
       }
-      if (!needle && !modelFilter && !providerFilter && !rowQuickMatcher && !agentFilter) {
+      if (
+        !needle &&
+        !modelFilter &&
+        !providerFilter &&
+        !rowQuickMatcher &&
+        !agentFilter &&
+        !envFilter
+      ) {
         const filter =
           view === 'trash'
             ? "json_extract(summary, '$.loomDeleted') = 1"
@@ -1385,11 +1488,15 @@ export class HomeIndex {
           selectableLoomTotal,
           workspaces,
           availableAgents,
+          availableEnvs,
+          hostEnv: hostEnv.kind,
           rows: rows.map((row) => {
             const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
-            return parsed.cwd === undefined && row.cwd !== null
-              ? { ...parsed, cwd: String(row.cwd) }
-              : parsed;
+            const withCwd =
+              parsed.cwd === undefined && row.cwd !== null
+                ? { ...parsed, cwd: String(row.cwd) }
+                : parsed;
+            return annotateHomeRowEnvironment(withCwd, hostEnv);
           }),
           generatedAt: rows.map((row) => String(row.generated_at)).sort()[0] ?? null,
           revision: this.revision(),
@@ -1435,6 +1542,10 @@ export class HomeIndex {
             : typeof parsed.cwd === 'string' && parsed.cwd.trim()
               ? parsed.cwd.trim()
               : null;
+        const withCwd =
+          parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed;
+        const annotated = annotateHomeRowEnvironment(withCwd, hostEnv);
+        if (envFilter && annotated.env !== envFilter) continue;
         const isTrashed = parsed.loomDeleted === true;
         let rowPatch: Partial<HomeSessionRow> | undefined;
         if (rowQuickMatcher && !isTrashed) {
@@ -1510,9 +1621,7 @@ export class HomeIndex {
         }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           if (viewCount >= offset && matched.length < limit) {
-            const withCwd =
-              parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed;
-            matched.push(rowPatch ? { ...withCwd, ...rowPatch } : withCwd);
+            matched.push(rowPatch ? { ...annotated, ...rowPatch } : annotated);
             const at = String(row.generated_at);
             if (generatedAt === null || at < generatedAt) generatedAt = at;
           }
@@ -1560,6 +1669,8 @@ export class HomeIndex {
         selectableLoomTotal,
         workspaces,
         availableAgents,
+        availableEnvs,
+        hostEnv: hostEnv.kind,
         rows: matched,
         generatedAt,
         revision: this.revision(),

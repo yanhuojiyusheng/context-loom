@@ -12,6 +12,7 @@ import type { DshRequestImport } from './dsh-history.ts';
 import {
   HomeIndex,
   type HomeSessionAgentFilter,
+  type HomeSessionEnvFilter,
   type HomeSessionQuickFilter,
   type HomeSessionRow,
   type HomeSessionView,
@@ -1087,6 +1088,7 @@ export class Storage {
     provider = '',
     quickFilter: HomeSessionQuickFilter = '',
     agent: HomeSessionAgentFilter = '',
+    env: HomeSessionEnvFilter = '',
   ) {
     const result = this.home().page(
       page,
@@ -1100,6 +1102,7 @@ export class Storage {
       provider,
       quickFilter,
       agent,
+      env,
     );
     if (!this.readOnly) {
       const pendingTitles = [

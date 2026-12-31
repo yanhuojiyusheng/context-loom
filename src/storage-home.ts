@@ -25,6 +25,7 @@ import {
   type HomeSessionAgentFilter,
   type HomeSessionDeleteFilter,
   type HomeSessionDeleteKind,
+  type HomeSessionEnvFilter,
   type HomeSessionRow,
   trashRetentionMs,
 } from './home-index.ts';
@@ -272,6 +273,7 @@ export type HomeSessionDeleteInput =
       provider?: string;
       filter?: HomeSessionDeleteFilter;
       agent?: HomeSessionAgentFilter;
+      env?: HomeSessionEnvFilter;
     };
 
 export interface HomeDeletePiSourceCandidate {
@@ -353,6 +355,7 @@ export function resolveHomeDeleteAgentSources(
             input.provider ?? '',
             input.filter ?? '',
             input.agent ?? '',
+            input.env ?? '',
           );
     const seen = new Set<string>();
     const results: HomeDeleteAgentSourceCandidate[] = [];
@@ -428,6 +431,7 @@ export function resolveHomeDeletePiSources(
             input.provider ?? '',
             input.filter ?? '',
             input.agent ?? '',
+            input.env ?? '',
           );
     const seen = new Set<string>();
     const results: HomeDeletePiSourceCandidate[] = [];
@@ -512,6 +516,7 @@ export function deleteHomeSessions(
           input.provider ?? '',
           input.filter ?? '',
           input.agent ?? '',
+          input.env ?? '',
         );
   const deleted: string[] = [];
   const purged: Array<{ sessionId: string; sourceId: string; path: string }> = [];
@@ -2003,6 +2008,7 @@ export function listTrashedSessions(
             input.provider ?? '',
             '',
             input.agent ?? '',
+            input.env ?? '',
           );
     const seen = new Set<string>();
     const results: TrashedSessionRecord[] = [];
@@ -3128,6 +3134,7 @@ export function purgeTrashedSessions(
             input.provider ?? '',
             '',
             input.agent ?? '',
+            input.env ?? '',
           );
     const seen = new Set<string>();
     const items: Array<{
