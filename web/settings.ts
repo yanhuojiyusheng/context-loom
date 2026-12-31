@@ -254,6 +254,30 @@ async function toggleCrossEnvAction(
               `Disconnected ${env.label} Codex and restored config.toml.`,
             ),
       );
+    } else if (agent.id === 'pi') {
+      showToast(
+        enabled
+          ? t(
+              `已为 ${env.label} 的 Pi 安装受管扩展（经 \\\\wsl.localhost 加载并连接 127.0.0.1），重启 Windows 端 Pi 或执行 /reload 后生效`,
+              `Connected ${env.label} Pi extension shim (via \\\\wsl.localhost -> 127.0.0.1). Restart Windows Pi or run /reload to apply.`,
+            )
+          : t(
+              `已断开 ${env.label} 的 Pi 受管扩展，重启 Windows 端 Pi 或执行 /reload 后生效`,
+              `Disconnected managed ${env.label} Pi extension shim. Restart Windows Pi or run /reload.`,
+            ),
+      );
+    } else if (agent.id === 'openclaw') {
+      showToast(
+        enabled
+          ? t(
+              `已为 ${env.label} 的 OpenClaw 写入 openclaw.json（\\\\wsl.localhost 插件路径 + 127.0.0.1 转发），重载或重启 Windows OpenClaw Gateway 后生效`,
+              `Connected ${env.label} OpenClaw via openclaw.json (\\\\wsl.localhost plugin path -> 127.0.0.1). Reload or restart Windows OpenClaw Gateway.`,
+            )
+          : t(
+              `已断开 ${env.label} 的 OpenClaw 受管插件，重载或重启 Windows OpenClaw Gateway 后生效`,
+              `Disconnected managed ${env.label} OpenClaw plugin. Reload or restart Windows OpenClaw Gateway.`,
+            ),
+      );
     } else {
       showToast(
         enabled
@@ -1429,9 +1453,44 @@ function localizedPeerAgentNote(
             'Live Capture installs the cross-platform hook plugin on Windows and automatically enables Windows Antigravity history sync.',
           );
     }
+    if (agent.id === 'pi') {
+      if (agent.liveConnectionKind === 'unmanaged') {
+        return t(
+          '检测到未受 Context Loom 管理的 Windows 端 Pi 扩展或包安装，请直接在 Windows 侧管理。',
+          agent.liveNote ??
+            'Windows Pi already has an unmanaged extension or Pi package install; manage it directly.',
+        );
+      }
+      return agent.liveConnected
+        ? t(
+            '已在 Windows 端 .pi/agent/extensions/context-loom.ts 安装受管扩展（经 \\\\wsl.localhost 加载并路由至本机 127.0.0.1），支持实时捕获与代理侧上下文编辑。',
+            'Connected via Windows .pi/agent/extensions/context-loom.ts (loaded over \\\\wsl.localhost and routed to 127.0.0.1) for live capture and proxy-side context editing.',
+          )
+        : t(
+            '「实时接入」会在 Windows 端写入受管 Pi 扩展（经 \\\\wsl.localhost 加载本机编译产物并通过 127.0.0.1 转发），重启 Windows Pi 或执行 /reload 生效。',
+            'Live Capture writes a managed extension shim in Windows .pi/agent/extensions/context-loom.ts (via \\\\wsl.localhost -> 127.0.0.1). Restart Windows Pi or run /reload.',
+          );
+    }
+    if (agent.id === 'openclaw') {
+      if (agent.liveConnectionKind === 'unmanaged') {
+        return t(
+          'Windows 端 OpenClaw 插件由外部管理安装，请在 Windows 侧手动卸载。',
+          agent.liveNote ?? 'Windows OpenClaw plugin is managed externally; uninstall it directly.',
+        );
+      }
+      return agent.liveConnected
+        ? t(
+            '已通过 Windows 端 .openclaw/openclaw.json 接入（\\\\wsl.localhost 插件路径、autoStart=false，直连 WSL Loom 127.0.0.1），支持实时捕获与代理侧上下文编辑。',
+            'Connected via Windows .openclaw/openclaw.json (\\\\wsl.localhost plugin path, autoStart=false, routed to WSL Loom over 127.0.0.1).',
+          )
+        : t(
+            '「实时接入」将更新 Windows 端 .openclaw/openclaw.json（写入 \\\\wsl.localhost 插件路径并直连 WSL 127.0.0.1），重载或重启 Windows OpenClaw Gateway 后生效。',
+            'Live Capture updates Windows .openclaw/openclaw.json (\\\\wsl.localhost plugin path -> WSL 127.0.0.1). Reload or restart Windows OpenClaw Gateway.',
+          );
+    }
     return t(
-      '第一阶段支持只读历史同步，无需改动 Windows 端配置即可在时间线查看会话。',
-      'Read-only History Sync is supported without modifying Windows-side configs.',
+      '当前支持只读历史同步（无需改动 Windows 端配置）；如需实时捕获请在 Windows 端 DSH 插件页安装 context-loom。',
+      'Read-only History Sync is supported without modifying Windows configs; install context-loom in Windows DSH Plugins for live capture.',
     );
   }
   if (hostKind === 'windows' && env.kind === 'wsl') {
@@ -1661,8 +1720,8 @@ function renderCrossEnvCard(settings: LoomSettings): HTMLElement {
     node(
       'p',
       t(
-        '仅在点击检测或展开时扫描 Windows 宿主机与 WSL 发行版中的 Agent（不会在后台启动休眠的 WSL）。支持双向跨环境只读历史同步，以及 WSL → Windows 方向的 Codex / Antigravity 实时接入。',
-        'Scans peer Windows host or WSL distributions only on demand (never wakes sleeping WSL VMs in the background). Supports bidirectional read-only History Sync and WSL -> Windows live capture for Codex and Antigravity.',
+        '仅在点击检测或展开时扫描 Windows 宿主机与 WSL 发行版中的 Agent（不会在后台启动休眠的 WSL）。支持双向跨环境只读历史同步，以及 WSL → Windows 方向的 Codex / Antigravity / Pi / OpenClaw 实时接入。',
+        'Scans peer Windows host or WSL distributions only on demand (never wakes sleeping WSL VMs in the background). Supports bidirectional read-only History Sync and WSL -> Windows live capture for Codex, Antigravity, Pi, and OpenClaw.',
       ),
       'settings-card-desc muted',
     ),
