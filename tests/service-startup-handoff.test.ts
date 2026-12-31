@@ -10,6 +10,30 @@ import { test } from 'node:test';
 import { localTransport } from '../src/local-fetch.ts';
 import { ensureService, stopService } from '../src/service.ts';
 
+async function reserveNonEphemeralPort(): Promise<ReturnType<typeof createServer>> {
+  // Pick a free port below OS ephemeral ranges (Linux 32768+, Windows/macOS 49152+)
+  // so sibling parallel test workers calling listen(0) cannot steal it after close().
+  for (let attempt = 0; attempt < 24; attempt++) {
+    const candidate = 20000 + Math.floor(Math.random() * 10000);
+    const server = createServer();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(candidate, '127.0.0.1', () => {
+          server.removeListener('error', reject);
+          resolve();
+        });
+      });
+      return server;
+    } catch {
+      server.close();
+    }
+  }
+  const fallback = createServer();
+  await new Promise<void>((resolve) => fallback.listen(0, '127.0.0.1', resolve));
+  return fallback;
+}
+
 async function fixture(
   run: (options: {
     baseUrl: string;
@@ -20,8 +44,7 @@ async function fixture(
   }) => Promise<void>,
 ) {
   const dataDir = await mkdtemp(join(tmpdir(), 'loom-start-handoff-'));
-  const reservation = createServer();
-  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
+  const reservation = await reserveNonEphemeralPort();
   const address = reservation.address();
   assert(address && typeof address !== 'string');
   const baseUrl = `http://127.0.0.1:${address.port}`;
