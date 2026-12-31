@@ -163,6 +163,10 @@ export type EditRoutesDeps = {
   roots: string[];
   dshRoots: string[];
   agentRoots?: Record<string, string[]>;
+  getRoots?: () => string[];
+  getDshRoots?: () => string[];
+  getAgentRoots?: () => Record<string, string[]>;
+  onSettingsUpdated?: (settings: LoomSettings) => void;
   readRequestBody: RequestBodyReader;
   sendJson: (res: ServerResponse, status: number, value: unknown) => Promise<void>;
   readCurrentRequest: (
@@ -334,6 +338,10 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     roots,
     dshRoots,
     agentRoots,
+    getRoots,
+    getDshRoots,
+    getAgentRoots,
+    onSettingsUpdated,
     readRequestBody,
     sendJson,
     readCurrentRequest,
@@ -531,6 +539,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
             // Keep filesystem-only summary when maintenance probe is unavailable.
           }
         }
+        const liveAgentRoots = getAgentRoots ? getAgentRoots() : agentRoots;
         await sendJson(res, 200, {
           settings,
           info: {
@@ -538,9 +547,9 @@ export function createEditRoutes(deps: EditRoutesDeps) {
             pid: process.pid,
             dataDir: resolvedDir,
             diagnosticLog: join(resolvedDir, 'recording.jsonl'),
-            piRoots: roots,
-            dshRoots,
-            ...(agentRoots ? { agentRoots } : {}),
+            piRoots: getRoots ? getRoots() : roots,
+            dshRoots: getDshRoots ? getDshRoots() : dshRoots,
+            ...(liveAgentRoots ? { agentRoots: liveAgentRoots } : {}),
             proxyBase: `http://${host || '127.0.0.1:18900'}/proxy/`,
             ...(storageSummary ? { storage: storageSummary } : {}),
           },
@@ -565,6 +574,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         try {
           const settings = await storage.updateLoomSettings(parsed);
           cache.invalidateAll();
+          onSettingsUpdated?.(settings);
           await sendJson(res, 200, { settings });
         } catch (error) {
           json(res, 400, { error: error instanceof Error ? error.message : 'Invalid settings' });

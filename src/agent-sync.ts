@@ -791,6 +791,13 @@ export class AgentSyncManager {
     return out;
   }
 
+  setAgentRoots(agent: KnownAgentId, roots: readonly string[]): boolean {
+    const runner = this.runners.get(agent);
+    if (!runner?.adapter.setRoots) return false;
+    runner.adapter.setRoots(roots);
+    return true;
+  }
+
   statusFor(agent: KnownAgentId): AgentSyncState {
     return this.runners.get(agent)?.status() ?? emptySyncState();
   }

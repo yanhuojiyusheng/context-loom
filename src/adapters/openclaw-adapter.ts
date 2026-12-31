@@ -110,6 +110,10 @@ export function createOpenClawHistoryAdapter(options: OpenClawAdapterOptions): A
     agent: 'openclaw',
     sourceTag: 'openclaw-history',
     roots,
+    setRoots(nextRoots: readonly string[]) {
+      const deduped = [...new Set(nextRoots)];
+      roots.splice(0, roots.length, ...deduped);
+    },
 
     async discover(options) {
       const {

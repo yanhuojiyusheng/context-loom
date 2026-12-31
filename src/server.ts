@@ -24,6 +24,7 @@ import { AgentSyncManager } from './agent-sync.ts';
 import { configuredAntigravityRoots } from './antigravity-history.ts';
 import { AsyncStorage, defaultSlowStorageJobMs } from './async-storage.ts';
 import { configuredCodexRoots } from './codex-history.ts';
+import type { CrossEnvExtraRoots, CrossEnvRootAgent } from './context-edit-types.ts';
 import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { configuredDshRoots } from './dsh-history.ts';
@@ -252,6 +253,69 @@ export function createLoomServer({
     onWarning: (message) => warn(message),
     onSynced: () => onAgentSynced?.(),
   });
+  const basePiRoots = [...roots];
+  const baseAgentRoots: Record<Exclude<CrossEnvRootAgent, 'pi'>, string[]> = {
+    dsh: [...resolvedDshRoots],
+    codex: [...resolvedCodexRoots],
+    openclaw: [...resolvedOpenClawRoots],
+    antigravity: [...resolvedAntigravityRoots],
+  };
+  const mergeUniqueRoots = (base: readonly string[], extra: readonly string[] | undefined) => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of [...base, ...(extra ?? [])]) {
+      const normalized = entry.trim();
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+    }
+    return out;
+  };
+  const applyCrossEnvExtraRoots = (
+    extraRoots: CrossEnvExtraRoots,
+    options: { scanChanged?: boolean } = {},
+  ): CrossEnvRootAgent[] => {
+    const changed: CrossEnvRootAgent[] = [];
+    const prevPi = sync.getRoots();
+    const nextPi = mergeUniqueRoots(basePiRoots, extraRoots.pi);
+    if (prevPi.length !== nextPi.length || prevPi.some((v, i) => v !== nextPi[i])) {
+      sync.setRoots(nextPi);
+      changed.push('pi');
+    }
+    for (const agent of ['dsh', 'codex', 'openclaw', 'antigravity'] as const) {
+      const prev = agentSync.adapter(agent)?.roots ?? [];
+      const next = mergeUniqueRoots(baseAgentRoots[agent], extraRoots[agent]);
+      if (prev.length !== next.length || prev.some((v, i) => v !== next[i])) {
+        agentSync.setAgentRoots(agent, next);
+        if (agent === 'dsh') {
+          resolvedDshRoots.splice(0, resolvedDshRoots.length, ...next);
+        }
+        changed.push(agent);
+      }
+    }
+    if (options.scanChanged && syncStarted && !shuttingDown) {
+      for (const agent of changed) {
+        if (agent === 'pi') {
+          void sync.scan().catch((error) => warnError('Pi cross-env sync failed', error));
+        } else {
+          void agentSync
+            .scanAgent(agent)
+            .catch((error) => warnError(`Cross-env sync (${agent}) failed`, error));
+        }
+      }
+    }
+    return changed;
+  };
+  const hydrateCrossEnvRoots = async (scanChanged: boolean): Promise<void> => {
+    try {
+      const settings = await storage.getLoomSettings();
+      if (Object.keys(settings.crossEnv.extraRoots).length > 0) {
+        applyCrossEnvExtraRoots(settings.crossEnv.extraRoots, { scanChanged });
+      }
+    } catch {
+      // Non-fatal: startup continues with base roots if settings are temporarily unavailable.
+    }
+  };
   onAntigravityHookSync = (sessionId) => {
     void agentSync
       .scanAgent('antigravity', { sessionId, force: true })
@@ -533,6 +597,12 @@ export function createLoomServer({
     roots,
     dshRoots: resolvedDshRoots,
     agentRoots: agentSync.rootsByAgent(),
+    getRoots: () => sync.getRoots(),
+    getDshRoots: () => [...(agentSync.adapter('dsh')?.roots ?? resolvedDshRoots)],
+    getAgentRoots: () => agentSync.rootsByAgent(),
+    onSettingsUpdated: (settings) => {
+      applyCrossEnvExtraRoots(settings.crossEnv.extraRoots, { scanChanged: true });
+    },
     readRequestBody,
     sendJson,
     readCurrentRequest: piRoutes.readCurrentRequest,
@@ -1264,6 +1334,7 @@ export function createLoomServer({
       syncStarted = true;
       sync.start();
       agentSync.start();
+      void hydrateCrossEnvRoots(true);
     },
     startOfflineReplay: () => {
       void replayOffline();

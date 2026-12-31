@@ -960,6 +960,13 @@ export class PiSync {
     }, this.options.intervalMs ?? defaultSyncInterval);
     this.timer.unref();
   }
+  getRoots(): string[] {
+    return [...this.options.roots];
+  }
+  setRoots(nextRoots: readonly string[]): void {
+    const deduped = [...new Set(nextRoots)];
+    this.options.roots.splice(0, this.options.roots.length, ...deduped);
+  }
   async status(): Promise<PiSyncState | undefined> {
     const withLiveTotal = (status: PiSyncState): PiSyncState =>
       this.liveTotal !== undefined ? { ...status, total: this.liveTotal } : status;

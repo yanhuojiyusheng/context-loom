@@ -44,6 +44,10 @@ export function createDshHistoryAdapter(options: DshAdapterOptions): AgentHistor
     agent: 'dsh',
     sourceTag: 'dsh-history',
     roots,
+    setRoots(nextRoots: readonly string[]) {
+      const deduped = [...new Set(nextRoots)];
+      roots.splice(0, roots.length, ...deduped);
+    },
 
     async discover(options) {
       const {

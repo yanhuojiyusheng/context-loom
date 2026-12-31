@@ -94,6 +94,10 @@ export function createCodexHistoryAdapter(options: CodexAdapterOptions): AgentHi
     agent: 'codex',
     sourceTag: 'codex-history',
     roots,
+    setRoots(nextRoots: readonly string[]) {
+      const deduped = [...new Set(nextRoots)];
+      roots.splice(0, roots.length, ...deduped);
+    },
 
     async discover(options) {
       const {

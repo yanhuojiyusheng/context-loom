@@ -120,6 +120,10 @@ export function createAntigravityHistoryAdapter(
     get roots(): readonly string[] {
       return resolveRoots();
     },
+    setRoots(nextRoots: readonly string[]) {
+      const deduped = [...new Set(nextRoots)];
+      configuredRoots.splice(0, configuredRoots.length, ...deduped);
+    },
 
     async discover(options) {
       const {

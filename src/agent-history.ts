@@ -128,6 +128,8 @@ export interface AgentHistoryAdapter {
   /** Reconstructed turn summary.source tag, e.g. 'dsh-history'. */
   readonly sourceTag: string;
   readonly roots: readonly string[];
+  /** Replace the adapter's configured discovery roots at runtime (e.g. cross-env sync toggles). */
+  setRoots?(roots: readonly string[]): void;
   discover(options?: AgentDiscoverOptions): Promise<AgentDiscoverResult>;
   parse(artifact: AgentArtifact): Promise<CanonicalSession | null>;
   isSessionLocked?(targetPath: string, artifactKind: AgentArtifactKind): Promise<boolean>;

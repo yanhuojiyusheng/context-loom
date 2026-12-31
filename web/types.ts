@@ -44,6 +44,8 @@ export interface Summary {
   contextEdit?: AppliedContextEditSummary;
 }
 
+export type CrossEnvAgentId = 'codex' | 'antigravity' | 'pi' | 'dsh' | 'openclaw';
+
 export interface LoomSettings {
   edit: {
     defaultApplyMode: 'manual' | 'auto';
@@ -52,6 +54,9 @@ export interface LoomSettings {
   pi: {
     writebackEnabled: boolean;
     writebackMode: 'export-branch' | 'append-edit';
+  };
+  crossEnv?: {
+    extraRoots: Partial<Record<CrossEnvAgentId, string[]>>;
   };
 }
 

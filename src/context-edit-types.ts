@@ -3,6 +3,47 @@ import { object } from './protocol.ts';
 export type EditApplyMode = 'manual' | 'auto';
 export type PiWritebackMode = 'export-branch' | 'append-edit';
 
+export const CROSS_ENV_ROOT_AGENTS = ['codex', 'antigravity', 'pi', 'dsh', 'openclaw'] as const;
+export type CrossEnvRootAgent = (typeof CROSS_ENV_ROOT_AGENTS)[number];
+export type CrossEnvExtraRoots = Partial<Record<CrossEnvRootAgent, string[]>>;
+
+const CROSS_ENV_ROOT_AGENT_SET = new Set<string>(CROSS_ENV_ROOT_AGENTS);
+const MAX_CROSS_ENV_ROOTS_PER_AGENT = 32;
+const MAX_CROSS_ENV_ROOT_LENGTH = 1024;
+const ABSOLUTE_ROOT_RE = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/u;
+
+function isValidAbsoluteRootPath(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= MAX_CROSS_ENV_ROOT_LENGTH &&
+    !value.includes('\0') &&
+    ABSOLUTE_ROOT_RE.test(value)
+  );
+}
+
+function normalizeCrossEnvExtraRoots(raw: unknown): CrossEnvExtraRoots {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const record = raw as Record<string, unknown>;
+  const out: CrossEnvExtraRoots = {};
+  for (const agent of CROSS_ENV_ROOT_AGENTS) {
+    const entries = record[agent];
+    if (!Array.isArray(entries)) continue;
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const entry of entries) {
+      if (typeof entry !== 'string') continue;
+      const trimmed = entry.trim();
+      if (!isValidAbsoluteRootPath(trimmed)) continue;
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      list.push(trimmed);
+      if (list.length >= MAX_CROSS_ENV_ROOTS_PER_AGENT) break;
+    }
+    if (list.length > 0) out[agent] = list;
+  }
+  return out;
+}
+
 export interface LoomSettings {
   edit: {
     defaultApplyMode: EditApplyMode;
@@ -11,6 +52,9 @@ export interface LoomSettings {
   pi: {
     writebackEnabled: boolean;
     writebackMode: PiWritebackMode;
+  };
+  crossEnv: {
+    extraRoots: CrossEnvExtraRoots;
   };
 }
 
@@ -27,6 +71,9 @@ export function defaultLoomSettings(): LoomSettings {
       writebackEnabled: false,
       writebackMode: 'export-branch',
     },
+    crossEnv: {
+      extraRoots: {},
+    },
   };
 }
 
@@ -36,6 +83,7 @@ export function normalizeLoomSettings(raw: Record<string, unknown>): LoomSetting
   const placeholder = raw['edit.toolPlaceholderTemplate'];
   const writebackEnabled = raw['pi.writebackEnabled'];
   const writebackMode = raw['pi.writebackMode'];
+  const extraRoots = normalizeCrossEnvExtraRoots(raw['crossEnv.extraRoots']);
   return {
     edit: {
       defaultApplyMode:
@@ -53,6 +101,9 @@ export function normalizeLoomSettings(raw: Record<string, unknown>): LoomSetting
         writebackMode === 'append-edit' || writebackMode === 'export-branch'
           ? writebackMode
           : defaults.pi.writebackMode,
+    },
+    crossEnv: {
+      extraRoots,
     },
   };
 }
@@ -94,6 +145,54 @@ export function validateLoomSettingsPatch(input: unknown): Record<string, unknow
       if (pi.writebackMode !== 'export-branch' && pi.writebackMode !== 'append-edit')
         throw new Error('pi.writebackMode must be "export-branch" or "append-edit"');
       updates['pi.writebackMode'] = pi.writebackMode;
+    }
+  }
+  if ('crossEnv' in body) {
+    if (!body.crossEnv || typeof body.crossEnv !== 'object' || Array.isArray(body.crossEnv))
+      throw new Error('Invalid crossEnv settings');
+    const crossEnv = body.crossEnv as Record<string, unknown>;
+    if ('extraRoots' in crossEnv) {
+      if (
+        !crossEnv.extraRoots ||
+        typeof crossEnv.extraRoots !== 'object' ||
+        Array.isArray(crossEnv.extraRoots)
+      ) {
+        throw new Error('crossEnv.extraRoots must be an object');
+      }
+      const rawMap = crossEnv.extraRoots as Record<string, unknown>;
+      const normalized: CrossEnvExtraRoots = {};
+      for (const [key, value] of Object.entries(rawMap)) {
+        if (!CROSS_ENV_ROOT_AGENT_SET.has(key)) {
+          throw new Error(`Invalid crossEnv.extraRoots agent: ${key}`);
+        }
+        if (!Array.isArray(value)) {
+          throw new Error(`crossEnv.extraRoots.${key} must be an array of paths`);
+        }
+        if (value.length > MAX_CROSS_ENV_ROOTS_PER_AGENT) {
+          throw new Error(
+            `crossEnv.extraRoots.${key} exceeds maximum of ${MAX_CROSS_ENV_ROOTS_PER_AGENT} roots`,
+          );
+        }
+        const seen = new Set<string>();
+        const list: string[] = [];
+        for (const item of value) {
+          if (typeof item !== 'string') {
+            throw new Error(`crossEnv.extraRoots.${key} entries must be strings`);
+          }
+          const trimmed = item.trim();
+          if (!isValidAbsoluteRootPath(trimmed)) {
+            throw new Error(`crossEnv.extraRoots.${key} contains an invalid path: ${item}`);
+          }
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed);
+            list.push(trimmed);
+          }
+        }
+        if (list.length > 0) {
+          normalized[key as CrossEnvRootAgent] = list;
+        }
+      }
+      updates['crossEnv.extraRoots'] = normalized;
     }
   }
   return updates;
