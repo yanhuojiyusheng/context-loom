@@ -1408,6 +1408,26 @@ test('JSON folding tracks outer and inner regions that start on the same line in
   assert.equal(view.text(), text);
 });
 
+test('JSON folding does not swallow CRLF or non-comma trailing spaces into closingText', async () => {
+  const crlf = '{\r\n  "a": [\r\n    1\r\n  ]\r\n}';
+  const { lineAt, summaries, button } = await renderJsonView(crlf);
+  await button('level', '1').click();
+  const arraySummary = summaries(lineAt(1))[0];
+  assert(arraySummary && !arraySummary.hidden);
+  assert.equal(arraySummary.dataset.summary?.includes('\r'), false);
+  assert.ok(arraySummary.dataset.summary?.endsWith(']'));
+
+  const spaced = '{"a":[\n1\n] }';
+  const view2 = await renderJsonView(spaced);
+  await view2.button('level', '1').click();
+  const innerSummary = view2
+    .summaries(view2.lineAt(0))
+    .find((item) => (item.dataset.summary ?? '').includes(']'));
+  assert(innerSummary && !innerSummary.hidden);
+  assert.ok(innerSummary.dataset.summary?.endsWith(']'));
+  assert.equal(view2.lineAt(2).text(), ' }');
+});
+
 test('image blocks preview image data and URLs with remote load guard', async () => {
   const { element, pending } = await page();
   const parts = [

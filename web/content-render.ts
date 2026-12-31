@@ -116,14 +116,16 @@ export function parseJsonFoldRegions(lines: string[]): JsonFoldRegion[] {
         const open = stack.pop();
         if (!open) continue;
         if (lineIndex > open.line) {
-          // 分隔逗号前可能有空白，连同空白一起纳入闭合文本，避免折叠后残留游离逗号。
+          // 分隔逗号前可能有空白，仅在后续确实为逗号时连同空白纳入闭合文本；
+          // 避免把行尾 `\r` 或无逗号时的尾部空格吞入闭合文本。
           let closingEnd = i + 1;
+          let commaPos = closingEnd;
           while (
-            closingEnd < line.length &&
-            (line[closingEnd] === ' ' || line[closingEnd] === '\t' || line[closingEnd] === '\r')
+            commaPos < line.length &&
+            (line[commaPos] === ' ' || line[commaPos] === '\t' || line[commaPos] === '\r')
           )
-            closingEnd++;
-          if (line[closingEnd] === ',') closingEnd++;
+            commaPos++;
+          if (line[commaPos] === ',') closingEnd = commaPos + 1;
           const closingText = line.slice(i, closingEnd);
           rawRegions.push({
             startLine: open.line,
