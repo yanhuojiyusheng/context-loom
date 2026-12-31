@@ -146,6 +146,49 @@ export interface ToggleAgentResponse {
   detectedAt?: string;
 }
 
+export type PeerEnvironmentKind = 'windows' | 'wsl';
+export type PeerAgentLiveKind = 'managed' | 'unmanaged' | 'none';
+
+export interface PeerAgentStatus {
+  id: CrossEnvAgentId;
+  name: string;
+  installed: boolean;
+  configDir: string;
+  sessionRoots: string[];
+  existingSessionRoots: string[];
+  canHistorySync: boolean;
+  historySyncEnabled: boolean;
+  canLiveConnect: boolean;
+  liveConnected: boolean;
+  liveConnectionKind: PeerAgentLiveKind;
+  liveNote?: string;
+}
+
+export interface PeerEnvironmentStatus {
+  id: string;
+  kind: PeerEnvironmentKind;
+  label: string;
+  distro?: string;
+  username: string;
+  homeDir: string;
+  agents: PeerAgentStatus[];
+}
+
+export interface CrossEnvDetectionResult {
+  hostKind: 'wsl' | 'windows' | 'other';
+  hostDistro?: string;
+  supported: boolean;
+  environments: PeerEnvironmentStatus[];
+  detectedAt: string;
+  note?: string;
+}
+
+export interface ToggleCrossEnvResponse {
+  result: CrossEnvDetectionResult;
+  settings: LoomSettings;
+  message: string;
+}
+
 export type ContextAnchor =
   | { kind: 'system' }
   | { kind: 'tool_result'; callId: string; toolName?: string }

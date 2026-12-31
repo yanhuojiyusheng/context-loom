@@ -19,10 +19,15 @@ import type {
   AgentId,
   AgentIntegrationStatus,
   AgentsResponse,
+  CrossEnvAgentId,
+  CrossEnvDetectionResult,
   DshProfileIntegrationStatus,
   LoomSettings,
   LoomSettingsResponse,
+  PeerAgentStatus,
+  PeerEnvironmentStatus,
   ToggleAgentResponse,
+  ToggleCrossEnvResponse,
 } from './types.js';
 
 const DEFAULT_PLACEHOLDER_ZH = '[已由 Context Loom 省略工具输出：{name}，约 {tokens} tokens]';
@@ -42,11 +47,16 @@ let agentsError: string | null = null;
 let loadingSettings = false;
 let loadingAgents = false;
 let agentsSectionExpanded = false;
+let currentCrossEnv: CrossEnvDetectionResult | null = null;
+let crossEnvError: string | null = null;
+let loadingCrossEnv = false;
+let crossEnvSectionExpanded = false;
 let serviceDetailsExpanded = false;
 let savingSettings = false;
 let templateDraftValue: string | null = null;
 let proxyUpstreamDraft: string = PROXY_PRESETS[0].url;
 const busyAgentKeys = new Set<string>();
+const busyCrossEnvKeys = new Set<string>();
 
 export const settingsEnv = {
   onClose: (): void => {},
@@ -73,6 +83,7 @@ export async function openSettingsPage(): Promise<void> {
   if (!page) return;
   settingsOpen = true;
   agentsSectionExpanded = false;
+  crossEnvSectionExpanded = false;
   serviceDetailsExpanded = false;
   templateDraftValue = null;
   if (btn) btn.setAttribute('aria-pressed', 'true');
@@ -128,6 +139,152 @@ export async function reloadAgentIntegrations(notify = true): Promise<void> {
     } else if (agentsError) {
       showToast(t(`检测失败：${agentsError}`, `Detection failed: ${agentsError}`));
     }
+  }
+}
+
+async function fetchCrossEnvIntegrations(): Promise<boolean> {
+  if (loadingCrossEnv) return false;
+  loadingCrossEnv = true;
+  crossEnvError = null;
+  if (settingsOpen) renderSettingsPage(true);
+  try {
+    const resp = await api<CrossEnvDetectionResult>('/api/settings/cross-env');
+    if (resp && typeof resp.supported === 'boolean' && Array.isArray(resp.environments)) {
+      currentCrossEnv = resp;
+      return true;
+    }
+    currentCrossEnv = null;
+    return false;
+  } catch (error) {
+    crossEnvError = error instanceof Error ? error.message : String(error);
+    return false;
+  } finally {
+    loadingCrossEnv = false;
+    if (settingsOpen) renderSettingsPage(true);
+  }
+}
+
+export async function detectCrossEnvAction(notify = true): Promise<void> {
+  if (loadingCrossEnv) return;
+  const ok = await fetchCrossEnvIntegrations();
+  if (notify) {
+    if (ok) {
+      showToast(t('已完成跨环境检测', 'Cross-environment detection refreshed'));
+    } else if (crossEnvError) {
+      showToast(t(`跨环境检测失败：${crossEnvError}`, `Detection failed: ${crossEnvError}`));
+    }
+  }
+}
+
+async function toggleCrossEnvAction(
+  env: PeerEnvironmentStatus,
+  agent: PeerAgentStatus,
+  mode: 'history' | 'live',
+  enabled: boolean,
+): Promise<boolean> {
+  const busyKey = `${env.id}:${agent.id}:${mode}`;
+  if (busyCrossEnvKeys.has(busyKey)) {
+    showToast(
+      t('正在执行上一项跨环境操作，请稍候', 'A cross-environment action is already in progress'),
+    );
+    return false;
+  }
+  busyCrossEnvKeys.add(busyKey);
+  if (settingsOpen) renderSettingsPage(true);
+  try {
+    const signal = writeDeadline();
+    const response = await fetch('/api/settings/cross-env/toggle', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        environmentId: env.id,
+        agent: agent.id as CrossEnvAgentId,
+        mode,
+        enabled,
+      }),
+      ...(signal ? { signal } : {}),
+    });
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) {
+      const serverError =
+        payload &&
+        typeof payload === 'object' &&
+        typeof (payload as { error?: unknown }).error === 'string'
+          ? (payload as { error: string }).error
+          : t(`请求失败（${response.status}）`, `Request failed (${response.status})`);
+      showToast(t(`操作失败：${serverError}`, `Operation failed: ${serverError}`));
+      return false;
+    }
+    const data = payload as Partial<ToggleCrossEnvResponse> | null;
+    if (data?.result) {
+      currentCrossEnv = data.result;
+      crossEnvError = null;
+    }
+    if (data?.settings && currentData) {
+      currentData = { ...currentData, settings: data.settings };
+      settingsEnv.onSettingsChanged(data.settings);
+    }
+    if (mode === 'history') {
+      showToast(
+        enabled
+          ? t(
+              `已开启 ${agent.name}（${env.label}）跨环境历史同步，正在后台扫描`,
+              `Enabled cross-environment history sync for ${agent.name} (${env.label}). Scanning in background.`,
+            )
+          : t(
+              `已关闭 ${agent.name}（${env.label}）跨环境历史同步`,
+              `Disabled cross-environment history sync for ${agent.name} (${env.label}).`,
+            ),
+      );
+    } else if (agent.id === 'codex') {
+      showToast(
+        enabled
+          ? t(
+              `已为 ${env.label} 的 Codex 开启实时接入（通过 127.0.0.1 端口转发），重启 Windows 端 Codex 后生效`,
+              `Connected ${env.label} Codex via 127.0.0.1 localhost forwarding. Restart Windows Codex to apply.`,
+            )
+          : t(
+              `已断开 ${env.label} 的 Codex 实时接入并还原 config.toml`,
+              `Disconnected ${env.label} Codex and restored config.toml.`,
+            ),
+      );
+    } else {
+      showToast(
+        enabled
+          ? t(
+              `已为 ${env.label} 的 Antigravity 安装受管钩子插件并同步历史目录`,
+              `Connected ${env.label} Antigravity hook plugin and enabled transcript sync.`,
+            )
+          : t(
+              `已断开 ${env.label} 的 Antigravity 实时钩子插件`,
+              `Disconnected ${env.label} Antigravity hook plugin.`,
+            ),
+      );
+    }
+    // Refresh /api/settings silently so Service & Storage sync roots reflect the update.
+    void api<LoomSettingsResponse>('/api/settings')
+      .then((fresh) => {
+        currentData = fresh;
+        if (settingsOpen) renderSettingsPage(true);
+      })
+      .catch(() => {});
+    return true;
+  } catch (error) {
+    showToast(
+      t(
+        `操作失败：${error instanceof Error ? error.message : String(error)}`,
+        `Operation failed: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+    return false;
+  } finally {
+    busyCrossEnvKeys.delete(busyKey);
+    if (settingsOpen) renderSettingsPage(true);
   }
 }
 
@@ -1111,6 +1268,383 @@ function renderAgentIntegrationsCard(): HTMLElement | null {
   return card;
 }
 
+function localizedPeerAgentNote(
+  hostKind: CrossEnvDetectionResult['hostKind'],
+  env: PeerEnvironmentStatus,
+  agent: PeerAgentStatus,
+): string | null {
+  if (hostKind === 'wsl' && env.kind === 'windows') {
+    if (agent.id === 'codex') {
+      if (agent.liveConnectionKind === 'unmanaged') {
+        return t(
+          `检测到 Windows 端 ${agent.configDir}/config.toml 已手动指向 Context Loom，请手动编辑。`,
+          agent.liveNote ??
+            'Windows Codex config.toml manually points to Context Loom; edit it directly.',
+        );
+      }
+      return agent.liveConnected
+        ? t(
+            '已通过 Windows 端 .codex/config.toml 路由至本机 127.0.0.1（利用 WSL2 localhost 转发），支持 Codex 桌面端与 CLI。',
+            'Connected via Windows .codex/config.toml routed to 127.0.0.1 via WSL2 localhost forwarding (Codex Desktop & CLI).',
+          )
+        : t(
+            '「实时接入」仅改写 Windows 端 .codex/config.toml（不写入 Linux 路径到 hooks.json），通过 WSL2 localhost 转发捕获 Codex 桌面端与 CLI 请求。',
+            'Live Capture updates Windows .codex/config.toml (without writing Linux paths to hooks.json) to capture Codex Desktop & CLI via WSL2 localhost forwarding.',
+          );
+    }
+    if (agent.id === 'antigravity') {
+      if (agent.liveConnectionKind === 'unmanaged') {
+        return t(
+          '检测到未受管的 Windows 端 Antigravity 插件目录，请手动管理。',
+          agent.liveNote ?? 'Found an unmanaged Antigravity plugin on Windows.',
+        );
+      }
+      return agent.liveConnected
+        ? t(
+            '已在 Windows 端 .gemini/config/plugins/context-loom 安装受管钩子插件，通过 127.0.0.1 触发准实时同步。',
+            'Managed hook plugin installed in Windows .gemini/config/plugins/context-loom; notifies Loom over 127.0.0.1.',
+          )
+        : t(
+            '「实时接入」会在 Windows 端安装跨平台钩子插件，并自动开启 Windows Antigravity 历史目录同步。',
+            'Live Capture installs the cross-platform hook plugin on Windows and automatically enables Windows Antigravity history sync.',
+          );
+    }
+    return t(
+      '第一阶段支持只读历史同步，无需改动 Windows 端配置即可在时间线查看会话。',
+      'Read-only History Sync is supported without modifying Windows-side configs.',
+    );
+  }
+  if (hostKind === 'windows' && env.kind === 'wsl') {
+    if (agent.id === 'codex' || agent.id === 'antigravity') {
+      return t(
+        'Windows → WSL 方向默认提供只读历史同步（经 \\\\wsl.localhost 读取）；WSL 默认 NAT 模式下容器内 127.0.0.1 无法直连宿主机，实时接入需先在 .wslconfig 启用 networkingMode=mirrored。',
+        'Windows -> WSL provides zero-config read-only History Sync via \\\\wsl.localhost. Live capture from WSL to Windows requires networkingMode=mirrored in .wslconfig.',
+      );
+    }
+    return t(
+      '通过 \\\\wsl.localhost 只读同步 WSL 中的本地会话历史，不会修改 WSL 侧配置文件。',
+      'Reads WSL session history read-only via \\\\wsl.localhost without modifying WSL configs.',
+    );
+  }
+  return agent.liveNote ?? null;
+}
+
+function renderCrossEnvAgentRow(
+  hostKind: CrossEnvDetectionResult['hostKind'],
+  env: PeerEnvironmentStatus,
+  agent: PeerAgentStatus,
+): HTMLElement {
+  const item = node('div', undefined, 'agent-item cross-env-agent-item');
+  item.setAttribute('data-cross-env', env.id);
+  item.setAttribute('data-agent', agent.id);
+
+  const head = node('div', undefined, 'agent-item-head');
+  const titleWrap = node('div', undefined, 'agent-item-title-wrap');
+  titleWrap.append(createAgentIconBox(agent.id));
+  titleWrap.append(node('span', agent.name, 'agent-item-name'));
+
+  if (agent.historySyncEnabled) {
+    titleWrap.append(node('span', t('历史同步中', 'History sync on'), 'settings-badge is-ok'));
+  }
+  if (agent.liveConnected) {
+    titleWrap.append(
+      node(
+        'span',
+        agent.liveConnectionKind === 'unmanaged'
+          ? t('实时已接入（手动）', 'Live (manual)')
+          : t('实时已接入', 'Live connected'),
+        'settings-badge is-ok',
+      ),
+    );
+  }
+  if (!agent.historySyncEnabled && !agent.liveConnected) {
+    titleWrap.append(node('span', t('未接入', 'Not connected'), 'settings-badge is-muted'));
+  }
+
+  const actions = node('div', undefined, 'agent-item-actions');
+
+  const histBusy = busyCrossEnvKeys.has(`${env.id}:${agent.id}:history`);
+  const histBtn = node(
+    'button',
+    histBusy
+      ? t('处理中…', 'Working…')
+      : agent.historySyncEnabled
+        ? t('关闭历史同步', 'Disable History')
+        : t('开启历史同步', 'Enable History'),
+    agent.historySyncEnabled ? 'settings-copy-btn' : 'btn-primary agent-action-btn',
+  ) as HTMLButtonElement;
+  histBtn.id = `cross-env-history-${env.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-${agent.id}`;
+  histBtn.type = 'button';
+  histBtn.disabled = !agent.canHistorySync || histBusy;
+  histBtn.addEventListener('click', () => {
+    void toggleCrossEnvAction(env, agent, 'history', !agent.historySyncEnabled);
+  });
+  actions.append(histBtn);
+
+  if (agent.canLiveConnect || agent.liveConnected) {
+    const liveBusy = busyCrossEnvKeys.has(`${env.id}:${agent.id}:live`);
+    const liveBtn = node(
+      'button',
+      liveBusy
+        ? t('处理中…', 'Working…')
+        : agent.liveConnected
+          ? t('断开实时接入', 'Disconnect Live')
+          : t('开启实时接入', 'Connect Live'),
+      agent.liveConnected ? 'settings-copy-btn' : 'btn-primary agent-action-btn',
+    ) as HTMLButtonElement;
+    liveBtn.id = `cross-env-live-${env.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-${agent.id}`;
+    liveBtn.type = 'button';
+    liveBtn.disabled = !agent.canLiveConnect || liveBusy;
+    liveBtn.addEventListener('click', () => {
+      void toggleCrossEnvAction(env, agent, 'live', !agent.liveConnected);
+    });
+    actions.append(liveBtn);
+  }
+
+  head.append(titleWrap, actions);
+  item.append(head);
+
+  const meta = node('div', undefined, 'agent-meta');
+  const pathRow = node('div', undefined, 'agent-meta-row');
+  pathRow.append(
+    node('span', t('数据目录', 'Data dir'), 'agent-meta-label'),
+    node('code', agent.sessionRoots.join(', ') || agent.configDir, 'agent-meta-value mono'),
+  );
+  meta.append(pathRow);
+  item.append(meta);
+
+  const note = localizedPeerAgentNote(hostKind, env, agent);
+  if (note) {
+    item.append(node('div', note, 'agent-note muted'));
+  }
+
+  return item;
+}
+
+function renderCrossEnvCard(settings: LoomSettings): HTMLElement {
+  const card = node('section', undefined, 'settings-card');
+  card.id = 'settings-cross-env';
+
+  const configuredRootCount = Object.values(settings.crossEnv?.extraRoots ?? {}).reduce(
+    (sum, list) => sum + (Array.isArray(list) ? list.length : 0),
+    0,
+  );
+
+  const cardHead = node('div', undefined, 'settings-card-head');
+  const headLeft = node('div', undefined, 'settings-card-head-left');
+  headLeft.append(
+    node(
+      'h2',
+      t('跨环境接入（Windows / WSL）', 'Cross-Environment (Windows / WSL)'),
+      'settings-card-title',
+    ),
+  );
+
+  if (loadingCrossEnv) {
+    headLeft.append(node('span', t('检测中…', 'Detecting…'), 'settings-badge is-muted'));
+  } else if (crossEnvError) {
+    headLeft.append(node('span', t('检测失败', 'Detection failed'), 'settings-badge is-warn'));
+  } else if (currentCrossEnv) {
+    if (!currentCrossEnv.supported) {
+      headLeft.append(
+        node('span', t('当前系统不适用', 'Not applicable'), 'settings-badge is-muted'),
+      );
+    } else {
+      const envCount = currentCrossEnv.environments.length;
+      const activeCount = currentCrossEnv.environments.reduce(
+        (sum, env) =>
+          sum + env.agents.filter((a) => a.historySyncEnabled || a.liveConnected).length,
+        0,
+      );
+      headLeft.append(
+        node(
+          'span',
+          t(
+            `${envCount} 个对端环境 · ${activeCount} 项已启用`,
+            `${envCount} peer env · ${activeCount} active`,
+          ),
+          activeCount > 0 ? 'settings-badge is-ok' : 'settings-badge is-muted',
+        ),
+      );
+    }
+  } else if (configuredRootCount > 0) {
+    headLeft.append(
+      node(
+        'span',
+        t(`已启用 ${configuredRootCount} 个跨环境目录`, `${configuredRootCount} roots active`),
+        'settings-badge is-ok',
+      ),
+    );
+  } else {
+    headLeft.append(node('span', t('按需检测', 'On-demand'), 'settings-badge is-muted'));
+  }
+
+  const headActions = node('div', undefined, 'settings-card-head-actions');
+  const detectBtn = node(
+    'button',
+    loadingCrossEnv
+      ? t('检测中…', 'Detecting…')
+      : currentCrossEnv
+        ? t('重新检测', 'Re-detect')
+        : t('检测', 'Detect'),
+    'settings-copy-btn',
+  ) as HTMLButtonElement;
+  detectBtn.id = 'setting-cross-env-detect';
+  detectBtn.type = 'button';
+  detectBtn.disabled = loadingCrossEnv;
+  detectBtn.addEventListener('click', () => {
+    crossEnvSectionExpanded = true;
+    void detectCrossEnvAction(true);
+  });
+
+  const toggleBtn = node(
+    'button',
+    crossEnvSectionExpanded ? t('收起', 'Collapse') : t('展开', 'Expand'),
+    'settings-copy-btn settings-collapse-btn',
+  ) as HTMLButtonElement;
+  toggleBtn.id = 'setting-cross-env-toggle';
+  toggleBtn.type = 'button';
+  toggleBtn.setAttribute('aria-expanded', String(crossEnvSectionExpanded));
+  toggleBtn.setAttribute('aria-controls', 'settings-cross-env-body');
+  toggleBtn.addEventListener('click', () => {
+    crossEnvSectionExpanded = !crossEnvSectionExpanded;
+    renderSettingsPage(true);
+    if (crossEnvSectionExpanded && currentCrossEnv === null && !loadingCrossEnv) {
+      void detectCrossEnvAction(false);
+    }
+  });
+
+  headActions.append(detectBtn, toggleBtn);
+  cardHead.append(headLeft, headActions);
+
+  const body = node('div', undefined, 'settings-agent-body');
+  body.id = 'settings-cross-env-body';
+  body.hidden = !crossEnvSectionExpanded;
+  body.append(
+    node(
+      'p',
+      t(
+        '仅在点击检测或展开时扫描 Windows 宿主机与 WSL 发行版中的 Agent（不会在后台启动休眠的 WSL）。支持双向跨环境只读历史同步，以及 WSL → Windows 方向的 Codex / Antigravity 实时接入。',
+        'Scans peer Windows host or WSL distributions only on demand (never wakes sleeping WSL VMs in the background). Supports bidirectional read-only History Sync and WSL -> Windows live capture for Codex and Antigravity.',
+      ),
+      'settings-card-desc muted',
+    ),
+  );
+
+  if (crossEnvError) {
+    body.append(
+      node(
+        'div',
+        t(
+          `检测跨环境 Agent 失败：${crossEnvError}`,
+          `Cross-environment detection failed: ${crossEnvError}`,
+        ),
+        'note note-warn',
+      ),
+    );
+  } else if (loadingCrossEnv && !currentCrossEnv) {
+    body.append(
+      node(
+        'div',
+        t('正在检测对端环境与已安装的 Agent…', 'Detecting peer environments and agents…'),
+        'note muted',
+      ),
+    );
+  } else if (currentCrossEnv) {
+    if (!currentCrossEnv.supported) {
+      body.append(
+        node(
+          'div',
+          t(
+            '当前运行环境既不是 Windows 也不是 WSL，跨环境接入仅适用于 Windows 宿主机与 WSL 互通场景。',
+            'Cross-environment integration is only applicable on Windows (for WSL distros) and inside WSL (for the Windows host).',
+          ),
+          'note muted',
+        ),
+      );
+    } else if (currentCrossEnv.environments.length === 0) {
+      body.append(
+        node(
+          'div',
+          currentCrossEnv.hostKind === 'wsl'
+            ? t(
+                '未在 /mnt/c/Users 下检测到可访问的 Windows 用户目录。',
+                'No accessible Windows user directories were detected under /mnt/c/Users.',
+              )
+            : t(
+                '未检测到已安装且可访问主目录的 WSL 发行版。',
+                'No WSL distributions with accessible home directories were detected.',
+              ),
+          'note muted',
+        ),
+      );
+    } else {
+      const hostHint =
+        currentCrossEnv.hostKind === 'wsl'
+          ? t(
+              `当前位于 WSL${currentCrossEnv.hostDistro ? `（${currentCrossEnv.hostDistro}）` : ''}，已检测到以下 Windows 宿主机用户：`,
+              `Running inside WSL${currentCrossEnv.hostDistro ? ` (${currentCrossEnv.hostDistro})` : ''}. Detected Windows host users:`,
+            )
+          : t(
+              '当前位于 Windows，已检测到以下 WSL 发行版用户（通过 \\\\wsl.localhost 只读同步历史）：',
+              'Running on Windows. Detected WSL distribution users (read-only History Sync via \\\\wsl.localhost):',
+            );
+      body.append(node('div', hostHint, 'cross-env-host-hint muted'));
+
+      const envList = node('div', undefined, 'cross-env-list');
+      for (const env of currentCrossEnv.environments) {
+        const group = node('div', undefined, 'cross-env-group');
+        const groupHead = node('div', undefined, 'cross-env-group-head');
+        const groupTitle = node('div', undefined, 'cross-env-group-title');
+        groupTitle.append(
+          node('span', env.kind === 'windows' ? 'Windows' : 'WSL', 'settings-badge is-muted'),
+          node('span', env.label, 'cross-env-group-name'),
+        );
+        groupHead.append(groupTitle, node('code', env.homeDir, 'cross-env-group-path mono muted'));
+        group.append(groupHead);
+
+        const installedAgents = env.agents.filter((a) => a.installed);
+        const notInstalledAgents = env.agents.filter((a) => !a.installed);
+        if (installedAgents.length === 0) {
+          group.append(
+            node(
+              'div',
+              t(
+                '该用户目录下未检测到已安装的 Codex / Antigravity / Pi / DSH / OpenClaw。',
+                'No installed Codex, Antigravity, Pi, DSH, or OpenClaw data directories were detected in this home directory.',
+              ),
+              'cross-env-empty muted',
+            ),
+          );
+        } else {
+          const agentList = node('div', undefined, 'agent-list');
+          for (const agent of installedAgents) {
+            agentList.append(renderCrossEnvAgentRow(currentCrossEnv.hostKind, env, agent));
+          }
+          group.append(agentList);
+          if (notInstalledAgents.length > 0) {
+            group.append(
+              node(
+                'div',
+                t(
+                  `未检测到：${notInstalledAgents.map((a) => a.name).join('、')}`,
+                  `Not detected: ${notInstalledAgents.map((a) => a.name).join(', ')}`,
+                ),
+                'cross-env-missing muted',
+              ),
+            );
+          }
+        }
+        envList.append(group);
+      }
+      body.append(envList);
+    }
+  }
+
+  card.append(cardHead, body);
+  return card;
+}
+
 function createStatTile(label: string, primary: string, detail: string): HTMLElement {
   const tile = node('div', undefined, 'settings-stat');
   tile.append(
@@ -1154,6 +1688,9 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
   // Card 1: Agent Integrations (auto-detected) — placed first for visibility
   const agentsCard = renderAgentIntegrationsCard();
   if (agentsCard) container.append(agentsCard);
+
+  // Card 1b: Cross-Environment (Windows / WSL) — on-demand detection
+  container.append(renderCrossEnvCard(settings));
 
   // Card 2: Appearance & Context Editing Preferences
   const prefCard = node('section', undefined, 'settings-card');

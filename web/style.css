@@ -5367,6 +5367,50 @@ p.request-metadata {
   padding: 4px 8px;
   overflow-x: auto;
 }
+.cross-env-host-hint {
+  font-size: var(--text-sm);
+  margin-bottom: 10px;
+}
+.cross-env-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.cross-env-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.cross-env-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cross-env-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cross-env-group-name {
+  font-size: var(--text-md);
+  font-weight: 650;
+  color: var(--ink);
+}
+.cross-env-group-path {
+  font-size: var(--text-xs);
+  word-break: break-all;
+}
+.cross-env-empty,
+.cross-env-missing {
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
 .settings-row {
   display: flex;
   align-items: center;
