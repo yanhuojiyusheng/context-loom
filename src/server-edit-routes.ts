@@ -36,6 +36,13 @@ import { copyResponsesMessageKind, isResponsesUnknownInputMessage } from './resp
 import { projectRoot } from './runtime-paths.ts';
 import { ID, json, type RequestBodyReader } from './server-http.ts';
 import { storageReport } from './storage-space.ts';
+import {
+  CROSS_ENV_AGENT_IDS,
+  type CrossEnvAgentId,
+  type CrossEnvDetectionOptions,
+  detectCrossEnvIntegrations,
+  toggleCrossEnvLiveIntegration,
+} from './wsl-bridge.ts';
 
 function readPackageVersion(): string {
   try {
@@ -181,6 +188,7 @@ export type EditRoutesDeps = {
     | undefined
   >;
   agentDetection?: AgentDetectionOptions;
+  crossEnvDetection?: CrossEnvDetectionOptions;
 };
 
 const EDIT_BODY_LIMIT = 4 * 1024 * 1024;
@@ -346,6 +354,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     sendJson,
     readCurrentRequest,
     agentDetection,
+    crossEnvDetection,
   } = deps;
 
   const loadBaseline = async (
@@ -596,6 +605,204 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         return true;
       }
       json(res, 405, { error: 'Method not allowed' });
+      return true;
+    }
+
+    // 1c. Cross-environment (Windows / WSL) detection and toggles
+    if (path === '/api/settings/cross-env') {
+      if (req.method === 'GET') {
+        const settings = await storage.getLoomSettings();
+        const result = await detectCrossEnvIntegrations({
+          ...crossEnvDetection,
+          extraRoots: settings.crossEnv.extraRoots,
+        });
+        await sendJson(res, 200, result);
+        return true;
+      }
+      json(res, 405, { error: 'Method not allowed' });
+      return true;
+    }
+
+    if (path === '/api/settings/cross-env/toggle') {
+      if (req.method !== 'POST') {
+        json(res, 405, { error: 'Method not allowed' });
+        return true;
+      }
+      const body = await readRequestBody(
+        req,
+        res,
+        SMALL_BODY_LIMIT,
+        'Cross-environment toggle payload too large',
+      );
+      if (!body) return true;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body.toString('utf8'));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        json(res, 400, { error: 'Expected a JSON object payload' });
+        return true;
+      }
+      const raw = parsed as Record<string, unknown>;
+      const environmentId = typeof raw.environmentId === 'string' ? raw.environmentId.trim() : '';
+      if (!environmentId) {
+        json(res, 400, { error: 'Field "environmentId" must be a non-empty string' });
+        return true;
+      }
+      const agent = raw.agent;
+      if (
+        typeof agent !== 'string' ||
+        !(CROSS_ENV_AGENT_IDS as readonly string[]).includes(agent)
+      ) {
+        json(res, 400, {
+          error: `Field "agent" must be one of: ${CROSS_ENV_AGENT_IDS.join(', ')}`,
+        });
+        return true;
+      }
+      const mode = raw.mode;
+      if (mode !== 'history' && mode !== 'live') {
+        json(res, 400, { error: 'Field "mode" must be "history" or "live"' });
+        return true;
+      }
+      if (typeof raw.enabled !== 'boolean') {
+        json(res, 400, { error: 'Field "enabled" must be a boolean' });
+        return true;
+      }
+
+      const typedAgent = agent as CrossEnvAgentId;
+      const normalizeKey = (p: string) => resolve(p).replace(/[\\/]+$/u, '');
+      const updateAgentExtraRoots = async (
+        currentSettings: LoomSettings,
+        targetAgent: CrossEnvAgentId,
+        targetRoots: readonly string[],
+        add: boolean,
+      ): Promise<LoomSettings> => {
+        const nextMap: Record<string, string[]> = {};
+        for (const [k, v] of Object.entries(currentSettings.crossEnv.extraRoots)) {
+          if (Array.isArray(v) && v.length > 0) nextMap[k] = [...v];
+        }
+        const existing = nextMap[targetAgent] ?? [];
+        if (add) {
+          const seen = new Set(existing.map(normalizeKey));
+          const merged = [...existing];
+          for (const rootPath of targetRoots) {
+            const key = normalizeKey(rootPath);
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(rootPath);
+            }
+          }
+          if (merged.length > 0) nextMap[targetAgent] = merged;
+        } else {
+          const removeKeys = new Set(targetRoots.map(normalizeKey));
+          const remaining = existing.filter((entry) => !removeKeys.has(normalizeKey(entry)));
+          if (remaining.length > 0) {
+            nextMap[targetAgent] = remaining;
+          } else {
+            delete nextMap[targetAgent];
+          }
+        }
+        const updated = await storage.updateLoomSettings({
+          crossEnv: { extraRoots: nextMap },
+        });
+        cache.invalidateAll();
+        onSettingsUpdated?.(updated);
+        return updated;
+      };
+
+      try {
+        let settings = await storage.getLoomSettings();
+        if (mode === 'history') {
+          const detected = await detectCrossEnvIntegrations({
+            ...crossEnvDetection,
+            extraRoots: settings.crossEnv.extraRoots,
+          });
+          if (!detected.supported) {
+            throw new AgentToggleError(
+              'Cross-environment history sync is only available on Windows and WSL.',
+              400,
+            );
+          }
+          const targetEnv = detected.environments.find((env) => env.id === environmentId);
+          if (!targetEnv) {
+            throw new AgentToggleError(`Peer environment not found: ${environmentId}`, 404);
+          }
+          const targetAgent = targetEnv.agents.find((entry) => entry.id === typedAgent);
+          if (!targetAgent) {
+            throw new AgentToggleError(`Agent not found: ${typedAgent}`, 404);
+          }
+          if (raw.enabled && !targetAgent.installed) {
+            throw new AgentToggleError(
+              `${targetAgent.name} was not detected in ${targetEnv.label}.`,
+              400,
+            );
+          }
+          settings = await updateAgentExtraRoots(
+            settings,
+            typedAgent,
+            targetAgent.sessionRoots,
+            raw.enabled,
+          );
+          const refreshed = await detectCrossEnvIntegrations({
+            ...crossEnvDetection,
+            extraRoots: settings.crossEnv.extraRoots,
+          });
+          const message = raw.enabled
+            ? `Enabled cross-environment history sync for ${targetAgent.name} (${targetEnv.label}).`
+            : `Disabled cross-environment history sync for ${targetAgent.name} (${targetEnv.label}).`;
+          await sendJson(res, 200, {
+            result: refreshed,
+            settings,
+            message,
+          });
+          return true;
+        }
+
+        const liveResult = await toggleCrossEnvLiveIntegration(
+          {
+            environmentId,
+            agent: typedAgent,
+            enabled: raw.enabled,
+          },
+          {
+            loomBaseUrl: `http://${host || '127.0.0.1:18900'}`,
+            ...crossEnvDetection,
+            extraRoots: settings.crossEnv.extraRoots,
+          },
+        );
+        // Antigravity hooks notify Loom to read the Windows transcript file; ensure its
+        // brain roots are also synced when live capture is enabled.
+        if (
+          typedAgent === 'antigravity' &&
+          raw.enabled &&
+          !liveResult.agent.historySyncEnabled &&
+          liveResult.agent.sessionRoots.length > 0
+        ) {
+          settings = await updateAgentExtraRoots(
+            settings,
+            'antigravity',
+            liveResult.agent.sessionRoots,
+            true,
+          );
+        }
+        const refreshed = await detectCrossEnvIntegrations({
+          ...crossEnvDetection,
+          extraRoots: settings.crossEnv.extraRoots,
+        });
+        await sendJson(res, 200, {
+          result: refreshed,
+          settings,
+          message: liveResult.message,
+        });
+      } catch (error) {
+        const status = error instanceof AgentToggleError ? error.statusCode : 500;
+        const message =
+          error instanceof Error ? error.message : 'Failed to update cross-environment integration';
+        json(res, status, { error: message });
+      }
       return true;
     }
 

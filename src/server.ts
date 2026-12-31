@@ -92,6 +92,7 @@ import { createProxyHandler } from './server-proxy.ts';
 import { projectRoot } from './service.ts';
 import type { PiReplayOutcome } from './storage.ts';
 import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
+import type { CrossEnvDetectionOptions } from './wsl-bridge.ts';
 
 export { firstUserText, isLocalhostHost };
 
@@ -121,6 +122,7 @@ export function createLoomServer({
   webRoot = projectRoot,
   encode,
   agentDetection,
+  crossEnvDetection,
   hermesAuthToken,
   piCurrentNow,
   autoCompactDelayMs = 15_000,
@@ -162,6 +164,8 @@ export function createLoomServer({
   encode?: EncodeOptions;
   /** Optional overrides for host agent detection/toggling (primarily for tests). */
   agentDetection?: AgentDetectionOptions;
+  /** Optional overrides for cross-environment (Windows / WSL) detection (primarily for tests). */
+  crossEnvDetection?: CrossEnvDetectionOptions;
   /** Optional explicit Hermes pairing secret (defaults to `<dataDir>/.hermes-auth-token` or `LOOM_AUTH_TOKEN`). */
   hermesAuthToken?: string;
   /** Optional monotonic clock override for PiCurrentBroker (primarily for deterministic tests). */
@@ -607,6 +611,7 @@ export function createLoomServer({
     sendJson,
     readCurrentRequest: piRoutes.readCurrentRequest,
     agentDetection: resolvedAgentDetection,
+    ...(crossEnvDetection ? { crossEnvDetection } : {}),
   });
   const proxyHandler = createProxyHandler({
     storage,
