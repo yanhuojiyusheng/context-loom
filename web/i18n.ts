@@ -224,6 +224,12 @@ export function applyStaticI18n(): void {
   setAttr('toolbar-prev', 'title', '上一条请求', 'Previous request');
   setAttr('toolbar-next', 'aria-label', '下一条请求', 'Next request');
   setAttr('toolbar-next', 'title', '下一条请求', 'Next request');
+  setText('export-request', '导出 ▾', 'Export ▾');
+  setAttr('export-request', 'title', '导出或复制当前请求', 'Export or copy current request');
+  setText('export-md', '导出 Markdown (.md)', 'Export Markdown (.md)');
+  setText('export-txt', '导出纯文本 (.txt)', 'Export Plain Text (.txt)');
+  setText('export-copy-md', '复制 Markdown', 'Copy Markdown');
+  setText('export-copy-txt', '复制纯文本', 'Copy Plain Text');
   setText('delete', '删除此请求', 'Delete Request');
 
   setText('confirm-modal-title', '确认操作', 'Confirm Action');

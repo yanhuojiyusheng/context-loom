@@ -107,6 +107,12 @@ import {
   updatePiSyncError,
 } from './pi-views.js';
 import {
+  downloadTextFile,
+  exportFilename,
+  formatRequestExport,
+  type RequestExportFormat,
+} from './request-export.js';
+import {
   closeSettingsPage,
   isSettingsOpen,
   openSettingsPage,
@@ -276,6 +282,7 @@ piEnv.onSwitchToHistory = () => {
   cancelDetailRequest();
   detail = null;
   deleteButton.disabled = true;
+  syncExportControl();
   setMetaText('');
   piState.detailKey = '';
   renderPiBar();
@@ -351,11 +358,29 @@ function syncToolbarNav() {
   if (prevBtn) prevBtn.disabled = !toolbarPrevTarget;
   if (nextBtn) nextBtn.disabled = !toolbarNextTarget;
 }
+function closeExportMenu() {
+  const menu = document.getElementById('export-menu');
+  const trigger = document.getElementById('export-request');
+  if (menu) menu.hidden = true;
+  trigger?.setAttribute('aria-expanded', 'false');
+}
+
+function syncExportControl() {
+  const wrap = document.getElementById('export-menu-wrap');
+  const trigger = document.getElementById('export-request') as HTMLButtonElement | null;
+  const hidden = mode === 'pi-current';
+  if (wrap) wrap.hidden = hidden;
+  const disabled = hidden || !detail || detail.id !== selected;
+  if (trigger) trigger.disabled = disabled;
+  if (disabled) closeExportMenu();
+}
+
 function renderTabs() {
   el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
   el('pi-current').setAttribute('aria-pressed', String(mode === 'pi-current'));
   deleteButton.hidden = mode === 'pi-current';
+  syncExportControl();
   if (mode !== 'pi-current') {
     clearEditSelection();
     const sessionPage = document.getElementById('session-page');
@@ -952,6 +977,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
   const controller = newAbortController();
   detailAbort = controller;
   deleteButton.disabled = true;
+  syncExportControl();
   if (fromHistory || detail === null || (!preserveOpen && detail.id !== id)) {
     // 点击后用列表里已有的摘要先画一屏：详情还在路上时页面已经可读，不是一片空白。
     renderPending(id);
@@ -973,6 +999,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
         if (preserve) preserveContentViews(render);
         else render();
         deleteButton.disabled = detail.id !== selected;
+        syncExportControl();
       },
       () => {
         if (version === sequence && !controller?.signal.aborted)
@@ -1270,6 +1297,7 @@ function renderList() {
       cancelDetailRequest();
       detail = null;
       deleteButton.disabled = true;
+      syncExportControl();
       setMetaText('');
       // 没有代理请求时，上下文区显示 pi 历史（如果这个会话有导入来源）；两者不并排，也不伪造请求。
       const source = currentPiSource();
@@ -1648,6 +1676,78 @@ document.getElementById('toolbar-prev')?.addEventListener('click', () => {
 document.getElementById('toolbar-next')?.addEventListener('click', () => {
   if (toolbarNextTarget) void select(toolbarNextTarget);
 });
+const exportRequestButton = document.getElementById('export-request') as HTMLButtonElement | null;
+const exportMenu = document.getElementById('export-menu');
+const exportMenuWrap = document.getElementById('export-menu-wrap');
+const runRequestExport = async (action: 'download' | 'copy', format: RequestExportFormat) => {
+  closeExportMenu();
+  if (!detail || detail.id !== selected) return;
+  const currentTitle = sessionId
+    ? sessionTitle(currentRecords(), sessionId, currentPiSource())
+    : undefined;
+  const content = formatRequestExport(detail, format, currentTitle);
+  if (action === 'download') {
+    const filename = exportFilename(detail, format);
+    const mime = format === 'markdown' ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8';
+    const ok = downloadTextFile(filename, content, mime);
+    if (ok) {
+      showToast(t(`已导出 ${filename}`, `Exported ${filename}`));
+    } else {
+      showToast(t('当前环境不支持文件下载', 'File download is unavailable in this environment'));
+    }
+    return;
+  }
+  const ok = await copyTextToClipboard(content);
+  if (ok) {
+    showToast(
+      format === 'markdown'
+        ? t('已复制 Markdown 到剪贴板', 'Copied Markdown to clipboard')
+        : t('已复制纯文本到剪贴板', 'Copied plain text to clipboard'),
+    );
+  } else {
+    showToast(t('复制失败，请检查剪贴板权限', 'Copy failed; check clipboard permissions'));
+  }
+};
+exportRequestButton?.addEventListener('click', (event) => {
+  event?.stopPropagation?.();
+  if (!exportMenu || exportRequestButton.disabled) return;
+  const opening = exportMenu.hidden;
+  exportMenu.hidden = !opening;
+  exportRequestButton.setAttribute('aria-expanded', String(opening));
+});
+document.getElementById('export-md')?.addEventListener('click', () => {
+  void runRequestExport('download', 'markdown');
+});
+document.getElementById('export-txt')?.addEventListener('click', () => {
+  void runRequestExport('download', 'text');
+});
+document.getElementById('export-copy-md')?.addEventListener('click', () => {
+  void runRequestExport('copy', 'markdown');
+});
+document.getElementById('export-copy-txt')?.addEventListener('click', () => {
+  void runRequestExport('copy', 'text');
+});
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('click', (event) => {
+    if (!exportMenu || exportMenu.hidden) return;
+    const target = event.target as Node | null;
+    if (
+      target &&
+      exportMenuWrap &&
+      typeof exportMenuWrap.contains === 'function' &&
+      exportMenuWrap.contains(target)
+    ) {
+      return;
+    }
+    closeExportMenu();
+  });
+  document.addEventListener('keydown', (event) => {
+    if ((event as KeyboardEvent).key === 'Escape' && exportMenu && !exportMenu.hidden) {
+      closeExportMenu();
+      exportRequestButton?.focus?.();
+    }
+  });
+}
 initBackToTop();
 initThemePicker();
 initLangToggle((next) => {
