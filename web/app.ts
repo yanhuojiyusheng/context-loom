@@ -1189,16 +1189,24 @@ function currentRecords(): Summary[] {
     : records.filter((record) => record.sessionId === sessionId);
 }
 
+function preferredSessionRecord(list: Summary[]): Summary | undefined {
+  return list.find((record) => !record.purpose) ?? list[0];
+}
+
 let remainingMetadataPending: number | undefined;
 function applySessionListUpdate(next: Summary[], afterRender?: () => void): void {
   const key = JSON.stringify(next);
   if (key === listKey) return;
   const previousSelected = records.find((record) => record.id === selected);
-  const followingLatest =
-    !selected || selected === records.find((record) => record.sessionId === sessionId)?.id;
+  const previousLatest = preferredSessionRecord(
+    records.filter((record) => record.sessionId === sessionId),
+  );
+  const followingLatest = !selected || selected === previousLatest?.id;
   replaceSessionRecords(next);
   listKey = key;
-  const latestId = next.find((record) => record.sessionId === sessionId)?.id;
+  const latestId = preferredSessionRecord(
+    next.filter((record) => record.sessionId === sessionId),
+  )?.id;
   if (followingLatest && selected && latestId !== selected && !piState.historyViewLeaf)
     selected = null;
   renderList();
@@ -1251,10 +1259,11 @@ function renderList() {
     renderChart();
     return;
   }
-  if (waitingForLatest && items[0]) void select(items[0].id, false, false);
+  const latest = preferredSessionRecord(items);
+  if (waitingForLatest && latest) void select(latest.id, false, false);
   renderChart();
   if (!piState.historyViewLeaf && !items.some((record) => record.id === selected)) {
-    if (items[0]) void select(items[0].id, true, true);
+    if (latest) void select(latest.id, true, true);
     else {
       sequence++;
       selected = null;
@@ -1464,7 +1473,7 @@ el('conversation').addEventListener('click', () => {
   mode = 'conversation';
   renderTabs();
   if (fromCurrent) renderChart();
-  const latest = currentRecords()[0];
+  const latest = preferredSessionRecord(currentRecords());
   if (latest) {
     waitingForLatest = false;
     if (
@@ -1508,7 +1517,7 @@ el('raw').addEventListener('click', () => {
     else void select(selected);
     return;
   }
-  const latest = currentRecords()[0];
+  const latest = preferredSessionRecord(currentRecords());
   if (latest) {
     void select(latest.id);
     return;

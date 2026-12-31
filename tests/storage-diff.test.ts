@@ -453,3 +453,72 @@ test('超大非前缀文本 diff 走公共前后缀护栏并保持精确范围',
   assert.equal(changes[0]?.after, 'NEW');
   assert.deepEqual(changes[0]?.range, { start: prefix.length, end: prefix.length + 3 });
 });
+
+test('previous-request comparison skips auxiliary purpose calls between main turns', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-aux-diff-'));
+  const storage = new Storage(join(dir, 'loom.sqlite'));
+  try {
+    const turn1 = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const title1 = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const turn2 = 'cccccccc-3333-4333-8333-333333333333';
+    const title2 = 'dddddddd-4444-4444-8444-444444444444';
+    const msg1 = { messages: [{ role: 'user', content: 'turn 1' }] };
+    const msgTitle1 = { messages: [{ role: 'user', content: 'generate title 1' }] };
+    const msg2 = {
+      messages: [
+        { role: 'user', content: 'turn 1' },
+        { role: 'assistant', content: 'reply 1' },
+        { role: 'user', content: 'turn 2' },
+      ],
+    };
+    const msgTitle2 = { messages: [{ role: 'user', content: 'generate title 2' }] };
+    storage.create({
+      id: turn1,
+      sessionId: 's-aux',
+      createdAt: '2026-12-31T01:00:00.000Z',
+      request: msg1,
+      forwardedRequest: msg1,
+      summary: { client: 'dsh' },
+    });
+    storage.create({
+      id: title1,
+      sessionId: 's-aux',
+      createdAt: '2026-12-31T01:00:01.000Z',
+      request: msgTitle1,
+      forwardedRequest: msgTitle1,
+      summary: { client: 'dsh', purpose: 'session-title' },
+    });
+    storage.create({
+      id: turn2,
+      sessionId: 's-aux',
+      createdAt: '2026-12-31T01:00:02.000Z',
+      request: msg2,
+      forwardedRequest: msg2,
+      summary: { client: 'dsh' },
+    });
+    storage.create({
+      id: title2,
+      sessionId: 's-aux',
+      createdAt: '2026-12-31T01:00:03.000Z',
+      request: msgTitle2,
+      forwardedRequest: msgTitle2,
+      summary: { client: 'dsh', purpose: 'session-title' },
+    });
+
+    // Main turn 2 compares against main turn 1 (skipping `session-title` in between).
+    assert.equal(storage.previousRecordId(turn2), turn1);
+    const diffTurn2 = storage.comparePreviousRequest(turn2);
+    assert.equal(diffTurn2?.status, 'compared');
+    if (diffTurn2?.status === 'compared') {
+      assert.equal(diffTurn2.previousId, turn1);
+      assert.ok(diffTurn2.changes.every((change) => change.kind === 'append'));
+    }
+    // First auxiliary call has no prior same-purpose call; second compares against first.
+    assert.equal(storage.previousRecordId(title1), undefined);
+    assert.equal(storage.comparePreviousRequest(title1)?.status, 'no-previous');
+    assert.equal(storage.previousRecordId(title2), title1);
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -2353,6 +2353,46 @@ button:disabled:hover {
   font-size: var(--text-xs);
   line-height: 1.6;
 }
+.chart-aux-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-bottom: 2px;
+  font-size: var(--text-xs);
+}
+.chart-aux-label {
+  color: var(--muted);
+}
+.chart-aux-more {
+  color: var(--faint);
+  font-size: var(--text-2xs);
+}
+.chart-aux-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  line-height: 1.2;
+}
+.chart-aux-chip:hover:not(:disabled) {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.chart-aux-chip[aria-pressed="true"] {
+  border-color: var(--accent-line-strong);
+  background: var(--accent-tint);
+  color: var(--accent);
+  font-weight: 600;
+}
 .session-fallback-notice {
   margin-top: 10px;
 }

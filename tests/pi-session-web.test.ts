@@ -11081,3 +11081,68 @@ test('selecting a workspace updates home overview statistics, model chart, and t
   assert.match(overviewTextReset, /所有会话总览/);
   assert.match(overviewTextReset, /\$8\.00/);
 });
+
+test('session view selects latest main request by default, excludes auxiliary calls from trend charts, and lets users inspect them via chips', async () => {
+  const main1 = {
+    ...request,
+    id: 'main-1',
+    createdAt: '2026-12-31T01:00:00Z',
+    model: 'group/general',
+    usage: {
+      prompt_tokens: 1000,
+      completion_tokens: 50,
+      prompt_tokens_details: { cached_tokens: 800 },
+    },
+    request: {
+      model: 'group/general',
+      tools: [{ type: 'function', function: { name: 'run_code' } }],
+      messages: [{ role: 'user', content: 'main question 1' }],
+    },
+  };
+  const auxTitle = {
+    ...request,
+    id: 'aux-title-1',
+    createdAt: '2026-12-31T01:00:01Z',
+    purpose: 'session-title',
+    model: 'deepseek-flash',
+    usage: {
+      prompt_tokens: 120,
+      completion_tokens: 10,
+      prompt_tokens_details: { cached_tokens: 0 },
+    },
+    request: {
+      model: 'deepseek-flash',
+      messages: [{ role: 'user', content: 'Generate session title' }],
+    },
+  };
+  const view = await page('?session=session', [auxTitle, main1], undefined, [], {
+    '/api/requests/main-1': main1,
+    '/api/requests/aux-title-1': auxTitle,
+  });
+  await tick();
+  // Default selection prefers the latest main conversation turn (`main-1`) over trailing `session-title`.
+  assert.match(view.el('content').text(), /main question 1/);
+  assert.doesNotMatch(view.el('content').text(), /Generate session title/);
+  // Trend chart plots only the 1 main conversation turn and offers a clickable auxiliary chip.
+  const cacheChart = view.el('cache-chart');
+  assert.match(cacheChart.text(), /1 条主对话（共 2 条，含 1 条辅助请求）/);
+  const plottedPoints = descendants([cacheChart]).filter(
+    (item) => item.tagName === 'circle' && item.dataset.id,
+  );
+  assert.deepEqual(
+    plottedPoints.map((item) => item.dataset.id),
+    ['main-1'],
+  );
+  const auxChips = descendants([cacheChart]).filter((item) => item.className === 'chart-aux-chip');
+  assert.equal(auxChips.length, 1);
+  assert.equal(auxChips[0]?.textContent, '#2 session-title');
+  assert.equal(auxChips[0]?.attributes['aria-pressed'], 'false');
+  // Clicking the auxiliary chip navigates directly to the auxiliary request.
+  auxChips[0]?.listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /Generate session title/);
+  const activeChip = descendants([view.el('cache-chart')]).find(
+    (item) => item.className === 'chart-aux-chip',
+  );
+  assert.equal(activeChip?.attributes['aria-pressed'], 'true');
+});

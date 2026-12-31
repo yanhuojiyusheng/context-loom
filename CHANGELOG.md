@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Auxiliary session requests (carrying `purpose`, such as DSH `session-title`, Hermes `title_generation`, and Antigravity `compaction`) now stay attributed to their session's cost/token totals while being separated from the main conversation flow: Session Detail selects the latest main conversation turn by default, previous-request diffs compare within the same `purpose` lane so auxiliary calls never break main-turn diffs, and trend charts plot main turns while surfacing clickable auxiliary request chips in the chart footer.
+
 ## [0.2.2] - 2026-12-31
 
 ### Added

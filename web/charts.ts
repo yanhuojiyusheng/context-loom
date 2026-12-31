@@ -2053,12 +2053,21 @@ export function renderMetricChart(
   // Hermes local SQLite history lacks per-turn token/cache usage. Plotting those usage-less
   // historical turns stretches the X-axis with a flat row of purple unknown dots and squishes
   // resumed live-captured turns onto the far right edge, so omit them from the line plot.
+  // Similarly, when a session has normal main-conversation turns, exclude side/auxiliary requests
+  // (such as `session-title`, `title_generation`, `compaction`) from the trend lines so tiny
+  // 0%-cache calls do not punch fake cliffs into the main curves.
+  const hasPrimaryRecords = rawItems.some((item) => !item.purpose);
   const items: Summary[] = [];
   const stats: CacheStats[] = [];
   const itemNumbers: number[] = [];
+  const auxiliaryItems: Array<{ item: Summary; number: number }> = [];
   let omittedHermesHistoryCount = 0;
   rawItems.forEach((item, index) => {
     const stat = rawStats[index];
+    if (hasPrimaryRecords && item.purpose) {
+      auxiliaryItems.push({ item, number: index + 1 });
+      return;
+    }
     if (
       item.source === 'hermes-history' &&
       stat?.input === undefined &&
@@ -2075,15 +2084,20 @@ export function renderMetricChart(
   const itemNumber = (index: number) => itemNumbers[index] ?? index + 1;
 
   const heading =
-    omittedHermesHistoryCount > 0 && items.length > 0
+    auxiliaryItems.length > 0 && omittedHermesHistoryCount === 0 && items.length > 0
       ? t(
-          `${title} · ${items.length} 条可绘制记录（共 ${rawItems.length} 条）`,
-          `${title} · ${items.length} plotted (${rawItems.length} total)`,
+          `${title} · ${items.length} 条主对话（共 ${rawItems.length} 条，含 ${auxiliaryItems.length} 条辅助请求）`,
+          `${title} · ${items.length} main (${rawItems.length} total, ${auxiliaryItems.length} auxiliary)`,
         )
-      : t(
-          `${title} · ${rawItems.length} 条记录（捕获 ${actualCount} 次）`,
-          `${title} · ${rawItems.length} ${rawItems.length === 1 ? 'record' : 'records'} (${actualCount} captured)`,
-        );
+      : (omittedHermesHistoryCount > 0 || auxiliaryItems.length > 0) && items.length > 0
+        ? t(
+            `${title} · ${items.length} 条可绘制记录（共 ${rawItems.length} 条）`,
+            `${title} · ${items.length} plotted (${rawItems.length} total)`,
+          )
+        : t(
+            `${title} · ${rawItems.length} 条记录（捕获 ${actualCount} 次）`,
+            `${title} · ${rawItems.length} ${rawItems.length === 1 ? 'record' : 'records'} (${actualCount} captured)`,
+          );
   section.replaceChildren(node('h2', heading));
   if (!rawItems.length) {
     if (agentUsage && renderAgentFallbackChart(section, metric, agentUsage)) {
@@ -2650,6 +2664,13 @@ export function renderMetricChart(
   section.append(chart, tooltip);
   // 缺少数据或圆点密集隐藏属于状态提示，保持直显；常规读图说明收入折叠区。
   const statusNotices: string[] = [];
+  if (metric === 'context' && auxiliaryItems.length > 0)
+    statusNotices.push(
+      t(
+        `已从折线中排除 ${auxiliaryItems.length} 条辅助请求（不计入上下文走势）。`,
+        `Excluded ${auxiliaryItems.length} auxiliary ${auxiliaryItems.length === 1 ? 'request' : 'requests'} from context trend.`,
+      ),
+    );
   if (omittedHermesHistoryCount > 0)
     statusNotices.push(
       t(
@@ -2672,6 +2693,37 @@ export function renderMetricChart(
           ),
     );
   const footer = node('div', undefined, 'chart-footer');
+  if (metric === 'cache' && auxiliaryItems.length > 0) {
+    const auxBar = node('div', undefined, 'chart-aux-bar');
+    auxBar.append(
+      node(
+        'span',
+        t(
+          `辅助请求（不计入折线，共 ${auxiliaryItems.length} 条）：`,
+          `Auxiliary requests (excluded from trend, ${auxiliaryItems.length}):`,
+        ),
+        'chart-aux-label',
+      ),
+    );
+    const maxChips = 12;
+    const shown = auxiliaryItems.slice(-maxChips);
+    if (auxiliaryItems.length > maxChips) {
+      auxBar.append(
+        node('span', t(`显示最近 ${maxChips} 条`, `showing latest ${maxChips}`), 'chart-aux-more'),
+      );
+    }
+    for (const { item, number } of shown) {
+      const chip = node('button', `#${number} ${item.purpose ?? ''}`, 'chart-aux-chip');
+      chip.type = 'button';
+      chip.dataset.id = item.id;
+      chip.setAttribute('aria-pressed', String(item.id === selected));
+      chip.disabled = editing;
+      chip.title = `${item.model ?? t('未知模型', 'Unknown model')} · ${item.purpose ?? ''}`;
+      if (!editing) chip.addEventListener('click', () => chartEnv.onSelectRequest(item.id));
+      auxBar.append(chip);
+    }
+    footer.append(auxBar);
+  }
   if (statusNotices.length)
     footer.append(node('p', statusNotices.join(t('', ' ')), 'muted chart-notice'));
   const help = node('details', undefined, 'inline-help');

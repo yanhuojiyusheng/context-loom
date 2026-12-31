@@ -1470,10 +1470,15 @@ export function backfillAudit(ctx: StorageRequestContext): number {
 }
 
 export function previousRecordId(ctx: StorageRequestContext, id: string): string | undefined {
+  // Match the same `purpose` lane (NULL/'' for main conversation turns, or the same purpose for
+  // auxiliary/subagent turns) so side calls like `session-title` or `title_generation` do not
+  // break consecutive main-conversation diffs.
   const row = ctx.db
     .prepare(`SELECT p.id FROM records current
       JOIN records p ON p.session_id IS current.session_id
-      WHERE current.id = ? AND (p.created_at, p.id) < (current.created_at, current.id)
+      WHERE current.id = ?
+        AND (p.created_at, p.id) < (current.created_at, current.id)
+        AND COALESCE(json_extract(p.summary, '$.purpose'), '') = COALESCE(json_extract(current.summary, '$.purpose'), '')
       ORDER BY p.created_at DESC, p.id DESC LIMIT 1`)
     .get(id);
   return row ? String(row.id) : undefined;
