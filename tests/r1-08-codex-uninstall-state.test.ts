@@ -108,3 +108,79 @@ test('Codex install and uninstall still restore previous config.toml with valid 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Codex uninstall skips restoring config.toml when externally overwritten by another tool', () => {
+  const root = makeTempDir();
+  try {
+    const codexHome = join(root, '.codex');
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(
+      getCodexConfigPath(codexHome),
+      'openai_base_url = "https://old-relay.example.com/v1"\n',
+      'utf8',
+    );
+
+    installManagedCodexIntegration({
+      codexHome,
+      loomBaseUrl: 'http://127.0.0.1:18900',
+      projectRootDir: root,
+      env: {},
+    });
+
+    // External tool takes over config.toml and points it to a different local proxy.
+    const externalConfig = [
+      'openai_base_url = "http://127.0.0.1:3425/backend-api/codex"',
+      '[model_providers.other]',
+      'base_url = "http://127.0.0.1:3425/v1"',
+      '',
+    ].join('\n');
+    writeFileSync(getCodexConfigPath(codexHome), externalConfig, 'utf8');
+
+    const result = uninstallManagedCodexIntegration(codexHome);
+    assert.equal(result.restoredConfig, false);
+    assert.match(result.warning ?? '', /modified externally/iu);
+    assert.equal(readFileSync(getCodexConfigPath(codexHome), 'utf8'), externalConfig);
+    assert.equal(existsSync(getCodexManagedStatePath(codexHome)), false);
+    assert.equal(hasManagedCodexSessionStartHook(codexHome), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Codex reinstall after external upstream change snapshots the new upstream instead of stale state', () => {
+  const root = makeTempDir();
+  try {
+    const codexHome = join(root, '.codex');
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(
+      getCodexConfigPath(codexHome),
+      'openai_base_url = "https://old-relay.example.com/v1"\n',
+      'utf8',
+    );
+
+    installManagedCodexIntegration({
+      codexHome,
+      loomBaseUrl: 'http://127.0.0.1:18900',
+      projectRootDir: root,
+      env: {},
+    });
+
+    // User switches to a new remote relay directly in config.toml while stale state file remains.
+    writeFileSync(
+      getCodexConfigPath(codexHome),
+      'openai_base_url = "https://new-relay.example.com/v1"\n',
+      'utf8',
+    );
+
+    const state = installManagedCodexIntegration({
+      codexHome,
+      loomBaseUrl: 'http://127.0.0.1:18900',
+      projectRootDir: root,
+      env: {},
+    });
+    assert.equal(state.upstream, 'https://new-relay.example.com/v1');
+    assert.equal(state.previousBaseUrl, 'https://new-relay.example.com/v1');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

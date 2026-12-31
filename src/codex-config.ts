@@ -723,6 +723,23 @@ function restoreCodexFile(path: string, previousContent: string | null): void {
   writeFileSync(path, previousContent, 'utf8');
 }
 
+function getActiveCodexRoutingUrl(parsed: ParsedCodexConfigRouting): string | undefined {
+  if (parsed.modelProvider && parsed.modelProvider !== 'openai') {
+    return parsed.providerBaseUrls[parsed.modelProvider];
+  }
+  return parsed.openaiBaseUrl;
+}
+
+function getManagedTargetUrl(
+  parsed: ParsedCodexConfigRouting,
+  state: CodexManagedState,
+): string | undefined {
+  if (state.mode === 'model-provider' && state.providerId) {
+    return parsed.providerBaseUrls[state.providerId];
+  }
+  return parsed.openaiBaseUrl;
+}
+
 export function installManagedCodexIntegration(options: {
   codexHome: string;
   loomBaseUrl: string;
@@ -738,6 +755,11 @@ export function installManagedCodexIntegration(options: {
   const existingContent = existsSync(configPath) ? readFileSync(configPath, 'utf8') : '';
   const parsed = parseCodexConfigRouting(existingContent);
   const priorManaged = readManagedCodexState(codexHome);
+  const activeUrl = getActiveCodexRoutingUrl(parsed);
+  const activePointsToLoom = activeUrl ? unwrapProxyUrl(activeUrl) !== null : false;
+  // Only reuse prior managed state when config.toml still points to Loom; if modified
+  // externally to a new upstream, treat the stale state as superseded and snapshot fresh.
+  const effectivePrior = priorManaged && activePointsToLoom ? priorManaged : null;
   const detected = detectCodexDefaultUpstream({ codexHome, env });
 
   const useCustomProvider =
@@ -745,12 +767,12 @@ export function installManagedCodexIntegration(options: {
     parsed.modelProvider !== 'openai' &&
     Boolean(parsed.providerBaseUrls[parsed.modelProvider ?? '']);
   const providerId = useCustomProvider ? parsed.modelProvider : undefined;
-  const upstream = priorManaged?.upstream ?? detected.upstream;
+  const upstream = effectivePrior?.upstream ?? detected.upstream;
   const proxyUrl = buildTaggedProxyUrl(loomBaseUrl, 'codex', upstream);
 
-  const state: CodexManagedState = priorManaged
+  const state: CodexManagedState = effectivePrior
     ? {
-        ...priorManaged,
+        ...effectivePrior,
         mode: useCustomProvider ? 'model-provider' : 'openai-base-url',
         ...(providerId ? { providerId } : {}),
         proxyUrl,
@@ -829,75 +851,84 @@ export function uninstallManagedCodexIntegration(
   let warning: string | undefined;
 
   if (state && existsSync(configPath)) {
-    restoredConfig = true;
     const existingContent = readFileSync(configPath, 'utf8');
-    let lines = existingContent.replace(/\r?\n$/u, '').split(/\r?\n/u);
-    if (state.mode === 'model-provider' && state.providerId) {
-      if (state.previousBaseUrl !== null) {
+    const parsedCurrent = parseCodexConfigRouting(existingContent);
+    const currentTargetUrl = getManagedTargetUrl(parsedCurrent, state);
+    const targetStillPointsToLoom = currentTargetUrl
+      ? unwrapProxyUrl(currentTargetUrl) !== null
+      : false;
+    if (!targetStillPointsToLoom) {
+      warning = `codex config.toml no longer points to Context Loom (modified externally); left ${configPath} untouched and cleaned up managed state.`;
+    } else {
+      restoredConfig = true;
+      let lines = existingContent.replace(/\r?\n$/u, '').split(/\r?\n/u);
+      if (state.mode === 'model-provider' && state.providerId) {
+        if (state.previousBaseUrl !== null) {
+          lines = upsertTomlKey(
+            lines,
+            ['model_providers', state.providerId],
+            'base_url',
+            JSON.stringify(state.previousBaseUrl),
+            false,
+          );
+        } else {
+          lines = removeTomlKey(lines, ['model_providers', state.providerId], 'base_url', false);
+        }
+        if (state.previousProviderSupportsWebsockets !== null) {
+          lines = upsertTomlKey(
+            lines,
+            ['model_providers', state.providerId],
+            'supports_websockets',
+            String(state.previousProviderSupportsWebsockets),
+            false,
+          );
+        } else {
+          lines = removeTomlKey(
+            lines,
+            ['model_providers', state.providerId],
+            'supports_websockets',
+            false,
+          );
+        }
+      } else if (state.previousBaseUrl !== null) {
         lines = upsertTomlKey(
           lines,
-          ['model_providers', state.providerId],
-          'base_url',
+          null,
+          'openai_base_url',
           JSON.stringify(state.previousBaseUrl),
           false,
         );
       } else {
-        lines = removeTomlKey(lines, ['model_providers', state.providerId], 'base_url', false);
+        lines = removeTomlKey(lines, null, 'openai_base_url');
       }
-      if (state.previousProviderSupportsWebsockets !== null) {
+
+      if (state.previousResponsesWebsockets !== null) {
         lines = upsertTomlKey(
           lines,
-          ['model_providers', state.providerId],
-          'supports_websockets',
-          String(state.previousProviderSupportsWebsockets),
+          ['features'],
+          'responses_websockets',
+          String(state.previousResponsesWebsockets),
           false,
         );
       } else {
-        lines = removeTomlKey(
+        lines = removeTomlKey(lines, ['features'], 'responses_websockets', true);
+      }
+
+      if (state.previousResponsesWebsocketsV2 !== null) {
+        lines = upsertTomlKey(
           lines,
-          ['model_providers', state.providerId],
-          'supports_websockets',
+          ['features'],
+          'responses_websockets_v2',
+          String(state.previousResponsesWebsocketsV2),
           false,
         );
+      } else {
+        lines = removeTomlKey(lines, ['features'], 'responses_websockets_v2', true);
       }
-    } else if (state.previousBaseUrl !== null) {
-      lines = upsertTomlKey(
-        lines,
-        null,
-        'openai_base_url',
-        JSON.stringify(state.previousBaseUrl),
-        false,
-      );
-    } else {
-      lines = removeTomlKey(lines, null, 'openai_base_url');
-    }
 
-    if (state.previousResponsesWebsockets !== null) {
-      lines = upsertTomlKey(
-        lines,
-        ['features'],
-        'responses_websockets',
-        String(state.previousResponsesWebsockets),
-        false,
-      );
-    } else {
-      lines = removeTomlKey(lines, ['features'], 'responses_websockets', true);
+      const trimmed = lines.join('\n').trim();
+      writeFileSync(configPath, trimmed ? `${trimmed}\n` : '', 'utf8');
     }
-
-    if (state.previousResponsesWebsocketsV2 !== null) {
-      lines = upsertTomlKey(
-        lines,
-        ['features'],
-        'responses_websockets_v2',
-        String(state.previousResponsesWebsocketsV2),
-        false,
-      );
-    } else {
-      lines = removeTomlKey(lines, ['features'], 'responses_websockets_v2', true);
-    }
-
-    const trimmed = lines.join('\n').trim();
-    writeFileSync(configPath, trimmed ? `${trimmed}\n` : '', 'utf8');
   } else if (state) {
     warning = `codex config.toml was not found at ${configPath}; skipped restoring previous config.`;
   } else if (stateFileExists) {
