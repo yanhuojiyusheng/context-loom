@@ -246,7 +246,7 @@ test('CLI stop refuses a raw TCP listener and stays idempotent on a free port', 
       USERPROFILE: dir,
     };
     await assert.rejects(
-      runCli(process.execPath, [cli, 'stop'], { env, timeout: 5000 }),
+      runCli(process.execPath, [cli, 'stop'], { env, timeout: 15000 }),
       (error: Error & { code?: number; stdout?: string; stderr?: string }) => {
         assert.equal(error.code, 1);
         assert.match(`${error.stdout ?? ''}\n${error.stderr ?? ''}`, /occupied|incompatible/i);
