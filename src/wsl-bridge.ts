@@ -1,7 +1,17 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { detectAntigravityIntegration, detectCodexIntegration } from './agent-integrations.ts';
+import {
+  AgentToggleError,
+  detectAntigravityIntegration,
+  detectCodexIntegration,
+  toggleAgentIntegration,
+} from './agent-integrations.ts';
+import {
+  installManagedCodexIntegration,
+  uninstallManagedCodexIntegration,
+} from './codex-config.ts';
+import { projectRoot } from './runtime-paths.ts';
 
 export const CROSS_ENV_AGENT_IDS = ['codex', 'antigravity', 'pi', 'dsh', 'openclaw'] as const;
 export type CrossEnvAgentId = (typeof CROSS_ENV_AGENT_IDS)[number];
@@ -606,4 +616,148 @@ export async function detectCrossEnvIntegrations(
     detectedAt,
     ...(note ? { note } : {}),
   };
+}
+
+export interface ToggleCrossEnvLiveRequest {
+  environmentId: string;
+  agent: CrossEnvAgentId;
+  enabled: boolean;
+}
+
+export interface ToggleCrossEnvLiveOptions extends CrossEnvDetectionOptions {
+  loomBaseUrl?: string;
+  projectRootDir?: string;
+}
+
+export interface ToggleCrossEnvLiveResult {
+  environment: PeerEnvironmentStatus;
+  agent: PeerAgentStatus;
+  message: string;
+}
+
+const activeCrossEnvToggles = new Set<string>();
+
+export async function toggleCrossEnvLiveIntegration(
+  request: ToggleCrossEnvLiveRequest,
+  options: ToggleCrossEnvLiveOptions = {},
+): Promise<ToggleCrossEnvLiveResult> {
+  const lockKey = `${request.environmentId}:${request.agent}:live`;
+  if (activeCrossEnvToggles.has(lockKey)) {
+    throw new AgentToggleError(
+      `Another cross-environment live toggle is already running for ${request.agent}`,
+      409,
+    );
+  }
+  activeCrossEnvToggles.add(lockKey);
+  try {
+    const detected = await detectCrossEnvIntegrations(options);
+    if (!detected.supported) {
+      throw new AgentToggleError(
+        'Cross-environment live integration is only available when running inside WSL targeting the Windows host.',
+        400,
+      );
+    }
+    const targetEnv = detected.environments.find((env) => env.id === request.environmentId);
+    if (!targetEnv) {
+      throw new AgentToggleError(`Peer environment not found: ${request.environmentId}`, 404);
+    }
+    if (detected.hostKind !== 'wsl' || targetEnv.kind !== 'windows') {
+      throw new AgentToggleError(
+        'Live capture from Windows to WSL is disabled by default because WSL NAT mode blocks 127.0.0.1 loopback from WSL to Windows unless networkingMode=mirrored is enabled. Use History Sync instead.',
+        400,
+      );
+    }
+    if (request.agent !== 'codex' && request.agent !== 'antigravity') {
+      throw new AgentToggleError(
+        `Live cross-environment integration is only supported for Codex and Antigravity; use History Sync for ${request.agent}.`,
+        400,
+      );
+    }
+    const targetAgent = targetEnv.agents.find((a) => a.id === request.agent);
+    if (!targetAgent) {
+      throw new AgentToggleError(`Agent not found: ${request.agent}`, 404);
+    }
+
+    const loomBaseUrl = options.loomBaseUrl?.trim() || 'http://127.0.0.1:18900';
+    const rootDir = resolve(options.projectRootDir ?? projectRoot);
+    let message: string;
+
+    if (request.agent === 'codex') {
+      if (request.enabled) {
+        if (!targetAgent.installed) {
+          throw new AgentToggleError(
+            `Windows Codex was not detected under ${targetAgent.configDir}`,
+            400,
+          );
+        }
+        if (targetAgent.liveConnectionKind === 'unmanaged') {
+          throw new AgentToggleError(
+            targetAgent.liveNote ??
+              'Windows Codex config.toml manually points to Context Loom; edit it directly.',
+            409,
+          );
+        }
+        installManagedCodexIntegration({
+          codexHome: targetAgent.configDir,
+          loomBaseUrl,
+          projectRootDir: rootDir,
+          env: {},
+          skipSessionStartHook: true,
+        });
+        message =
+          'Connected Windows Codex (Desktop & CLI) via .codex/config.toml using WSL 127.0.0.1 localhost forwarding. Restart Windows Codex to apply.';
+      } else {
+        if (targetAgent.liveConnectionKind === 'unmanaged') {
+          throw new AgentToggleError(
+            'Windows Codex config.toml is manually configured; edit it directly to disconnect.',
+            409,
+          );
+        }
+        const outcome = uninstallManagedCodexIntegration(targetAgent.configDir);
+        message = outcome.warning
+          ? `Disconnected Windows Codex (${outcome.warning})`
+          : 'Disconnected Windows Codex and restored .codex/config.toml. Restart Windows Codex to apply.';
+      }
+    } else {
+      const geminiBase = join(targetEnv.homeDir, '.gemini');
+      const brainDirs = [
+        join(geminiBase, 'antigravity-cli', 'brain'),
+        join(geminiBase, 'antigravity', 'brain'),
+        join(geminiBase, 'antigravity-ide', 'brain'),
+      ];
+      const toggled = await toggleAgentIntegration(
+        { agent: 'antigravity', enabled: request.enabled },
+        {
+          antigravityConfigDir: targetAgent.configDir,
+          antigravityBrainDirs: brainDirs,
+          env: {},
+          platform: 'win32',
+          projectRootDir: rootDir,
+        },
+      );
+      message = request.enabled
+        ? 'Connected Windows Antigravity via managed hook plugin (.gemini/config/plugins/context-loom). New turns will notify Context Loom over 127.0.0.1.'
+        : toggled.message;
+    }
+
+    const refreshedAgents = detectPeerAgents(targetEnv, {
+      hostKind: detected.hostKind,
+      ...(options.extraRoots ? { extraRoots: options.extraRoots } : {}),
+    });
+    const updatedEnv: PeerEnvironmentStatus = {
+      ...targetEnv,
+      agents: refreshedAgents,
+    };
+    const updatedAgent = refreshedAgents.find((a) => a.id === request.agent);
+    if (!updatedAgent) {
+      throw new AgentToggleError(`Failed to refresh agent status for ${request.agent}`, 500);
+    }
+    return {
+      environment: updatedEnv,
+      agent: updatedAgent,
+      message,
+    };
+  } finally {
+    activeCrossEnvToggles.delete(lockKey);
+  }
 }

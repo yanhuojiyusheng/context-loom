@@ -728,6 +728,7 @@ export function installManagedCodexIntegration(options: {
   loomBaseUrl: string;
   projectRootDir: string;
   env?: NodeJS.ProcessEnv;
+  skipSessionStartHook?: boolean;
 }): CodexManagedState {
   const { codexHome, loomBaseUrl, projectRootDir } = options;
   const env = options.env ?? process.env;
@@ -800,7 +801,9 @@ export function installManagedCodexIntegration(options: {
   try {
     writeFileSync(configPath, nextToml, 'utf8');
     writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    installManagedCodexSessionStartHook(codexHome, projectRootDir);
+    if (!options.skipSessionStartHook) {
+      installManagedCodexSessionStartHook(codexHome, projectRootDir);
+    }
   } catch (error) {
     restoreCodexFile(configPath, previousConfig);
     restoreCodexFile(statePath, previousState);

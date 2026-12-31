@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { AgentToggleError } from '../src/agent-integrations.ts';
 import { buildTaggedProxyUrl } from '../src/agent-registry.ts';
 import { CODEX_MANAGED_STATE_FILENAME } from '../src/codex-config.ts';
 import {
@@ -12,6 +13,7 @@ import {
   detectPeerEnvironments,
   isWslEnvironment,
   parseWslDistroList,
+  toggleCrossEnvLiveIntegration,
   windowsPathToWsl,
 } from '../src/wsl-bridge.ts';
 
@@ -289,6 +291,160 @@ describe('wsl-bridge cross-environment detection', () => {
       assert.equal(openclaw.installed, true);
       assert.equal(openclaw.canHistorySync, true);
       assert.equal(openclaw.canLiveConnect, false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('wsl-bridge WSL-to-Windows live integration toggles', () => {
+  it('connects and disconnects Windows Codex without writing Linux paths to hooks.json', async () => {
+    const root = makeTempDir('loom-wsl-live-codex-');
+    try {
+      const mntRoot = join(root, 'mnt');
+      const winUser = join(mntRoot, 'c', 'Users', 'alice');
+      const codexDir = join(winUser, '.codex');
+      mkdirSync(codexDir, { recursive: true });
+      writeFileSync(join(codexDir, 'config.toml'), 'model = "gpt-5.3-codex"\n', 'utf8');
+
+      const runCommand: CrossEnvCommandRunner = async () => ({
+        exitCode: 0,
+        stdout: Buffer.from('C:\\Users\\alice\r\n', 'utf8'),
+        stderr: Buffer.alloc(0),
+      });
+
+      const opts = {
+        platform: 'linux' as const,
+        env: { WSL_DISTRO_NAME: 'Ubuntu' },
+        mntRoot,
+        loomBaseUrl: 'http://127.0.0.1:18900',
+        runCommand,
+      };
+
+      const connected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'codex', enabled: true },
+        opts,
+      );
+      assert.equal(connected.agent.liveConnected, true);
+      assert.equal(connected.agent.liveConnectionKind, 'managed');
+      const configAfterConnect = readFileSync(join(codexDir, 'config.toml'), 'utf8');
+      assert.match(configAfterConnect, /http:\/\/127\.0\.0\.1:18900\/proxy\/@codex\//u);
+      assert.equal(existsSync(join(codexDir, CODEX_MANAGED_STATE_FILENAME)), true);
+      assert.equal(
+        existsSync(join(codexDir, 'hooks.json')),
+        false,
+        'Must not write WSL Linux paths into Windows hooks.json',
+      );
+
+      const disconnected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'codex', enabled: false },
+        opts,
+      );
+      assert.equal(disconnected.agent.liveConnected, false);
+      assert.equal(disconnected.agent.liveConnectionKind, 'none');
+      assert.equal(existsSync(join(codexDir, CODEX_MANAGED_STATE_FILENAME)), false);
+      const configAfterDisconnect = readFileSync(join(codexDir, 'config.toml'), 'utf8');
+      assert.equal(configAfterDisconnect.trim(), 'model = "gpt-5.3-codex"');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('connects and disconnects Windows Antigravity managed hook plugin from WSL', async () => {
+    const root = makeTempDir('loom-wsl-live-agy-');
+    try {
+      const mntRoot = join(root, 'mnt');
+      const winUser = join(mntRoot, 'c', 'Users', 'alice');
+      const agyBrain = join(winUser, '.gemini', 'antigravity', 'brain');
+      mkdirSync(agyBrain, { recursive: true });
+
+      const runCommand: CrossEnvCommandRunner = async () => ({
+        exitCode: 0,
+        stdout: Buffer.from('C:\\Users\\alice\r\n', 'utf8'),
+        stderr: Buffer.alloc(0),
+      });
+
+      const opts = {
+        platform: 'linux' as const,
+        env: { WSL_DISTRO_NAME: 'Ubuntu' },
+        mntRoot,
+        runCommand,
+      };
+
+      const connected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'antigravity', enabled: true },
+        opts,
+      );
+      assert.equal(connected.agent.liveConnected, true);
+      assert.equal(connected.agent.liveConnectionKind, 'managed');
+      const pluginDir = join(winUser, '.gemini', 'config', 'plugins', 'context-loom');
+      assert.equal(existsSync(join(pluginDir, 'plugin.json')), true);
+      assert.equal(existsSync(join(pluginDir, 'hook.mjs')), true);
+      assert.equal(existsSync(join(pluginDir, '.context-loom-managed')), true);
+
+      const disconnected = await toggleCrossEnvLiveIntegration(
+        { environmentId: 'windows:alice', agent: 'antigravity', enabled: false },
+        opts,
+      );
+      assert.equal(disconnected.agent.liveConnected, false);
+      assert.equal(disconnected.agent.liveConnectionKind, 'none');
+      assert.equal(existsSync(pluginDir), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses Windows-to-WSL live toggles and history-only agents with clear errors', async () => {
+    const root = makeTempDir('loom-wsl-live-errors-');
+    try {
+      const wslUncRoot = join(root, 'wsl');
+      const wxyHome = join(wslUncRoot, 'Ubuntu', 'home', 'wxy');
+      mkdirSync(join(wxyHome, '.codex'), { recursive: true });
+
+      await assert.rejects(
+        () =>
+          toggleCrossEnvLiveIntegration(
+            { environmentId: 'wsl:Ubuntu:wxy', agent: 'codex', enabled: true },
+            {
+              platform: 'win32',
+              env: {},
+              wslUncRoot,
+              runCommand: async () => ({
+                exitCode: 0,
+                stdout: Buffer.from('Ubuntu\r\n', 'utf16le'),
+                stderr: Buffer.alloc(0),
+              }),
+            },
+          ),
+        (err: unknown) =>
+          err instanceof AgentToggleError &&
+          err.statusCode === 400 &&
+          /mirrored/i.test(err.message),
+      );
+
+      const mntRoot = join(root, 'mnt');
+      const winUser = join(mntRoot, 'c', 'Users', 'alice');
+      mkdirSync(join(winUser, '.pi', 'agent', 'sessions'), { recursive: true });
+      await assert.rejects(
+        () =>
+          toggleCrossEnvLiveIntegration(
+            { environmentId: 'windows:alice', agent: 'pi', enabled: true },
+            {
+              platform: 'linux',
+              env: { WSL_DISTRO_NAME: 'Ubuntu' },
+              mntRoot,
+              runCommand: async () => ({
+                exitCode: 0,
+                stdout: Buffer.from('C:\\Users\\alice\r\n', 'utf8'),
+                stderr: Buffer.alloc(0),
+              }),
+            },
+          ),
+        (err: unknown) =>
+          err instanceof AgentToggleError &&
+          err.statusCode === 400 &&
+          /History Sync/i.test(err.message),
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
