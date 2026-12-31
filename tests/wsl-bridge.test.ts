@@ -139,8 +139,14 @@ describe('wsl-bridge cross-environment detection', () => {
       const mntRoot = join(root, 'mnt');
       const winUser = join(mntRoot, 'c', 'Users', 'alice');
       const publicDir = join(mntRoot, 'c', 'Users', 'Public');
+      const sandboxOffline = join(mntRoot, 'c', 'Users', 'CodexSandboxOffline');
+      const sandboxOnline = join(mntRoot, 'c', 'Users', 'CodexSandboxOnline');
+      const emptyOtherUser = join(mntRoot, 'c', 'Users', 'UnusedAccount');
       mkdirSync(winUser, { recursive: true });
       mkdirSync(publicDir, { recursive: true });
+      mkdirSync(sandboxOffline, { recursive: true });
+      mkdirSync(sandboxOnline, { recursive: true });
+      mkdirSync(emptyOtherUser, { recursive: true });
 
       // Codex (installed, managed connected)
       const codexDir = join(winUser, '.codex');

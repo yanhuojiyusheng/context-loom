@@ -100,8 +100,22 @@ const WINDOWS_SYSTEM_USER_DIRS = new Set([
   'default user',
   'all users',
   'defaultapppool',
+  'defaultaccount',
+  'wdagutilityaccount',
+  'guest',
+  'codexsandboxoffline',
+  'codexsandboxonline',
 ]);
 const IGNORED_WSL_DISTROS = new Set(['docker-desktop', 'docker-desktop-data']);
+
+function isWindowsSystemOrSandboxUserDir(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  if (WINDOWS_SYSTEM_USER_DIRS.has(lower)) return true;
+  // OpenAI Codex for Windows creates local sandbox accounts under C:\Users\CodexSandbox*.
+  if (lower.startsWith('codexsandbox')) return true;
+  return false;
+}
 
 function readProcVersionSafe(): string {
   try {
@@ -354,14 +368,19 @@ async function detectWindowsPeersFromWsl(
   }
 
   // Fallback / additional users under /mnt/c/Users.
+  // Once the primary %USERPROFILE% user is found, only surface additional user directories
+  // that actually contain an installed agent (avoiding empty/service/sandbox accounts).
+  const hasPrimaryUser = peers.length > 0;
   const usersDir = join(mntRoot, 'c', 'Users');
   if (isDirectory(usersDir)) {
     try {
       for (const entry of readdirSync(usersDir, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         if (entry.name.startsWith('.')) continue;
-        if (WINDOWS_SYSTEM_USER_DIRS.has(entry.name.toLowerCase())) continue;
-        pushPeer(join(usersDir, entry.name));
+        if (isWindowsSystemOrSandboxUserDir(entry.name)) continue;
+        const candidate = join(usersDir, entry.name);
+        if (hasPrimaryUser && !hasAnyAgentDir(candidate)) continue;
+        pushPeer(candidate);
       }
     } catch {
       // Ignore permission errors reading /mnt/c/Users.
