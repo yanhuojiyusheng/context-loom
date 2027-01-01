@@ -93,6 +93,7 @@ describe('wsl-bridge helpers', () => {
       '\\\\wsl.localhost\\Ubuntu\\home\\wxy\\project\\context-loom',
     );
     assert.equal(wslPathToWindowsPath('/mnt/c/Users/alice/app', 'Ubuntu'), 'C:\\Users\\alice\\app');
+    assert.equal(wslPathToWindowsPath('D:\\a\\context-loom', 'Ubuntu'), 'D:\\a\\context-loom');
     assert.equal(wslPathToWindowsPath('/home/wxy/project', undefined), null);
 
     assert.equal(
@@ -100,6 +101,10 @@ describe('wsl-bridge helpers', () => {
       'file://wsl.localhost/Ubuntu-24.04/home/wxy/my%20app/dist/extensions/pi.js',
     );
     assert.equal(wslPathToWindowsFileUrl('/mnt/d/tools/pi.js', 'Ubuntu'), 'file:///D:/tools/pi.js');
+    assert.equal(
+      wslPathToWindowsFileUrl('D:\\my app\\dist\\extensions\\pi.js', 'Ubuntu'),
+      'file:///D:/my%20app/dist/extensions/pi.js',
+    );
   });
 });
 
@@ -522,8 +527,14 @@ describe('wsl-bridge WSL-to-Windows live integration toggles', () => {
       assert.equal(piConnected.agent.liveConnectionKind, 'managed');
       const shimPath = join(piAgentDir, 'extensions', 'context-loom.ts');
       const shimContent = readFileSync(shimPath, 'utf8');
+      const expectedPiUrl = wslPathToWindowsFileUrl(
+        join(fakeProjectRoot, 'dist', 'extensions', 'pi.js'),
+        'Ubuntu',
+        mntRoot,
+      );
+      assert.ok(expectedPiUrl);
       assert.match(shimContent, /^\/\/ Managed by Context Loom\n/u);
-      assert.match(shimContent, /file:\/\/wsl\.localhost\/Ubuntu\//u);
+      assert.ok(shimContent.includes(JSON.stringify(expectedPiUrl)));
       assert.match(shimContent, /dist\/extensions\/pi\.js/u);
 
       const piDisconnected = await toggleCrossEnvLiveIntegration(

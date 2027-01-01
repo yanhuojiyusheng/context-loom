@@ -206,6 +206,15 @@ export function wslPathToWindowsPath(
   mntRoot = '/mnt',
 ): string | null {
   const trimmed = posixPath.trim();
+  const winDriveMatch = /^([A-Za-z]):(?:[\\/](.*))?$/u.exec(trimmed);
+  if (winDriveMatch?.[1]) {
+    const drive = winDriveMatch[1].toUpperCase();
+    const rest = (winDriveMatch[2] ?? '').replace(/[\\/]+$/u, '').replace(/\//gu, '\\');
+    return rest ? `${drive}:\\${rest}` : `${drive}:\\`;
+  }
+  if (trimmed.startsWith('\\\\')) {
+    return trimmed.replace(/[\\/]+$/u, '');
+  }
   if (!trimmed.startsWith('/')) return null;
   const normalizedMnt = mntRoot.replace(/\/+$/u, '');
   const mntPrefix = `${normalizedMnt}/`;
@@ -230,13 +239,19 @@ export function wslPathToWindowsFileUrl(
   mntRoot = '/mnt',
 ): string | null {
   const trimmed = posixPath.trim();
-  if (!trimmed.startsWith('/')) return null;
   const encodeSegments = (raw: string) =>
     raw
-      .split('/')
+      .split(/[\\/]/u)
       .filter((seg) => seg.length > 0)
       .map((seg) => encodeURIComponent(seg))
       .join('/');
+  const winDriveMatch = /^([A-Za-z]):(?:[\\/](.*))?$/u.exec(trimmed);
+  if (winDriveMatch?.[1]) {
+    const drive = winDriveMatch[1].toUpperCase();
+    const encoded = encodeSegments(winDriveMatch[2] ?? '');
+    return encoded ? `file:///${drive}:/${encoded}` : `file:///${drive}:/`;
+  }
+  if (!trimmed.startsWith('/')) return null;
   const normalizedMnt = mntRoot.replace(/\/+$/u, '');
   const mntPrefix = `${normalizedMnt}/`;
   if (trimmed.startsWith(mntPrefix)) {
