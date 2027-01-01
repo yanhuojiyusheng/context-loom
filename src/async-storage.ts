@@ -993,7 +993,7 @@ export class AsyncStorage {
     throw new SessionCostHistoryChangedError();
   }
   capturedPiSessions(): Promise<ReturnType<Storage['capturedPiSessions']>> {
-    return this.call('capturedPiSessions', []);
+    return this.read('capturedPiSessions', []);
   }
   importPiRequest(
     ...args: Parameters<Storage['importPiRequest']>
