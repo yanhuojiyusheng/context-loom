@@ -1256,6 +1256,7 @@ export function createLoomServer({
   let autoCompactTimer: ReturnType<typeof setTimeout> | undefined;
   let autoCompactPending: Promise<void> | undefined;
   let autoCompactRunning = false;
+  let autoCompactResponseObjectId = 0;
   let autoCompactSummaryRowId = 0;
   let autoCompactStats = {
     recompressedResponses: 0,
@@ -1269,10 +1270,20 @@ export function createLoomServer({
     autoCompactTimer = setTimeout(() => {
       autoCompactTimer = undefined;
       if (shuttingDown || !autoCompactRunning) return;
+      // Yield immediately to active live proxy traffic so background compaction never competes
+      // with concurrent model requests for the SQLite writer thread.
+      if (active.size > 0) {
+        scheduleAutoCompact(Math.max(2_000, autoCompactIntervalMs * 5));
+        return;
+      }
       let nextDelayMs: number | undefined;
       autoCompactPending = storage
-        .compactStep({ afterSummaryRowId: autoCompactSummaryRowId })
+        .compactStep({
+          afterResponseObjectId: autoCompactResponseObjectId,
+          afterSummaryRowId: autoCompactSummaryRowId,
+        })
         .then((step) => {
+          autoCompactResponseObjectId = step.nextResponseObjectId;
           autoCompactSummaryRowId = step.nextSummaryRowId;
           autoCompactStats.recompressedResponses += step.recompressedResponses;
           autoCompactStats.removedChunks += step.removedChunks;
@@ -1348,6 +1359,7 @@ export function createLoomServer({
     startAutoCompact: () => {
       if (process.env.LOOM_AUTO_COMPACT === '0' || shuttingDown || autoCompactRunning) return;
       autoCompactRunning = true;
+      autoCompactResponseObjectId = 0;
       autoCompactSummaryRowId = 0;
       autoCompactStats = {
         recompressedResponses: 0,

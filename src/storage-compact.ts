@@ -32,6 +32,9 @@ export interface CompactStepOptions {
   maxResponses?: number;
   maxSummaries?: number;
   maxVacuumPages?: number;
+  /** Cursor into `content_parts.object_id`; `-1` skips the response recompression phase. */
+  afterResponseObjectId?: number;
+  /** Cursor into `records.rowid`; `-1` skips the summary deduplication phase. */
   afterSummaryRowId?: number;
 }
 
@@ -41,6 +44,7 @@ export interface CompactStepResult {
   recompressedResponses: number;
   removedChunks: number;
   deduplicatedSummaries: number;
+  nextResponseObjectId: number;
   nextSummaryRowId: number;
   reclaimedPages: number;
 }
@@ -67,9 +71,13 @@ function hasIndex(db: DatabaseSync, name: string): boolean {
 }
 
 const RESPONSE_ONLY_CHUNKED_CTE = `
-  WITH response_only AS (
+  WITH chunked_ids AS (
+    SELECT DISTINCT object_id AS id FROM content_parts
+  ),
+  response_only AS (
     SELECT o.id, o.hash, o.raw_size
-    FROM content_objects o
+    FROM chunked_ids cp
+    JOIN content_objects o ON o.id = cp.id
     WHERE o.body IS NULL
       AND (
         EXISTS (SELECT 1 FROM records r WHERE r.response = o.id)
@@ -349,7 +357,10 @@ export function compactStorageStep(
   const maxResponses = Math.max(1, Math.trunc(options.maxResponses ?? 16));
   const maxSummaries = Math.max(1, Math.trunc(options.maxSummaries ?? 200));
   const maxVacuumPages = Math.max(1, Math.trunc(options.maxVacuumPages ?? 128));
-  const afterSummaryRowId = Math.max(0, Math.trunc(options.afterSummaryRowId ?? 0));
+  const rawAfterResponseObjectId = Math.trunc(options.afterResponseObjectId ?? 0);
+  const afterResponseObjectId = rawAfterResponseObjectId < 0 ? -1 : rawAfterResponseObjectId;
+  const rawAfterSummaryRowId = Math.trunc(options.afterSummaryRowId ?? 0);
+  const afterSummaryRowId = rawAfterSummaryRowId < 0 ? -1 : rawAfterSummaryRowId;
 
   // Step 1: Drop redundant prefix index once.
   if (hasIndex(db, 'records_session')) {
@@ -360,113 +371,176 @@ export function compactStorageStep(
       recompressedResponses: 0,
       removedChunks: 0,
       deduplicatedSummaries: 0,
+      nextResponseObjectId: afterResponseObjectId,
       nextSummaryRowId: afterSummaryRowId,
       reclaimedPages: 0,
     };
   }
 
-  // Step 2: Recompress a bounded slice of legacy response-only chunked content objects.
-  const responseCandidates = db
-    .prepare(
-      `${RESPONSE_ONLY_CHUNKED_CTE}
-       SELECT id, hash, raw_size FROM response_only ORDER BY id LIMIT ?`,
-    )
-    .all(maxResponses) as Array<{ id: number; hash: string; raw_size: number }>;
+  // Step 2: Recompress a strictly bounded cursor window over the `content_parts` covering index.
+  // Never scans `content_objects` end-to-end (which can hold millions of multi-GB inline blobs).
+  let nextResponseObjectId = afterResponseObjectId;
+  if (afterResponseObjectId >= 0) {
+    const scanWindow = Math.max(maxResponses * 16, 128);
+    const partObjectRows = db
+      .prepare(
+        `SELECT DISTINCT object_id AS id
+           FROM content_parts
+          WHERE object_id > ?
+          ORDER BY object_id
+          LIMIT ?`,
+      )
+      .all(afterResponseObjectId, scanWindow) as Array<{ id: number }>;
 
-  if (responseCandidates.length > 0) {
-    const readParts = db.prepare(
-      `SELECT p.position, p.chunk_id, c.hash, c.raw_size, c.body
-         FROM content_parts p
-         JOIN content_chunks c ON c.id = p.chunk_id
-        WHERE p.object_id = ?
-        ORDER BY p.position`,
-    );
-    const updateObjectBody = db.prepare('UPDATE content_objects SET body = ? WHERE id = ?');
-    const deleteObjectParts = db.prepare('DELETE FROM content_parts WHERE object_id = ?');
-    const removeUnusedChunk = db.prepare(
-      'DELETE FROM content_chunks WHERE id = ? AND NOT EXISTS (SELECT 1 FROM content_parts WHERE chunk_id = content_chunks.id)',
-    );
-    let recompressedResponses = 0;
-    let removedChunks = 0;
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const touchedChunks = new Set<number>();
-      for (const item of responseCandidates) {
-        const objectId = Number(item.id);
-        const expectedHash = String(item.hash);
-        const expectedSize = Number(item.raw_size);
-        const parts = readParts.all(objectId) as Array<{
-          position: number;
-          chunk_id: number;
-          hash: string;
-          raw_size: number;
-          body: Uint8Array;
-        }>;
-        const buffers: Buffer[] = [];
-        for (const [position, part] of parts.entries()) {
-          if (Number(part.position) !== position || !(part.body instanceof Uint8Array)) {
-            throw new Error(`Missing or corrupt content part ${objectId}/${position}`);
+    if (partObjectRows.length === 0) {
+      nextResponseObjectId = -1;
+    } else {
+      const checkResponseOnly = db.prepare(
+        `SELECT o.id, o.hash, o.raw_size
+           FROM content_objects o
+          WHERE o.id = ?
+            AND o.body IS NULL
+            AND (
+              EXISTS (SELECT 1 FROM records r WHERE r.response = o.id)
+              OR EXISTS (SELECT 1 FROM records r WHERE r.raw_response = o.id)
+            )
+            AND NOT EXISTS (SELECT 1 FROM units u WHERE u.content = o.id)
+            AND NOT EXISTS (SELECT 1 FROM request_snapshots s WHERE s.body = o.id)
+            AND NOT EXISTS (SELECT 1 FROM pi_entry_bodies p WHERE p.body = o.id)
+            AND NOT EXISTS (SELECT 1 FROM pi_payloads pp WHERE pp.body = o.id)`,
+      );
+      const responseCandidates: Array<{ id: number; hash: string; raw_size: number }> = [];
+      let lastScannedObjectId = afterResponseObjectId;
+      let stoppedAtBatchCap = false;
+      for (const row of partObjectRows) {
+        const objectId = Number(row.id);
+        lastScannedObjectId = objectId;
+        const candidate = checkResponseOnly.get(objectId) as
+          | { id: number; hash: string; raw_size: number }
+          | undefined;
+        if (candidate) {
+          responseCandidates.push(candidate);
+          if (responseCandidates.length >= maxResponses) {
+            stoppedAtBatchCap = true;
+            break;
           }
-          const chunk = decompressContentBlob(part.body);
-          if (chunk.length !== Number(part.raw_size) || digest(chunk) !== String(part.hash)) {
-            throw new Error(`Corrupt content chunk ${objectId}/${position}`);
+        }
+      }
+      nextResponseObjectId =
+        !stoppedAtBatchCap && partObjectRows.length < scanWindow ? -1 : lastScannedObjectId;
+
+      if (responseCandidates.length > 0) {
+        const readParts = db.prepare(
+          `SELECT p.position, p.chunk_id, c.hash, c.raw_size, c.body
+             FROM content_parts p
+             JOIN content_chunks c ON c.id = p.chunk_id
+            WHERE p.object_id = ?
+            ORDER BY p.position`,
+        );
+        const updateObjectBody = db.prepare('UPDATE content_objects SET body = ? WHERE id = ?');
+        const deleteObjectParts = db.prepare('DELETE FROM content_parts WHERE object_id = ?');
+        const removeUnusedChunk = db.prepare(
+          'DELETE FROM content_chunks WHERE id = ? AND NOT EXISTS (SELECT 1 FROM content_parts WHERE chunk_id = content_chunks.id)',
+        );
+        let recompressedResponses = 0;
+        let removedChunks = 0;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const touchedChunks = new Set<number>();
+          for (const item of responseCandidates) {
+            const objectId = Number(item.id);
+            const expectedHash = String(item.hash);
+            const expectedSize = Number(item.raw_size);
+            const parts = readParts.all(objectId) as Array<{
+              position: number;
+              chunk_id: number;
+              hash: string;
+              raw_size: number;
+              body: Uint8Array;
+            }>;
+            const buffers: Buffer[] = [];
+            for (const [position, part] of parts.entries()) {
+              if (Number(part.position) !== position || !(part.body instanceof Uint8Array)) {
+                throw new Error(`Missing or corrupt content part ${objectId}/${position}`);
+              }
+              const chunk = decompressContentBlob(part.body);
+              if (chunk.length !== Number(part.raw_size) || digest(chunk) !== String(part.hash)) {
+                throw new Error(`Corrupt content chunk ${objectId}/${position}`);
+              }
+              buffers.push(chunk);
+              touchedChunks.add(Number(part.chunk_id));
+            }
+            const raw = Buffer.concat(buffers);
+            if (raw.length !== expectedSize || digest(raw) !== expectedHash) {
+              throw new Error(`Corrupt content object ${objectId}: size or hash mismatch`);
+            }
+            const compressed = compressWholeContent(raw);
+            if (!decompressContentBlob(compressed).equals(raw)) {
+              throw new Error(`Compression verification failed for content object ${objectId}`);
+            }
+            updateObjectBody.run(compressed, objectId);
+            deleteObjectParts.run(objectId);
+            recompressedResponses++;
           }
-          buffers.push(chunk);
-          touchedChunks.add(Number(part.chunk_id));
+          for (const chunkId of touchedChunks) {
+            removedChunks += Number(removeUnusedChunk.run(chunkId).changes ?? 0);
+          }
+          db.exec('COMMIT');
+        } catch (error) {
+          if (db.isTransaction) db.exec('ROLLBACK');
+          throw error;
         }
-        const raw = Buffer.concat(buffers);
-        if (raw.length !== expectedSize || digest(raw) !== expectedHash) {
-          throw new Error(`Corrupt content object ${objectId}: size or hash mismatch`);
-        }
-        const compressed = compressWholeContent(raw);
-        if (!decompressContentBlob(compressed).equals(raw)) {
-          throw new Error(`Compression verification failed for content object ${objectId}`);
-        }
-        updateObjectBody.run(compressed, objectId);
-        deleteObjectParts.run(objectId);
-        recompressedResponses++;
+        return {
+          done: false,
+          droppedIndex: false,
+          recompressedResponses,
+          removedChunks,
+          deduplicatedSummaries: 0,
+          nextResponseObjectId,
+          nextSummaryRowId: afterSummaryRowId,
+          reclaimedPages: 0,
+        };
       }
-      for (const chunkId of touchedChunks) {
-        removedChunks += Number(removeUnusedChunk.run(chunkId).changes ?? 0);
+
+      // Yield between non-matching `content_parts` windows so live writes never wait behind a full scan.
+      if (nextResponseObjectId >= 0) {
+        return {
+          done: false,
+          droppedIndex: false,
+          recompressedResponses: 0,
+          removedChunks: 0,
+          deduplicatedSummaries: 0,
+          nextResponseObjectId,
+          nextSummaryRowId: afterSummaryRowId,
+          reclaimedPages: 0,
+        };
       }
-      db.exec('COMMIT');
-    } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
-      throw error;
     }
-    return {
-      done: false,
-      droppedIndex: false,
-      recompressedResponses,
-      removedChunks,
-      deduplicatedSummaries: 0,
-      nextSummaryRowId: afterSummaryRowId,
-      reclaimedPages: 0,
-    };
   }
 
-  // Step 3: Deduplicate a bounded slice of records.summary.usage rows.
-  const summaryRows = db
-    .prepare(
-      `SELECT rowid, summary, response_usage FROM records
-        WHERE rowid > ? AND response_usage IS NOT NULL AND summary LIKE '%"usage"%'
-        ORDER BY rowid LIMIT ?`,
-    )
-    .all(afterSummaryRowId, maxSummaries) as Array<{
-    rowid: number;
-    summary: string;
-    response_usage: string;
-  }>;
+  // Step 3: Deduplicate a strictly bounded rowid window of `records` (never scans all records in one slice).
+  let nextSummaryRowId = afterSummaryRowId;
+  if (afterSummaryRowId >= 0) {
+    const summaryRows = db
+      .prepare(
+        `SELECT rowid, summary, response_usage FROM records
+          WHERE rowid > ?
+          ORDER BY rowid LIMIT ?`,
+      )
+      .all(afterSummaryRowId, maxSummaries) as Array<{
+      rowid: number;
+      summary: string;
+      response_usage: string | null;
+    }>;
 
-  if (summaryRows.length > 0) {
-    const nextSummaryRowId = Number(
-      summaryRows[summaryRows.length - 1]?.rowid ?? afterSummaryRowId,
-    );
-    const updateSummary = db.prepare('UPDATE records SET summary = ? WHERE rowid = ?');
-    let deduplicatedSummaries = 0;
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    if (summaryRows.length === 0) {
+      nextSummaryRowId = -1;
+    } else {
+      const lastRowId = Number(summaryRows[summaryRows.length - 1]?.rowid ?? afterSummaryRowId);
+      nextSummaryRowId = summaryRows.length < maxSummaries ? -1 : lastRowId;
+      const pendingUpdates: Array<{ rowid: number; next: string }> = [];
       for (const row of summaryRows) {
+        if (typeof row.response_usage !== 'string' || !row.summary.includes('"usage"')) continue;
         let parsed: unknown;
         try {
           parsed = JSON.parse(row.summary);
@@ -479,36 +553,43 @@ export function compactStorageStep(
           row.response_usage,
         );
         if (next.length < row.summary.length) {
-          updateSummary.run(next, row.rowid);
-          deduplicatedSummaries++;
+          pendingUpdates.push({ rowid: row.rowid, next });
         }
       }
-      db.exec('COMMIT');
-    } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
-      throw error;
+
+      if (pendingUpdates.length > 0) {
+        const updateSummary = db.prepare('UPDATE records SET summary = ? WHERE rowid = ?');
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const item of pendingUpdates) {
+            updateSummary.run(item.next, item.rowid);
+          }
+          db.exec('COMMIT');
+        } catch (error) {
+          if (db.isTransaction) db.exec('ROLLBACK');
+          throw error;
+        }
+      }
+
+      if (pendingUpdates.length > 0 || nextSummaryRowId >= 0) {
+        return {
+          done: false,
+          droppedIndex: false,
+          recompressedResponses: 0,
+          removedChunks: 0,
+          deduplicatedSummaries: pendingUpdates.length,
+          nextResponseObjectId,
+          nextSummaryRowId,
+          reclaimedPages: 0,
+        };
+      }
     }
-    return {
-      done: false,
-      droppedIndex: false,
-      recompressedResponses: 0,
-      removedChunks: 0,
-      deduplicatedSummaries,
-      nextSummaryRowId,
-      reclaimedPages: 0,
-    };
   }
 
-  // Step 4: Bounded orphan collection + online incremental_vacuum when enabled.
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    new ContentStore(db).collect(64);
-    db.exec('COMMIT');
-  } catch (error) {
-    if (db.isTransaction) db.exec('ROLLBACK');
-    throw error;
-  }
-
+  // Step 4: Online incremental_vacuum when enabled (bounded page count).
+  // Unbounded orphan collection across `content_objects` is intentionally left to offline
+  // `loom compact` because scanning millions of inline blob rows blocks the live writer thread;
+  // online deletes/prunes already release touched objects incrementally.
   const autoVacuum = Number(
     (db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: unknown } | undefined)
       ?.auto_vacuum ?? 0,
@@ -531,7 +612,8 @@ export function compactStorageStep(
         recompressedResponses: 0,
         removedChunks: 0,
         deduplicatedSummaries: 0,
-        nextSummaryRowId: afterSummaryRowId,
+        nextResponseObjectId,
+        nextSummaryRowId,
         reclaimedPages,
       };
     }
@@ -543,7 +625,8 @@ export function compactStorageStep(
     recompressedResponses: 0,
     removedChunks: 0,
     deduplicatedSummaries: 0,
-    nextSummaryRowId: afterSummaryRowId,
+    nextResponseObjectId,
+    nextSummaryRowId,
     reclaimedPages: 0,
   };
 }
