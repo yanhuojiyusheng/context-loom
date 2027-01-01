@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Background online compaction (`compactStep`) now iterates chunked responses over the `content_parts(object_id)` covering index and deduplicates `records` in strictly bounded cursor windows (deferring while live proxy requests are active and leaving full multi-million-row orphan sweeps to offline `loom compact`), `capturedPiSessions` now runs on the dedicated read worker, and `nextTotalsBatch` yields during overview setup while skipping redundant per-session trash checks when Trash is empty — eliminating multi-minute writer stalls and cascading `write_timeout` drops under concurrent traffic on large multi-GB databases.
 - Codex integration now detects when `config.toml` is already routed through another local loopback proxy (generic non-Loom `127.0.0.1` / `localhost` detection) and pauses one-click overwrites to avoid config conflicts, surfacing an inline `@codex` chained proxy URL builder while keeping read-only History Sync available; uninstalling or reconnecting Codex also skips restoring or reusing stale `.context-loom-codex.json` state if `config.toml` was modified externally.
 - Session Detail toolbar now includes an **Export** dropdown menu on the active request, supporting downloading as Markdown (`.md`), downloading as plain text (`.txt`), or copying either format directly to the clipboard.
 

@@ -2499,9 +2499,11 @@ function* sessionCostTotalsSteps(
   // no longer produce them; keep the original materialization only for those legacy rows.
   const cwds = loadScopeCwdMap(ctx);
   const agents = loadScopeAgentMap(ctx);
+  yield;
   const archivedState = loadArchivedHistory(ctx, cwds, agents);
   const archivedHistory = archivedState.coverage;
   const deletedCostTotals = archivedState.totals;
+  yield;
   const coverageFingerprint = (sourceId: string | undefined): string =>
     sourceId ? historyCoverageFingerprint(archivedHistory.get(sourceId)) : '';
   const filterArchivedHistory = (
@@ -2524,6 +2526,7 @@ function* sessionCostTotalsSteps(
   );
   const visibleCaptureCache = new Map<string, boolean>();
   const hasVisibleCaptures = (session: string) => {
+    if (capturedHidden.size === 0) return true;
     const cached = visibleCaptureCache.get(session);
     if (cached !== undefined) return cached;
     const visible = Boolean(visibleCaptureCheck.get(session, capturedHiddenArg));
@@ -2566,7 +2569,10 @@ function* sessionCostTotalsSteps(
       .prepare(`SELECT session_id AS session, MAX(created_at) AS latest FROM records
         WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY latest DESC, session_id`)
       .all();
-    for (const row of rows) {
+    yield;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row) continue;
       const session = String(row.session);
       recordSessions.add(session);
       if (!hasVisibleCaptures(session)) continue;
@@ -2578,8 +2584,10 @@ function* sessionCostTotalsSteps(
         session,
         captures: undefined,
       });
+      if (capturedHidden.size > 0 && (i + 1) % 128 === 0) yield;
     }
   }
+  yield;
   for (const source of sources) {
     const session = String(source.sessionId);
     if (source.hidden && sourcesBySession.get(session)?.length === 1) continue;
