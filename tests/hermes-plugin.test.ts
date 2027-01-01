@@ -124,10 +124,12 @@ assert is_loom_proxy_url("https://api.openai.com/v1", loom_url) is False
 # 2. Spoofed local server failing handshake must NEVER receive conversation data or inject edits.
 class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = True
 
 spoof_hits = []
 class SpoofHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 2.0
     def log_message(self, *_args): pass
     def do_POST(self):
         self.close_connection = True
@@ -171,6 +173,7 @@ import hashlib, hmac
 tamper_hits = []
 class TamperHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 2.0
     def log_message(self, *_args): pass
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
