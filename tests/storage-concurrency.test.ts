@@ -103,20 +103,20 @@ test('waiting for an external write lock is bounded by the accepted budget', asy
   const locker = new DatabaseSync(path);
   try {
     await store.create(record('warm'));
+    assert.equal((await store.get('warm'))?.id, 'warm');
     locker.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
     const started = performance.now();
-    const stored = await new Promise<{ ok: boolean }>((resolve) => {
-      const queue = new WriteQueue(store, {
-        deadlineMs: 300,
-        maxAttempts: 5,
-        retryDelayMs: 20,
-        maxRetryDelayMs: 100,
-      });
-      void queue.create(record('locked')).done.then((result) => resolve(result));
+    const firstQueue = new WriteQueue(store, {
+      deadlineMs: 300,
+      maxAttempts: 5,
+      retryDelayMs: 20,
+      maxRetryDelayMs: 100,
     });
+    const stored = await firstQueue.create(record('locked')).done;
     const waited = performance.now() - started;
     assert.equal(stored.ok, false, 'a write lock held past the budget is a clear failure');
     assert.ok(waited < 3000, `waited ${Math.round(waited)} ms for a 300 ms budget`);
+    await firstQueue.close();
     // Nothing claims the failed write landed.
     assert.equal(await store.get('locked'), undefined);
     locker.exec('ROLLBACK');
