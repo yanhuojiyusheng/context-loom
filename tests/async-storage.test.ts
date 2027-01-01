@@ -621,6 +621,8 @@ test('a guarded completion finishes a create whose committed result was lost', a
     });
     assert.deepEqual(await request.done, { ok: false, reason: 'timeout' });
     assert.equal(dropped, true);
+    // Let the replacement TypeScript worker finish booting before starting the 1s complete budget.
+    await store.maintenance();
     const end = request.complete({
       status: 'complete',
       response: { ok: true },
