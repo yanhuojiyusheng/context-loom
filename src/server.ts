@@ -822,14 +822,39 @@ export function createLoomServer({
       signal ? waitForRead(promise, signal) : promise;
     try {
       const host = req.headers.host ?? '';
+      const path = (req.url ?? '/').split('?')[0] ?? '/';
+      const secFetchSite =
+        typeof req.headers['sec-fetch-site'] === 'string'
+          ? req.headers['sec-fetch-site'].trim().toLowerCase()
+          : '';
+      const secFetchMode =
+        typeof req.headers['sec-fetch-mode'] === 'string'
+          ? req.headers['sec-fetch-mode'].trim().toLowerCase()
+          : '';
+      const secFetchDest =
+        typeof req.headers['sec-fetch-dest'] === 'string'
+          ? req.headers['sec-fetch-dest'].trim().toLowerCase()
+          : '';
+      const isApiOrProxy = path.startsWith('/api/') || path.startsWith('/proxy/');
+      const blockedBrowserCrossSite =
+        isApiOrProxy &&
+        secFetchSite !== '' &&
+        secFetchSite !== 'same-origin' &&
+        secFetchSite !== 'none';
+      const blockedBrowserProxyFetch =
+        path.startsWith('/proxy/') &&
+        (secFetchMode === 'navigate' ||
+          secFetchMode === 'no-cors' ||
+          (secFetchDest !== '' && secFetchDest !== 'empty'));
       if (
         !isLocalhostHost(host) ||
-        (req.headers.origin && req.headers.origin !== `http://${host}`)
+        (req.headers.origin && req.headers.origin !== `http://${host}`) ||
+        blockedBrowserCrossSite ||
+        blockedBrowserProxyFetch
       ) {
         json(res, 403, { error: 'Only same-origin localhost access is allowed' });
         return;
       }
-      const path = (req.url ?? '/').split('?')[0] ?? '/';
       if (path.startsWith('/proxy/')) {
         await proxyHandler.handle(req, res, host, path);
         return;
