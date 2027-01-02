@@ -115,6 +115,8 @@ export interface CanonicalSession {
 export interface AgentDiscoverOptions {
   /** When true, rethrow non-ENOENT discovery errors instead of recording partial roots. */
   strict?: boolean;
+  /** Optional single session ID hint for targeted discovery (e.g. lifecycle hook sync). */
+  sessionId?: string;
 }
 
 export interface AgentDiscoverResult {

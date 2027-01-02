@@ -284,7 +284,9 @@ class SingleAgentSyncRunner {
         artifacts: discoveredArtifacts,
         missingRoots,
         partialRoots,
-      } = await this.adapter.discover();
+      } = await this.adapter.discover(
+        options.sessionId ? { sessionId: options.sessionId } : undefined,
+      );
       // Sync the most recently active sessions first so the Home table populates recent work
       // within seconds instead of waiting behind older historical archives.
       const artifacts = [...discoveredArtifacts].sort(

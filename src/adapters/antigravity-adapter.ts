@@ -11,7 +11,7 @@ import {
   discoverAntigravitySessionArtifacts,
   inferAntigravitySurface,
   normalizeBrainRoot,
-  readAntigravityTranscriptSession,
+  readAntigravityTranscriptSessionAsync,
   reconstructAntigravitySession,
 } from '../antigravity-history.ts';
 
@@ -172,7 +172,7 @@ export function createAntigravityHistoryAdapter(
         cwdLookup?.(artifact.sessionId) ??
         (typeof artifact.meta?.cwd === 'string' ? artifact.meta.cwd : null);
 
-      const parsed = readAntigravityTranscriptSession(artifact.path, {
+      const parsed = await readAntigravityTranscriptSessionAsync(artifact.path, {
         sessionId: artifact.sessionId,
         surface,
         parentSession,

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -371,6 +371,15 @@ export async function discoverAntigravitySessionArtifacts(
   partialRoots?: string[];
 }> {
   const strict = options?.strict === true;
+  const rawTargetSession = options?.sessionId?.trim();
+  const targetSessionId =
+    rawTargetSession &&
+    !rawTargetSession.startsWith('.') &&
+    !rawTargetSession.includes('/') &&
+    !rawTargetSession.includes('\\') &&
+    rawTargetSession !== '..'
+      ? rawTargetSession
+      : undefined;
   const artifacts: AntigravitySessionArtifact[] = [];
   const missingRoots: string[] = [];
   const partialRootSet = new Set<string>();
@@ -414,13 +423,17 @@ export async function discoverAntigravitySessionArtifacts(
     if (!rootStat.isDirectory()) continue;
 
     let convNames: string[];
-    try {
-      convNames = readdirSync(resolvedRoot);
-    } catch (error) {
-      if (isMissingPathError(error)) continue;
-      if (strict) throw error;
-      markPartial(rawRoot, resolvedRoot);
-      continue;
+    if (targetSessionId) {
+      convNames = [targetSessionId];
+    } else {
+      try {
+        convNames = readdirSync(resolvedRoot);
+      } catch (error) {
+        if (isMissingPathError(error)) continue;
+        if (strict) throw error;
+        markPartial(rawRoot, resolvedRoot);
+        continue;
+      }
     }
 
     const surface = inferAntigravitySurface(resolvedRoot);
@@ -564,6 +577,169 @@ function truncateToolOutput(text: string): string {
   return `${text.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n... [truncated ${text.length - MAX_TOOL_OUTPUT_CHARS} chars]`;
 }
 
+async function readBoundedFilePrefixAsync(
+  filePath: string,
+  maxBytes: number,
+): Promise<{
+  text: string;
+  truncated: boolean;
+}> {
+  const fh = await open(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(Math.min(maxBytes + 2, 1024 * 1024));
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let truncated = false;
+    let overflow: Buffer = Buffer.alloc(0);
+    while (total <= maxBytes) {
+      const toRead = Math.min(buf.length, maxBytes - total + 2);
+      const { bytesRead } = await fh.read(buf, 0, toRead, total);
+      if (bytesRead <= 0) break;
+      if (total + bytesRead > maxBytes) {
+        const keep = maxBytes - total;
+        chunks.push(Buffer.from(buf.subarray(0, keep)));
+        overflow = Buffer.from(buf.subarray(keep, bytesRead));
+        total = maxBytes;
+        truncated = true;
+        break;
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      total += bytesRead;
+    }
+    let text = Buffer.concat(chunks, total).toString('utf8');
+    if (truncated) {
+      const endsAtLineBoundary =
+        overflow[0] === 0x0a ||
+        (overflow[0] === 0x0d && (overflow.length < 2 || overflow[1] === 0x0a));
+      if (!endsAtLineBoundary) {
+        const lastNewline = text.lastIndexOf('\n');
+        text = lastNewline >= 0 ? text.slice(0, lastNewline) : '';
+      }
+    }
+    return { text, truncated };
+  } finally {
+    await fh.close();
+  }
+}
+
+function parseAntigravityTranscriptLine(
+  rawLine: string,
+  nextStepIndex: number,
+  currentCwd: string | null,
+): {
+  entry?: AntigravityTranscriptEntry;
+  detectedCwd: string | null;
+  malformed: boolean;
+} {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return { detectedCwd: currentCwd, malformed: false };
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { detectedCwd: currentCwd, malformed: false };
+    }
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return { detectedCwd: currentCwd, malformed: true };
+  }
+
+  const type = nonblankString(obj.type);
+  if (!type) return { detectedCwd: currentCwd, malformed: false };
+
+  const rawToolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+  const toolCalls: Array<{ name: string; args: unknown }> = [];
+  for (const tc of rawToolCalls) {
+    if (!tc || typeof tc !== 'object' || Array.isArray(tc)) continue;
+    const tcObj = tc as Record<string, unknown>;
+    const name = nonblankString(tcObj.name);
+    if (name) {
+      toolCalls.push({ name, args: tcObj.args ?? {} });
+    }
+  }
+
+  const rawContent = typeof obj.content === 'string' ? obj.content : null;
+  let detectedCwd = currentCwd;
+  if (!detectedCwd && toolCalls.length > 0) {
+    for (const tc of toolCalls) {
+      if (tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args)) {
+        const args = tc.args as Record<string, unknown>;
+        const cwdArg = nonblankString(args.Cwd) ?? nonblankString(args.cwd);
+        if (cwdArg) {
+          detectedCwd = cwdArg;
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    entry: {
+      stepIndex: optionalInt(obj.step_index) ?? nextStepIndex,
+      type,
+      source: nonblankString(obj.source),
+      status: nonblankString(obj.status),
+      createdAtMs: parseTimestampMs(obj.created_at),
+      model: nonblankString(obj.model),
+      content: rawContent,
+      thinking: nonblankString(obj.thinking),
+      toolCalls,
+      mediaCount: Array.isArray(obj.media) ? obj.media.length : 0,
+      inputTokens: optionalInt(obj.input_tokens),
+      cacheReadTokens: optionalInt(obj.cache_read_tokens),
+      outputTokens: optionalInt(obj.output_tokens),
+      exitCode:
+        typeof obj.exit_code === 'number' && Number.isFinite(obj.exit_code)
+          ? Math.trunc(obj.exit_code)
+          : null,
+      error: nonblankString(obj.error),
+      errorCode:
+        typeof obj.error_code === 'number' && Number.isFinite(obj.error_code)
+          ? Math.trunc(obj.error_code)
+          : null,
+    },
+    detectedCwd,
+    malformed: false,
+  };
+}
+
+function finalizeParsedTranscript(
+  entries: AntigravityTranscriptEntry[],
+  truncated: boolean,
+  malformedCount: number,
+  detectedCwd: string | null,
+  options: {
+    sessionId: string;
+    surface?: AntigravitySurface;
+    parentSession?: string | null;
+    subagentRole?: string | null;
+    maxBytes?: number;
+  },
+): AntigravityParsedSession | null {
+  const warnings: string[] = [];
+  if (truncated) {
+    warnings.push(
+      `Transcript exceeded ${Math.round((options.maxBytes ?? MAX_TRANSCRIPT_BYTES) / (1024 * 1024))} MiB cap; later entries were omitted.`,
+    );
+  }
+  if (malformedCount > 0) {
+    warnings.push(`Skipped ${malformedCount} malformed JSONL line(s) in Antigravity transcript.`);
+  }
+  if (entries.length === 0 && !truncated) return null;
+
+  return {
+    sessionId: options.sessionId,
+    surface: options.surface ?? 'cli',
+    cwd: detectedCwd,
+    sessionName: options.subagentRole ? `[Subagent] ${options.subagentRole}` : null,
+    parentSession: options.parentSession ?? null,
+    subagentRole: options.subagentRole ?? null,
+    entries,
+    truncated,
+    warnings,
+  };
+}
+
 /**
  * Parse an Antigravity `transcript_full.jsonl` or `transcript.jsonl` file strictly read-only.
  */
@@ -590,101 +766,64 @@ export function readAntigravityTranscriptSession(
   }
 
   const entries: AntigravityTranscriptEntry[] = [];
-  const warnings: string[] = [];
-  if (truncated) {
-    warnings.push(
-      `Transcript exceeded ${Math.round((options.maxBytes ?? MAX_TRANSCRIPT_BYTES) / (1024 * 1024))} MiB cap; later entries were omitted.`,
-    );
-  }
-
   let detectedCwd = options.cwd ?? null;
   let malformedCount = 0;
 
   for (const rawLine of text.split(/\r?\n/u)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    let obj: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      obj = parsed as Record<string, unknown>;
-    } catch {
-      malformedCount++;
-      continue;
-    }
-
-    const type = nonblankString(obj.type);
-    if (!type) continue;
-
-    const rawToolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
-    const toolCalls: Array<{ name: string; args: unknown }> = [];
-    for (const tc of rawToolCalls) {
-      if (!tc || typeof tc !== 'object' || Array.isArray(tc)) continue;
-      const tcObj = tc as Record<string, unknown>;
-      const name = nonblankString(tcObj.name);
-      if (name) {
-        toolCalls.push({ name, args: tcObj.args ?? {} });
-      }
-    }
-
-    const rawContent = typeof obj.content === 'string' ? obj.content : null;
-
-    // Fallback workspace inference from file paths in tool arguments if no explicit cwd is known.
-    if (!detectedCwd && toolCalls.length > 0) {
-      for (const tc of toolCalls) {
-        if (tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args)) {
-          const args = tc.args as Record<string, unknown>;
-          const cwdArg = nonblankString(args.Cwd) ?? nonblankString(args.cwd);
-          if (cwdArg) {
-            detectedCwd = cwdArg;
-            break;
-          }
-        }
-      }
-    }
-
-    entries.push({
-      stepIndex: optionalInt(obj.step_index) ?? entries.length,
-      type,
-      source: nonblankString(obj.source),
-      status: nonblankString(obj.status),
-      createdAtMs: parseTimestampMs(obj.created_at),
-      model: nonblankString(obj.model),
-      content: rawContent,
-      thinking: nonblankString(obj.thinking),
-      toolCalls,
-      mediaCount: Array.isArray(obj.media) ? obj.media.length : 0,
-      inputTokens: optionalInt(obj.input_tokens),
-      cacheReadTokens: optionalInt(obj.cache_read_tokens),
-      outputTokens: optionalInt(obj.output_tokens),
-      exitCode:
-        typeof obj.exit_code === 'number' && Number.isFinite(obj.exit_code)
-          ? Math.trunc(obj.exit_code)
-          : null,
-      error: nonblankString(obj.error),
-      errorCode:
-        typeof obj.error_code === 'number' && Number.isFinite(obj.error_code)
-          ? Math.trunc(obj.error_code)
-          : null,
-    });
+    const step = parseAntigravityTranscriptLine(rawLine, entries.length, detectedCwd);
+    detectedCwd = step.detectedCwd;
+    if (step.malformed) malformedCount++;
+    if (step.entry) entries.push(step.entry);
   }
 
-  if (malformedCount > 0) {
-    warnings.push(`Skipped ${malformedCount} malformed JSONL line(s) in Antigravity transcript.`);
-  }
-  if (entries.length === 0 && !truncated) return null;
+  return finalizeParsedTranscript(entries, truncated, malformedCount, detectedCwd, options);
+}
 
-  return {
-    sessionId: options.sessionId,
-    surface: options.surface ?? 'cli',
-    cwd: detectedCwd,
-    sessionName: options.subagentRole ? `[Subagent] ${options.subagentRole}` : null,
-    parentSession: options.parentSession ?? null,
-    subagentRole: options.subagentRole ?? null,
-    entries,
-    truncated,
-    warnings,
-  };
+/**
+ * Async variant of `readAntigravityTranscriptSession` used on the server event loop so reading
+ * and parsing large transcripts yields regularly instead of stalling concurrent SSE traffic.
+ */
+export async function readAntigravityTranscriptSessionAsync(
+  filePath: string,
+  options: {
+    sessionId: string;
+    surface?: AntigravitySurface;
+    parentSession?: string | null;
+    subagentRole?: string | null;
+    cwd?: string | null;
+    maxBytes?: number;
+  },
+): Promise<AntigravityParsedSession | null> {
+  let text: string;
+  let truncated = false;
+  try {
+    const read = await readBoundedFilePrefixAsync(
+      filePath,
+      options.maxBytes ?? MAX_TRANSCRIPT_BYTES,
+    );
+    text = read.text;
+    truncated = read.truncated;
+  } catch {
+    return null;
+  }
+
+  const entries: AntigravityTranscriptEntry[] = [];
+  let detectedCwd = options.cwd ?? null;
+  let malformedCount = 0;
+  const lines = text.split(/\r?\n/u);
+  const YIELD_EVERY_LINES = 256;
+
+  for (let i = 0; i < lines.length; i++) {
+    const step = parseAntigravityTranscriptLine(lines[i] ?? '', entries.length, detectedCwd);
+    detectedCwd = step.detectedCwd;
+    if (step.malformed) malformedCount++;
+    if (step.entry) entries.push(step.entry);
+    if ((i + 1) % YIELD_EVERY_LINES === 0) {
+      await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    }
+  }
+
+  return finalizeParsedTranscript(entries, truncated, malformedCount, detectedCwd, options);
 }
 
 function hashValue(value: unknown): string {

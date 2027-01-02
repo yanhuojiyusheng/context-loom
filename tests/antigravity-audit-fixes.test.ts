@@ -14,6 +14,8 @@ import { describe, it } from 'node:test';
 import {
   discoverAntigravitySessionArtifacts,
   inferAntigravityProvider,
+  readAntigravityTranscriptSession,
+  readAntigravityTranscriptSessionAsync,
 } from '../src/antigravity-history.ts';
 import { createAntigravityRoutes } from '../src/server-antigravity-routes.ts';
 
@@ -107,6 +109,57 @@ describe('Antigravity provider inference, stable fileIdentity, and atomic meta w
       assert.equal(saved['conv-atomic-1']?.cwd, '/workspace/demo');
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports targeted sessionId discovery and async transcript parsing matching sync output', async () => {
+    const root = makeTempDir('loom-ag-targeted-');
+    try {
+      const brain = join(root, 'antigravity-cli', 'brain');
+      const targetId = 'aaaaaaaa-1111-2222-3333-444444444444';
+      const otherId = 'bbbbbbbb-1111-2222-3333-444444444444';
+      const targetLogs = join(brain, targetId, '.system_generated', 'logs');
+      const otherLogs = join(brain, otherId, '.system_generated', 'logs');
+      mkdirSync(targetLogs, { recursive: true });
+      mkdirSync(otherLogs, { recursive: true });
+      const targetTranscript = join(targetLogs, 'transcript_full.jsonl');
+      writeFileSync(
+        targetTranscript,
+        `${[
+          JSON.stringify({ type: 'USER_INPUT', content: 'Targeted prompt', step_index: 0 }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            model: 'Orchestrator (Carbon)',
+            content: 'Targeted answer',
+            step_index: 1,
+          }),
+        ].join('\n')}\n`,
+        'utf8',
+      );
+      writeFileSync(
+        join(otherLogs, 'transcript_full.jsonl'),
+        `${JSON.stringify({ type: 'USER_INPUT', content: 'Other prompt' })}\n`,
+        'utf8',
+      );
+
+      const full = await discoverAntigravitySessionArtifacts([brain]);
+      assert.equal(full.artifacts.length, 2);
+
+      const targeted = await discoverAntigravitySessionArtifacts([brain], { sessionId: targetId });
+      assert.deepEqual(
+        targeted.artifacts.map((a) => a.sessionId),
+        [targetId],
+      );
+
+      const syncParsed = readAntigravityTranscriptSession(targetTranscript, {
+        sessionId: targetId,
+      });
+      const asyncParsed = await readAntigravityTranscriptSessionAsync(targetTranscript, {
+        sessionId: targetId,
+      });
+      assert.deepEqual(asyncParsed, syncParsed);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
