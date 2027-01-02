@@ -105,6 +105,8 @@ test('classify-changes fails open on non-PR, empty diffs, and workflow edits; sk
   assert.equal(isDocsOnlyPath('docs/zh-CN/guide.md'), true);
   assert.equal(isDocsOnlyPath('README.md'), true);
   assert.equal(isDocsOnlyPath('README.zh-CN.md'), true);
+  assert.equal(isDocsOnlyPath('AGENTS.md'), true);
+  assert.equal(isDocsOnlyPath('CONTRIBUTING.md'), true);
   assert.equal(isDocsOnlyPath('CHANGELOG.md'), true);
   assert.equal(isDocsOnlyPath('LICENSE'), true);
   assert.equal(isDocsOnlyPath('src/server.ts'), false);

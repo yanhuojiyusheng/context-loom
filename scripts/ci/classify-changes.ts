@@ -8,7 +8,14 @@ export interface ChangeLanes {
   reason: string;
 }
 
-const DOCS_ONLY_EXACT = new Set(['README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'LICENSE']);
+const DOCS_ONLY_EXACT = new Set([
+  'README.md',
+  'README.zh-CN.md',
+  'AGENTS.md',
+  'CONTRIBUTING.md',
+  'CHANGELOG.md',
+  'LICENSE',
+]);
 
 export function isDocsOnlyPath(filePath: string): boolean {
   const normalized = filePath.replaceAll('\\', '/').replace(/^\.\//, '');
