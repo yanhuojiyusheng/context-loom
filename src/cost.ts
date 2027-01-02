@@ -39,7 +39,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2:pi-recorded-cost-v1:deepseek-flash-date-v1:google-cache-read-v1:xiaomi-cache-write-v1:anthropic-cache-1h-v1:magpie-qualified-v1:google-streaming-window-v1:routing-group-price-v1:effort-suffix-v1:pi-copy-dedup-v1`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2:pi-recorded-cost-v1:deepseek-flash-date-v1:google-cache-read-v1:xiaomi-cache-write-v1:anthropic-cache-1h-v1:magpie-qualified-v1:google-streaming-window-v1:routing-group-price-v1:effort-suffix-v1:pi-copy-dedup-v1:deepseek-fallback-v1`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -462,13 +462,19 @@ export function deepSeekPeriod(timestamp: string, holiday?: boolean): PeakStatus
       : local.getUTCFullYear() === 2027
         ? holidays2027
         : undefined;
-  if (holiday === undefined && holidays) {
-    const date = local.toISOString().slice(5, 10);
-    holiday = holidays.some(
-      ([start, end]) => start !== undefined && end !== undefined && date >= start && date <= end,
-    );
+  if (holiday === undefined) {
+    if (holidays) {
+      const date = local.toISOString().slice(5, 10);
+      holiday = holidays.some(
+        ([start, end]) => start !== undefined && end !== undefined && date >= start && date <= end,
+      );
+    } else {
+      // Beyond the built-in statutory holiday calendar (e.g. 2028+), fall back to the
+      // standard weekday/weekend schedule rather than failing all weekday pricing as unknown.
+      return 'peak';
+    }
   }
-  return holiday === undefined ? 'unknown' : holiday ? 'off-peak' : 'peak';
+  return holiday ? 'off-peak' : 'peak';
 }
 
 // Google 官方调价和路由切换时间以美国太平洋时间（PST, UTC-8）零点为准。
