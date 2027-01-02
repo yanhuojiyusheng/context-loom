@@ -75,6 +75,36 @@ export function sectionSpans(value: string): string[] {
   return spans;
 }
 
+const IMAGE_HEADER_BASE64_CHARS = 87_384; // ~64 KiB binary prefix (multiple of 4)
+
+function extractImageDimensionsFromBase64(
+  raw: string,
+): { width: number; height: number } | undefined {
+  const cleaned = raw.replace(/\s+/gu, '');
+  if (!cleaned || !/^[A-Za-z0-9+/]*={0,2}$/u.test(cleaned)) return undefined;
+  const prefix =
+    cleaned.length > IMAGE_HEADER_BASE64_CHARS
+      ? cleaned.slice(0, IMAGE_HEADER_BASE64_CHARS)
+      : cleaned;
+  try {
+    const dims = imageSize(Buffer.from(prefix, 'base64'));
+    if (typeof dims.width === 'number' && typeof dims.height === 'number') {
+      return { width: dims.width, height: dims.height };
+    }
+  } catch {
+    if (prefix.length === cleaned.length) return undefined;
+  }
+  try {
+    const dims = imageSize(Buffer.from(cleaned, 'base64'));
+    if (typeof dims.width === 'number' && typeof dims.height === 'number') {
+      return { width: dims.width, height: dims.height };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export function imageTokenEstimate(
   width: number,
   height: number,
@@ -261,13 +291,11 @@ function contentUnits(
               : undefined
           : undefined;
       let estimateValue: number | undefined;
-      if (data && /^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
-        try {
-          const dimensions = imageSize(Buffer.from(data, 'base64'));
+      if (data) {
+        const dimensions = extractImageDimensionsFromBase64(data);
+        if (dimensions) {
           const detail = object(item.image_url).detail ?? item.detail ?? 'auto';
           estimateValue = imageTokenEstimate(dimensions.width, dimensions.height, String(detail));
-        } catch {
-          /* Image dimensions unavailable. */
         }
       }
       if (estimateValue === undefined) unknownImages.push(partPath);

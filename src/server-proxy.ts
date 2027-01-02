@@ -7,7 +7,8 @@ import {
 } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
-import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { brotliDecompress, gunzip, inflate, zstdDecompress } from 'node:zlib';
 import type { AsyncStorage } from './async-storage.ts';
 import { auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import { type AppliedContextEditSummary, rewriteRequestPayload } from './context-edit.ts';
@@ -219,11 +220,16 @@ type DecompressResult =
 const MAX_CODEX_TURN_METADATA_BYTES = 16 * 1024;
 const CODEX_SESSION_ID_RE = /^[^\s\r\n]{1,128}$/u;
 
-export function decompressRequestBody(
+const zstdDecompressAsync = promisify(zstdDecompress);
+const gunzipAsync = promisify(gunzip);
+const inflateAsync = promisify(inflate);
+const brotliDecompressAsync = promisify(brotliDecompress);
+
+export async function decompressRequestBody(
   body: Buffer,
   contentEncodingHeader: string | string[] | undefined,
   maxBytes: number,
-): DecompressResult {
+): Promise<DecompressResult> {
   const rawHeader = Array.isArray(contentEncodingHeader)
     ? contentEncodingHeader.join(',')
     : (contentEncodingHeader ?? '');
@@ -242,13 +248,13 @@ export function decompressRequestBody(
     const enc = encodings[i];
     try {
       if (enc === 'zstd') {
-        current = zstdDecompressSync(current, { maxOutputLength: maxBytes });
+        current = await zstdDecompressAsync(current, { maxOutputLength: maxBytes });
       } else if (enc === 'gzip' || enc === 'x-gzip') {
-        current = gunzipSync(current, { maxOutputLength: maxBytes });
+        current = await gunzipAsync(current, { maxOutputLength: maxBytes });
       } else if (enc === 'deflate') {
-        current = inflateSync(current, { maxOutputLength: maxBytes });
+        current = await inflateAsync(current, { maxOutputLength: maxBytes });
       } else if (enc === 'br') {
-        current = brotliDecompressSync(current, { maxOutputLength: maxBytes });
+        current = await brotliDecompressAsync(current, { maxOutputLength: maxBytes });
       } else {
         return { ok: false, status: 415, error: `Unsupported Content-Encoding: ${enc}` };
       }
@@ -576,7 +582,11 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       );
       if (!body) return;
       const requestBytes = body.length;
-      const decompressed = decompressRequestBody(body, req.headers['content-encoding'], LIMIT);
+      const decompressed = await decompressRequestBody(
+        body,
+        req.headers['content-encoding'],
+        LIMIT,
+      );
       if (!decompressed.ok) {
         json(res, decompressed.status, { error: decompressed.error });
         return;

@@ -46,6 +46,24 @@ test('image bytes are counted separately from text and URLs stay unknown', () =>
   assert.equal(result.imageUnits['messages[0].content[1]'], 2);
   assert.deepEqual(result.unknownImages, ['messages[0].content[2]']);
   assert.equal(result.estimated, 3);
+
+  // MIME-wrapped base64 containing CRLF line breaks still decodes cleanly.
+  const wrappedPng = `${png.slice(0, 32)}\r\n${png.slice(32, 64)}\r\n${png.slice(64)}`;
+  const wrapped = requestTokens(
+    {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${wrappedPng}` } },
+          ],
+        },
+      ],
+    },
+    null,
+  );
+  assert.equal(wrapped.imageUnits['messages[0].content[0]'], 2);
+  assert.deepEqual(wrapped.unknownImages, []);
 });
 
 test('backfilled thinking is estimated separately, per message index', () => {

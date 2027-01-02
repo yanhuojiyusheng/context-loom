@@ -65,10 +65,10 @@ test('buildTaggedProxyUrl preserves /backend-api/codex suffix for Codex ChatGPT 
   }
 });
 
-test('decompressRequestBody supports zstd, gzip, deflate, br and rejects oversized or invalid bodies', () => {
+test('decompressRequestBody supports zstd, gzip, deflate, br and rejects oversized or invalid bodies', async () => {
   const raw = Buffer.from(JSON.stringify({ model: 'gpt-5.3-codex', input: 'hello' }), 'utf8');
 
-  const identity = decompressRequestBody(raw, undefined, 1024);
+  const identity = await decompressRequestBody(raw, undefined, 1024);
   assert.equal(identity.ok, true);
   if (identity.ok) {
     assert.equal(identity.compressed, false);
@@ -81,7 +81,7 @@ test('decompressRequestBody supports zstd, gzip, deflate, br and rejects oversiz
     ['deflate', deflateSync(raw)],
     ['br', brotliCompressSync(raw)],
   ] as const) {
-    const result = decompressRequestBody(compressed, encoding, 1024);
+    const result = await decompressRequestBody(compressed, encoding, 1024);
     assert.equal(result.ok, true, `expected ${encoding} decompression to succeed`);
     if (result.ok) {
       assert.equal(result.compressed, true);
@@ -89,21 +89,21 @@ test('decompressRequestBody supports zstd, gzip, deflate, br and rejects oversiz
     }
   }
 
-  const tooBig = decompressRequestBody(zstdCompressSync(Buffer.alloc(4096, 65)), 'zstd', 128);
+  const tooBig = await decompressRequestBody(zstdCompressSync(Buffer.alloc(4096, 65)), 'zstd', 128);
   assert.deepEqual(tooBig, {
     ok: false,
     status: 413,
     error: 'Decompressed request exceeds 32 MiB',
   });
 
-  const unsupported = decompressRequestBody(raw, 'lz4', 1024);
+  const unsupported = await decompressRequestBody(raw, 'lz4', 1024);
   assert.deepEqual(unsupported, {
     ok: false,
     status: 415,
     error: 'Unsupported Content-Encoding: lz4',
   });
 
-  const corrupt = decompressRequestBody(Buffer.from('not-zstd-bytes'), 'zstd', 1024);
+  const corrupt = await decompressRequestBody(Buffer.from('not-zstd-bytes'), 'zstd', 1024);
   assert.equal(corrupt.ok, false);
   if (!corrupt.ok) {
     assert.equal(corrupt.status, 400);
