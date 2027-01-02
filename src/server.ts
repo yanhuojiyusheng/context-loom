@@ -912,6 +912,8 @@ export function createLoomServer({
             'agent-session-sync-v1',
             'hermes-ingest-v1',
             'hermes-auth-v1',
+            'openclaw-ingest-v1',
+            'antigravity-hook-v1',
             'context-edit-v1',
           ],
           pid: process.pid,

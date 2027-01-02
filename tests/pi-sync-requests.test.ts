@@ -325,7 +325,7 @@ test('captured proxy activity restores a hidden session', async () => {
     });
     await appendFile(
       path,
-      [
+      `${[
         {
           type: 'message',
           id: 'u3',
@@ -347,7 +347,7 @@ test('captured proxy activity restores a hidden session', async () => {
         },
       ]
         .map((value) => JSON.stringify(value))
-        .join('\n') + '\n',
+        .join('\n')}\n`,
     );
     await sync.scan();
     assert.equal((await storage.getPiSyncState())?.failed, 0);

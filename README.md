@@ -106,7 +106,7 @@ Use **Settings → Agent Integrations** to manage Pi, DSH profiles, Hermes Agent
 <details>
 <summary>Uninstall and data retention</summary>
 
-For Pi, run `pi remove npm:context-loom` and then `/reload`. For DSH, run `dsh plugin --profile web remove context-loom` and restart the profile. For Hermes, run `hermes plugins remove context-loom`. For OpenCode, run `opencode plugin remove context-loom`. For Codex CLI, click **Disconnect** in **Settings → Agent Integrations** (restores `~/.codex/config.toml` and `~/.codex/hooks.json`). For OpenClaw, run `openclaw plugins uninstall context-loom` or click **Disconnect** in **Settings → Agent Integrations**. All leave your records in `~/.context-loom/`.
+For Pi, run `pi remove npm:context-loom` and then `/reload`. For DSH, run `dsh plugin --profile web remove context-loom` and restart the profile. For Hermes, run `hermes plugins remove context-loom`. For OpenCode, run `opencode plugin remove context-loom`. For Codex CLI, click **Disconnect** in **Settings → Agent Integrations** (restores `~/.codex/config.toml` and `~/.codex/hooks.json`). For OpenClaw, run `openclaw plugins uninstall context-loom` or click **Disconnect** in **Settings → Agent Integrations**. For Antigravity, run `agy plugin uninstall context-loom` or click **Disconnect** in **Settings → Agent Integrations**. All leave your records in `~/.context-loom/`.
 
 </details>
 
@@ -136,9 +136,9 @@ You can also remove paired tool calls and results, strip earlier reasoning block
 
 ## How It Works
 
-The Pi extension, DSH plugin, OpenCode V2 plugin, and Codex CLI routing (`config.toml` or `loom wrap codex`) send model requests through a local HTTP proxy that preserves streaming responses (including `zstd`/`gzip` request bodies), while the Hermes `hermes_sdk` plugin and native OpenClaw plugin (`before_model_request` + `llm_input`/`llm_output`) capture turns and apply non-destructive context edits over loopback HTTP. The dashboard reads records from a local SQLite database and can also import Pi, DSH, Hermes, OpenCode, Codex, and OpenClaw history in read-only mode.
+The Pi extension, DSH plugin, OpenCode V2 plugin, and Codex CLI routing (`config.toml` or `loom wrap codex`) send model requests through a local HTTP proxy that preserves streaming responses (including `zstd`/`gzip` request bodies), while the Hermes `hermes_sdk` plugin and native OpenClaw plugin (`before_model_request` + `llm_input`/`llm_output`) capture turns and apply non-destructive context edits over loopback HTTP, and the Antigravity lifecycle-hook plugin notifies Loom over loopback HTTP to sync `transcript_full.jsonl` read-only. The dashboard reads records from a local SQLite database and can also import Pi, DSH, Hermes, OpenCode, Codex, OpenClaw, and Antigravity history in read-only mode.
 
-If Loom is unavailable, Pi, DSH, Hermes, OpenCode, and OpenClaw keep talking directly to their configured providers without interruption, while Codex CLI auto-starts Loom via its managed `SessionStart` hook (or runs directly with `loom wrap --no-start codex`). Proxy/middleware edits do not apply while Loom is offline. Pi also queues offline records locally and imports them when Loom recovers.
+If Loom is unavailable, Pi, DSH, Hermes, OpenCode, OpenClaw, and Antigravity keep working without interruption (Antigravity hooks are strictly fail-open and never touch official model requests), while Codex CLI auto-starts Loom via its managed `SessionStart` hook (or runs directly with `loom wrap --no-start codex`). Proxy/middleware edits do not apply while Loom is offline. Pi also queues offline records locally and imports them when Loom recovers.
 
 ### Protocol support
 
@@ -155,7 +155,7 @@ For other HTTP clients, generate a proxy base URL under **Settings → Local Pro
 
 - **Network.** The proxy listens only on `127.0.0.1`. Model requests still go to your configured provider.
 - **Local records.** Authentication headers are forwarded without being saved. Request and response bodies are stored locally and may include code, file contents, or pasted secrets. Protect your data directory (default `~/.context-loom/`) and backups.
-- **Deletion and recovery.** History sync is read-only by default. When deleting a session, you can explicitly archive a Pi session file or DSH session directory into Trash (restorable for seven days), or schedule a Hermes, OpenCode, Codex, or OpenClaw session for native deletion via `hermes sessions delete` / `opencode session delete` / `codex delete --force` / `openclaw sessions delete` when permanently purged from Trash.
+- **Deletion and recovery.** History sync is read-only by default. When deleting a session, you can explicitly archive a Pi session file or DSH session directory into Trash (restorable for seven days), or schedule a Hermes, OpenCode, Codex, OpenClaw, or Antigravity session for native deletion via `hermes sessions delete` / `opencode session delete` / `codex delete --force` / `openclaw sessions delete` / `agy conversations clean` when permanently purged from Trash.
 
 ## Platform Support
 

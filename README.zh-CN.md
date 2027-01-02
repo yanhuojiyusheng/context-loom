@@ -106,7 +106,7 @@ agy plugin install https://github.com/yanhuojiyusheng/context-loom/tree/main/ext
 <details>
 <summary>卸载与数据保留</summary>
 
-Pi 用户运行 `pi remove npm:context-loom` 后执行 `/reload`。DSH 用户运行 `dsh plugin --profile web remove context-loom` 后重启对应 profile。Hermes 用户运行 `hermes plugins remove context-loom`。OpenCode 用户运行 `opencode plugin remove context-loom`。Codex CLI 用户可在 **设置 → Agent 接入** 中点击 **断开接入**（自动还原 `~/.codex/config.toml` 与 `~/.codex/hooks.json`）。OpenClaw 用户运行 `openclaw plugins uninstall context-loom` 或在 **设置 → Agent 接入** 中点击 **断开接入**。所有方式都会保留 `~/.context-loom/` 下的记录。
+Pi 用户运行 `pi remove npm:context-loom` 后执行 `/reload`。DSH 用户运行 `dsh plugin --profile web remove context-loom` 后重启对应 profile。Hermes 用户运行 `hermes plugins remove context-loom`。OpenCode 用户运行 `opencode plugin remove context-loom`。Codex CLI 用户可在 **设置 → Agent 接入** 中点击 **断开接入**（自动还原 `~/.codex/config.toml` 与 `~/.codex/hooks.json`）。OpenClaw 用户运行 `openclaw plugins uninstall context-loom` 或在 **设置 → Agent 接入** 中点击 **断开接入**。Antigravity 用户运行 `agy plugin uninstall context-loom` 或在 **设置 → Agent 接入** 中点击 **断开接入**。所有方式都会保留 `~/.context-loom/` 下的记录。
 
 </details>
 
@@ -136,9 +136,9 @@ Pi 用户运行 `pi remove npm:context-loom` 后执行 `/reload`。DSH 用户运
 
 ## 工作原理
 
-Pi 扩展、DSH 插件、OpenCode V2 插件以及 Codex CLI 路由（`config.toml` 或 `loom wrap codex`）通过本地 HTTP 代理转发模型请求，保留流式响应（含 `zstd`/`gzip` 压缩请求体解压）；Hermes `hermes_sdk` 插件与 OpenClaw 原生插件（`before_model_request` + `llm_input`/`llm_output`）则通过本地回环 HTTP 捕获请求并执行非破坏性上下文编辑。面板从本机 SQLite 数据库读取记录，也能只读同步已有的 Pi、DSH、Hermes、OpenCode、Codex 和 OpenClaw 会话。
+Pi 扩展、DSH 插件、OpenCode V2 插件以及 Codex CLI 路由（`config.toml` 或 `loom wrap codex`）通过本地 HTTP 代理转发模型请求，保留流式响应（含 `zstd`/`gzip` 压缩请求体解压）；Hermes `hermes_sdk` 插件与 OpenClaw 原生插件（`before_model_request` + `llm_input`/`llm_output`）则通过本地回环 HTTP 捕获请求并执行非破坏性上下文编辑；Antigravity 生命周期钩子插件通过本地回环 HTTP 通知 Loom 只读同步 `transcript_full.jsonl`。面板从本机 SQLite 数据库读取记录，也能只读同步已有的 Pi、DSH、Hermes、OpenCode、Codex、OpenClaw 和 Antigravity 会话。
 
-如果本地服务不可用，Pi、DSH、Hermes、OpenCode 和 OpenClaw 都会继续直连上游不中断对话，Codex CLI 可通过受管 `SessionStart` 钩子自动拉起 Loom（或用 `loom wrap --no-start codex` 无代理直连）。离线期间代理/中间件编辑不生效。Pi 还会在本地暂存离线记录，待服务恢复后补录。
+如果本地服务不可用，Pi、DSH、Hermes、OpenCode、OpenClaw 和 Antigravity 都会继续正常工作不中断对话（Antigravity 钩子严格 fail-open 且不触碰官方模型请求），Codex CLI 可通过受管 `SessionStart` 钩子自动拉起 Loom（或用 `loom wrap --no-start codex` 无代理直连）。离线期间代理/中间件编辑不生效。Pi 还会在本地暂存离线记录，待服务恢复后补录。
 
 ### 协议支持
 
@@ -155,7 +155,7 @@ Pi 扩展、DSH 插件、OpenCode V2 插件以及 Codex CLI 路由（`config.tom
 
 - 代理**只监听本机地址** `127.0.0.1`。模型请求仍会发送给你配置的上游服务。
 - 认证请求头仅用于转发，不会落盘。**请求和响应正文会保存在本机**，其中可能包含代码、文件内容或粘贴的密钥。请保护好数据目录（默认 `~/.context-loom/`）及其备份。
-- 历史会话默认**只读同步**。删除会话时，只有显式勾选联动清理，Loom 才会将 Pi 会话文件或 DSH 会话目录归档进回收站（7 天内可恢复），或标记 Hermes / OpenCode / Codex / OpenClaw 会话在彻底清空回收站时通过 `hermes sessions delete` / `opencode session delete` / `codex delete --force` / `openclaw sessions delete` 同步删除。
+- 历史会话默认**只读同步**。删除会话时，只有显式勾选联动清理，Loom 才会将 Pi 会话文件或 DSH 会话目录归档进回收站（7 天内可恢复），或标记 Hermes / OpenCode / Codex / OpenClaw / Antigravity 会话在彻底清空回收站时通过 `hermes sessions delete` / `opencode session delete` / `codex delete --force` / `openclaw sessions delete` / `agy conversations clean` 同步删除。
 
 ## 平台支持
 
