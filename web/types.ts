@@ -713,11 +713,7 @@ export interface HomeSelectionEntry {
   sourceId: string | null;
   hasPiHistory: boolean;
   hasDshHistory?: boolean;
-  hasHermesHistory?: boolean;
-  hasOpenCodeHistory?: boolean;
-  hasCodexHistory?: boolean;
-  hasOpenClawHistory?: boolean;
-  hasAntigravityHistory?: boolean;
+  localAgentHistory?: Partial<Record<KnownAgentId, boolean>>;
 }
 
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';

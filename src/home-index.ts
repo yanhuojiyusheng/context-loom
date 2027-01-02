@@ -37,21 +37,90 @@ export {
   type SessionEnvironmentKind,
 } from './session-env.ts';
 
-const HOME_AGENT_ORDER: readonly HomeSessionAgentKind[] = [
-  'pi',
-  'dsh',
-  'hermes',
-  'claude-code',
-  'codex',
-  'opencode',
-  'openclaw',
-  'antigravity',
-  'gemini-cli',
-  'proxy',
-];
+const HOME_AGENT_ORDER: readonly HomeSessionAgentKind[] = [...KNOWN_AGENT_IDS, 'proxy'];
 const HOME_AGENT_ORDER_INDEX = new Map<HomeSessionAgentKind, number>(
   HOME_AGENT_ORDER.map((agent, index) => [agent, index]),
 );
+
+const CLI_TRASH_AGENT_IDS = ['hermes', 'opencode', 'codex', 'openclaw', 'antigravity'] as const;
+type CliTrashAgentId = (typeof CLI_TRASH_AGENT_IDS)[number];
+type AgentHistoryTotalId = 'pi' | 'dsh' | CliTrashAgentId;
+
+function createAgentTotals(): Record<AgentHistoryTotalId, number> {
+  return {
+    pi: 0,
+    dsh: 0,
+    hermes: 0,
+    opencode: 0,
+    codex: 0,
+    openclaw: 0,
+    antigravity: 0,
+  };
+}
+
+function accumulateActiveAgentTotals(
+  totals: Record<AgentHistoryTotalId, number>,
+  row: HomeSessionRow,
+): void {
+  if (row.source?.status === 'available') totals.pi++;
+  if (row.dshSource?.status === 'available' && row.dshSource?.backend === 'jsonl') totals.dsh++;
+  if (row.agentSource?.status === 'available') {
+    const agent = row.agentSource.agent;
+    if ((CLI_TRASH_AGENT_IDS as readonly string[]).includes(agent)) {
+      totals[agent as CliTrashAgentId]++;
+    }
+  }
+}
+
+function accumulateTrashAgentTotals(
+  totals: Record<AgentHistoryTotalId, number>,
+  row: HomeSessionRow,
+): void {
+  if (row.trashKind === 'pi') totals.pi++;
+  if (row.trashKind === 'dsh') totals.dsh++;
+  if (row.trashKind === 'agent') {
+    for (const agent of CLI_TRASH_AGENT_IDS) {
+      if (row.agentSource?.agent === agent || row.client === agent) {
+        totals[agent]++;
+      }
+    }
+  }
+}
+
+function selectableAgentTotalFields(totals: Record<AgentHistoryTotalId, number>) {
+  return {
+    selectablePiTotal: totals.pi,
+    selectableDshTotal: totals.dsh,
+    selectableHermesTotal: totals.hermes,
+    selectableOpenCodeTotal: totals.opencode,
+    selectableCodexTotal: totals.codex,
+    selectableOpenClawTotal: totals.openclaw,
+    selectableAntigravityTotal: totals.antigravity,
+  };
+}
+
+function olderDuplicateAgentTotalFields(totals: Record<AgentHistoryTotalId, number>) {
+  return {
+    olderDuplicatePiTotal: totals.pi,
+    olderDuplicateDshTotal: totals.dsh,
+    olderDuplicateHermesTotal: totals.hermes,
+    olderDuplicateOpenCodeTotal: totals.opencode,
+    olderDuplicateCodexTotal: totals.codex,
+    olderDuplicateOpenClawTotal: totals.openclaw,
+    olderDuplicateAntigravityTotal: totals.antigravity,
+  };
+}
+
+const SQL_AGENT_COUNT_SELECT_CLAUSES = [
+  ...CLI_TRASH_AGENT_IDS.map(
+    (agent) =>
+      `COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = '${agent}' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_${agent}_total`,
+  ),
+  ...CLI_TRASH_AGENT_IDS.map(
+    (agent) =>
+      `COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = '${agent}' OR json_extract(summary, '$.client') = '${agent}') THEN 1 ELSE 0 END), 0) AS trash_${agent}_total`,
+  ),
+].join(',\n              ');
 export type HomeSessionQuickFilter =
   | ''
   | 'duplicates'
@@ -1206,127 +1275,17 @@ export class HomeIndex {
             return a.groupKey.localeCompare(b.groupKey);
           });
         const duplicateSessionTotal = allGroups.reduce((sum, g) => sum + g.count, 0);
-        const selectablePiTotal = allGroups.reduce(
-          (sum, g) => sum + g.rows.filter((r) => r.source?.status === 'available').length,
-          0,
-        );
-        const selectableDshTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows.filter(
-              (r) => r.dshSource?.status === 'available' && r.dshSource?.backend === 'jsonl',
-            ).length,
-          0,
-        );
-        const selectableHermesTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows.filter(
-              (r) => r.agentSource?.agent === 'hermes' && r.agentSource?.status === 'available',
-            ).length,
-          0,
-        );
-        const selectableOpenCodeTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows.filter(
-              (r) => r.agentSource?.agent === 'opencode' && r.agentSource?.status === 'available',
-            ).length,
-          0,
-        );
-        const selectableCodexTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows.filter(
-              (r) => r.agentSource?.agent === 'codex' && r.agentSource?.status === 'available',
-            ).length,
-          0,
-        );
-        const selectableOpenClawTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows.filter(
-              (r) => r.agentSource?.agent === 'openclaw' && r.agentSource?.status === 'available',
-            ).length,
-          0,
-        );
-        const selectableAntigravityTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows.filter(
-              (r) =>
-                r.agentSource?.agent === 'antigravity' && r.agentSource?.status === 'available',
-            ).length,
-          0,
-        );
-        const selectableLoomTotal = Math.max(0, duplicateSessionTotal - selectablePiTotal);
+        const selectableTotals = createAgentTotals();
+        const olderDuplicateTotals = createAgentTotals();
+        for (const group of allGroups) {
+          for (const [i, row] of group.rows.entries()) {
+            accumulateActiveAgentTotals(selectableTotals, row);
+            if (i >= 1) accumulateActiveAgentTotals(olderDuplicateTotals, row);
+          }
+        }
+        const selectableLoomTotal = Math.max(0, duplicateSessionTotal - selectableTotals.pi);
         const olderDuplicateTotal = Math.max(0, duplicateSessionTotal - allGroups.length);
-        const olderDuplicatePiTotal = allGroups.reduce(
-          (sum, g) => sum + g.rows.slice(1).filter((r) => r.source?.status === 'available').length,
-          0,
-        );
-        const olderDuplicateDshTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows
-              .slice(1)
-              .filter(
-                (r) => r.dshSource?.status === 'available' && r.dshSource?.backend === 'jsonl',
-              ).length,
-          0,
-        );
-        const olderDuplicateHermesTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows
-              .slice(1)
-              .filter(
-                (r) => r.agentSource?.agent === 'hermes' && r.agentSource?.status === 'available',
-              ).length,
-          0,
-        );
-        const olderDuplicateOpenCodeTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows
-              .slice(1)
-              .filter(
-                (r) => r.agentSource?.agent === 'opencode' && r.agentSource?.status === 'available',
-              ).length,
-          0,
-        );
-        const olderDuplicateCodexTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows
-              .slice(1)
-              .filter(
-                (r) => r.agentSource?.agent === 'codex' && r.agentSource?.status === 'available',
-              ).length,
-          0,
-        );
-        const olderDuplicateOpenClawTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows
-              .slice(1)
-              .filter(
-                (r) => r.agentSource?.agent === 'openclaw' && r.agentSource?.status === 'available',
-              ).length,
-          0,
-        );
-        const olderDuplicateAntigravityTotal = allGroups.reduce(
-          (sum, g) =>
-            sum +
-            g.rows
-              .slice(1)
-              .filter(
-                (r) =>
-                  r.agentSource?.agent === 'antigravity' && r.agentSource?.status === 'available',
-              ).length,
-          0,
-        );
-        const olderDuplicateLoomTotal = Math.max(0, olderDuplicateTotal - olderDuplicatePiTotal);
+        const olderDuplicateLoomTotal = Math.max(0, olderDuplicateTotal - olderDuplicateTotals.pi);
         const olderDuplicatePiOnlyGroups = allGroups.filter(
           (g) =>
             g.rows.length >= 2 && g.rows.slice(1).every((r) => r.source?.status === 'available'),
@@ -1365,24 +1324,12 @@ export class HomeIndex {
           activePiTotal: globalActivePiTotal,
           trashPiTotal: globalTrashPiTotal,
           selectableTotal: duplicateSessionTotal,
-          selectablePiTotal,
-          selectableDshTotal,
-          selectableHermesTotal,
-          selectableOpenCodeTotal,
-          selectableCodexTotal,
-          selectableOpenClawTotal,
-          selectableAntigravityTotal,
+          ...selectableAgentTotalFields(selectableTotals),
           selectableLoomTotal,
           duplicateGroupTotal: allGroups.length,
           duplicateSessionTotal,
           olderDuplicateTotal,
-          olderDuplicatePiTotal,
-          olderDuplicateDshTotal,
-          olderDuplicateHermesTotal,
-          olderDuplicateOpenCodeTotal,
-          olderDuplicateCodexTotal,
-          olderDuplicateOpenClawTotal,
-          olderDuplicateAntigravityTotal,
+          ...olderDuplicateAgentTotalFields(olderDuplicateTotals),
           olderDuplicateLoomTotal,
           olderDuplicatePiOnlyGroupTotal,
           olderDuplicatePiOnlyNewestPiTotal,
@@ -1431,42 +1378,14 @@ export class HomeIndex {
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 THEN 1 ELSE 0 END), 0) AS active_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.source.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_pi_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.dshSource.status') = 'available' AND json_extract(summary, '$.dshSource.backend') = 'jsonl' THEN 1 ELSE 0 END), 0) AS active_dsh_total,
-              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'hermes' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_hermes_total,
-              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'opencode' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_opencode_total,
-              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'codex' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_codex_total,
-              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'openclaw' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_openclaw_total,
-              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'antigravity' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_antigravity_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'dsh' THEN 1 ELSE 0 END), 0) AS trash_dsh_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'hermes' OR json_extract(summary, '$.client') = 'hermes') THEN 1 ELSE 0 END), 0) AS trash_hermes_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'opencode' OR json_extract(summary, '$.client') = 'opencode') THEN 1 ELSE 0 END), 0) AS trash_opencode_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'codex' OR json_extract(summary, '$.client') = 'codex') THEN 1 ELSE 0 END), 0) AS trash_codex_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'openclaw' OR json_extract(summary, '$.client') = 'openclaw') THEN 1 ELSE 0 END), 0) AS trash_openclaw_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'antigravity' OR json_extract(summary, '$.client') = 'antigravity') THEN 1 ELSE 0 END), 0) AS trash_antigravity_total
+              ${SQL_AGENT_COUNT_SELECT_CLAUSES}
             FROM home_session_rows
             WHERE 1=1${cwdClause}`,
           )
-          .get(...cwdParams) as
-          | {
-              active_total?: number;
-              active_pi_total?: number;
-              active_dsh_total?: number;
-              active_hermes_total?: number;
-              active_opencode_total?: number;
-              active_codex_total?: number;
-              active_openclaw_total?: number;
-              active_antigravity_total?: number;
-              trash_total?: number;
-              trash_pi_total?: number;
-              trash_dsh_total?: number;
-              trash_hermes_total?: number;
-              trash_opencode_total?: number;
-              trash_codex_total?: number;
-              trash_openclaw_total?: number;
-              trash_antigravity_total?: number;
-            }
-          | undefined;
+          .get(...cwdParams) as Record<string, unknown> | undefined;
         const workspaces = this.db
           .prepare(
             `SELECT cwd, COUNT(*) AS n, MAX(updated) AS latest
@@ -1484,31 +1403,16 @@ export class HomeIndex {
             }),
           );
         const activeTotal = Number(counts?.active_total ?? 0);
-        const activePiTotal = Number(counts?.active_pi_total ?? 0);
-        const activeDshTotal = Number(counts?.active_dsh_total ?? 0);
-        const activeHermesTotal = Number(counts?.active_hermes_total ?? 0);
-        const activeOpenCodeTotal = Number(counts?.active_opencode_total ?? 0);
-        const activeCodexTotal = Number(counts?.active_codex_total ?? 0);
-        const activeOpenClawTotal = Number(counts?.active_openclaw_total ?? 0);
-        const activeAntigravityTotal = Number(counts?.active_antigravity_total ?? 0);
         const trashTotal = Number(counts?.trash_total ?? 0);
-        const trashPiTotal = Number(counts?.trash_pi_total ?? 0);
-        const trashDshTotal = Number(counts?.trash_dsh_total ?? 0);
-        const trashHermesTotal = Number(counts?.trash_hermes_total ?? 0);
-        const trashOpenCodeTotal = Number(counts?.trash_opencode_total ?? 0);
-        const trashCodexTotal = Number(counts?.trash_codex_total ?? 0);
-        const trashOpenClawTotal = Number(counts?.trash_openclaw_total ?? 0);
-        const trashAntigravityTotal = Number(counts?.trash_antigravity_total ?? 0);
+        const prefix = view === 'trash' ? 'trash' : 'active';
+        const selectableTotals = createAgentTotals();
+        selectableTotals.pi = Number(counts?.[`${prefix}_pi_total`] ?? 0);
+        selectableTotals.dsh = Number(counts?.[`${prefix}_dsh_total`] ?? 0);
+        for (const agent of CLI_TRASH_AGENT_IDS) {
+          selectableTotals[agent] = Number(counts?.[`${prefix}_${agent}_total`] ?? 0);
+        }
         const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
-        const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
-        const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
-        const selectableHermesTotal = view === 'trash' ? trashHermesTotal : activeHermesTotal;
-        const selectableOpenCodeTotal = view === 'trash' ? trashOpenCodeTotal : activeOpenCodeTotal;
-        const selectableCodexTotal = view === 'trash' ? trashCodexTotal : activeCodexTotal;
-        const selectableOpenClawTotal = view === 'trash' ? trashOpenClawTotal : activeOpenClawTotal;
-        const selectableAntigravityTotal =
-          view === 'trash' ? trashAntigravityTotal : activeAntigravityTotal;
-        const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
+        const selectableLoomTotal = Math.max(0, selectableTotal - selectableTotals.pi);
         return {
           total: view === 'trash' ? trashTotal : activeTotal,
           activeTotal,
@@ -1516,13 +1420,7 @@ export class HomeIndex {
           activePiTotal: globalActivePiTotal,
           trashPiTotal: globalTrashPiTotal,
           selectableTotal,
-          selectablePiTotal,
-          selectableDshTotal,
-          selectableHermesTotal,
-          selectableOpenCodeTotal,
-          selectableCodexTotal,
-          selectableOpenClawTotal,
-          selectableAntigravityTotal,
+          ...selectableAgentTotalFields(selectableTotals),
           selectableLoomTotal,
           workspaces,
           availableAgents,
@@ -1545,21 +1443,9 @@ export class HomeIndex {
       }
       const offset = page * limit;
       let activeTotal = 0;
-      let activePiTotal = 0;
-      let activeDshTotal = 0;
-      let activeHermesTotal = 0;
-      let activeOpenCodeTotal = 0;
-      let activeCodexTotal = 0;
-      let activeOpenClawTotal = 0;
-      let activeAntigravityTotal = 0;
+      const activeTotals = createAgentTotals();
       let trashTotal = 0;
-      let trashPiTotal = 0;
-      let trashDshTotal = 0;
-      let trashHermesTotal = 0;
-      let trashOpenCodeTotal = 0;
-      let trashCodexTotal = 0;
-      let trashOpenClawTotal = 0;
-      let trashAntigravityTotal = 0;
+      const trashTotals = createAgentTotals();
       let viewCount = 0;
       const matched: HomeSessionRow[] = [];
       const workspaceBuckets = new Map<string | null, { count: number; updated: string | null }>();
@@ -1606,57 +1492,10 @@ export class HomeIndex {
         if (!matchesWorkspace(rowCwd)) continue;
         if (isTrashed) {
           trashTotal++;
-          if (parsed.trashKind === 'pi') trashPiTotal++;
-          if (parsed.trashKind === 'dsh') trashDshTotal++;
-          if (
-            parsed.trashKind === 'agent' &&
-            (parsed.agentSource?.agent === 'hermes' || parsed.client === 'hermes')
-          )
-            trashHermesTotal++;
-          if (
-            parsed.trashKind === 'agent' &&
-            (parsed.agentSource?.agent === 'opencode' || parsed.client === 'opencode')
-          )
-            trashOpenCodeTotal++;
-          if (
-            parsed.trashKind === 'agent' &&
-            (parsed.agentSource?.agent === 'codex' || parsed.client === 'codex')
-          )
-            trashCodexTotal++;
-          if (
-            parsed.trashKind === 'agent' &&
-            (parsed.agentSource?.agent === 'openclaw' || parsed.client === 'openclaw')
-          )
-            trashOpenClawTotal++;
-          if (
-            parsed.trashKind === 'agent' &&
-            (parsed.agentSource?.agent === 'antigravity' || parsed.client === 'antigravity')
-          )
-            trashAntigravityTotal++;
+          accumulateTrashAgentTotals(trashTotals, parsed);
         } else {
           activeTotal++;
-          if (parsed.source?.status === 'available') activePiTotal++;
-          if (parsed.dshSource?.status === 'available' && parsed.dshSource?.backend === 'jsonl')
-            activeDshTotal++;
-          if (parsed.agentSource?.agent === 'hermes' && parsed.agentSource?.status === 'available')
-            activeHermesTotal++;
-          if (
-            parsed.agentSource?.agent === 'opencode' &&
-            parsed.agentSource?.status === 'available'
-          )
-            activeOpenCodeTotal++;
-          if (parsed.agentSource?.agent === 'codex' && parsed.agentSource?.status === 'available')
-            activeCodexTotal++;
-          if (
-            parsed.agentSource?.agent === 'openclaw' &&
-            parsed.agentSource?.status === 'available'
-          )
-            activeOpenClawTotal++;
-          if (
-            parsed.agentSource?.agent === 'antigravity' &&
-            parsed.agentSource?.status === 'available'
-          )
-            activeAntigravityTotal++;
+          accumulateActiveAgentTotals(activeTotals, parsed);
         }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           if (viewCount >= offset && matched.length < limit) {
@@ -1682,15 +1521,8 @@ export class HomeIndex {
           return (a.cwd ?? '').localeCompare(b.cwd ?? '');
         });
       const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
-      const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
-      const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
-      const selectableHermesTotal = view === 'trash' ? trashHermesTotal : activeHermesTotal;
-      const selectableOpenCodeTotal = view === 'trash' ? trashOpenCodeTotal : activeOpenCodeTotal;
-      const selectableCodexTotal = view === 'trash' ? trashCodexTotal : activeCodexTotal;
-      const selectableOpenClawTotal = view === 'trash' ? trashOpenClawTotal : activeOpenClawTotal;
-      const selectableAntigravityTotal =
-        view === 'trash' ? trashAntigravityTotal : activeAntigravityTotal;
-      const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
+      const selectableTotals = view === 'trash' ? trashTotals : activeTotals;
+      const selectableLoomTotal = Math.max(0, selectableTotal - selectableTotals.pi);
       return {
         total: view === 'trash' ? trashTotal : activeTotal,
         activeTotal,
@@ -1698,13 +1530,7 @@ export class HomeIndex {
         activePiTotal: globalActivePiTotal,
         trashPiTotal: globalTrashPiTotal,
         selectableTotal,
-        selectablePiTotal,
-        selectableDshTotal,
-        selectableHermesTotal,
-        selectableOpenCodeTotal,
-        selectableCodexTotal,
-        selectableOpenClawTotal,
-        selectableAntigravityTotal,
+        ...selectableAgentTotalFields(selectableTotals),
         selectableLoomTotal,
         workspaces,
         availableAgents,

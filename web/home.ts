@@ -51,6 +51,7 @@ import type {
   HomeSessionRow,
   HomeView,
   HomeWorkspaceSummary,
+  KnownAgentId,
   PiSource,
   SessionEnvironmentKind,
   SessionSort,
@@ -145,16 +146,164 @@ let homeView: HomeView = 'active';
 let homeRenderedView: HomeView = 'active';
 let sessionQuickFilter: HomeSessionQuickFilter = '';
 let homeRenderedQuickFilter: HomeSessionQuickFilter = '';
+type TrackedHistoryAgentId =
+  | 'pi'
+  | 'dsh'
+  | 'hermes'
+  | 'opencode'
+  | 'codex'
+  | 'openclaw'
+  | 'antigravity';
+type CliPurgeAgentId = 'hermes' | 'opencode' | 'codex' | 'openclaw' | 'antigravity';
+type LocalArchiveAgentId = Exclude<TrackedHistoryAgentId, 'pi'>;
+type AgentTotalMap = Partial<Record<KnownAgentId, number | null>>;
+
+const TRACKED_AGENT_API_SUFFIX: ReadonlyArray<readonly [TrackedHistoryAgentId, string]> = [
+  ['pi', 'Pi'],
+  ['dsh', 'Dsh'],
+  ['hermes', 'Hermes'],
+  ['opencode', 'OpenCode'],
+  ['codex', 'Codex'],
+  ['openclaw', 'OpenClaw'],
+  ['antigravity', 'Antigravity'],
+];
+
+const LOCAL_ARCHIVE_AGENT_IDS: readonly LocalArchiveAgentId[] = [
+  'dsh',
+  'hermes',
+  'opencode',
+  'codex',
+  'openclaw',
+  'antigravity',
+];
+
+const CLI_PURGE_SQLITE_AGENT_SET = new Set<KnownAgentId>([
+  'hermes',
+  'opencode',
+  'codex',
+  'openclaw',
+]);
+
+interface CliPurgeAgentCopy {
+  readonly id: CliPurgeAgentId;
+  readonly displayName: string;
+  readonly cliCommand: string;
+  readonly cliLabel: string;
+  readonly detailSecondZh: string;
+  readonly detailSecondEn: string;
+  readonly optionLabelTargetZh: string;
+  readonly optionLabelTargetEn: string;
+  readonly optionHintZh: string;
+  readonly optionHintEn: string;
+}
+
+const CLI_PURGE_AGENT_SPECS: readonly CliPurgeAgentCopy[] = [
+  {
+    id: 'hermes',
+    displayName: 'Hermes',
+    cliCommand: 'hermes sessions delete',
+    cliLabel: 'Hermes CLI',
+    detailSecondZh:
+      '正在 Hermes 进程中运行的会话会被自动拦截并保留在回收站中，请先结束当前对话轮次。',
+    detailSecondEn:
+      'Sessions with active turns in Hermes are automatically blocked and kept in Trash until the turn finishes.',
+    optionLabelTargetZh: 'Hermes 会话',
+    optionLabelTargetEn: 'Hermes sessions',
+    optionHintZh:
+      '移入回收站时不会修改 state.db；彻底清空回收站或 7 天到期时将调用 hermes sessions delete 删除。',
+    optionHintEn:
+      'Hermes state.db stays untouched while in Trash; permanent purge or 7-day expiry runs hermes sessions delete.',
+  },
+  {
+    id: 'opencode',
+    displayName: 'OpenCode',
+    cliCommand: 'opencode session delete',
+    cliLabel: 'OpenCode CLI',
+    detailSecondZh: '移入回收站时不会修改 opencode.db；若删除失败将保留在回收站中并提示错误原因。',
+    detailSecondEn:
+      'OpenCode opencode.db stays untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
+    optionLabelTargetZh: 'OpenCode 会话',
+    optionLabelTargetEn: 'OpenCode sessions',
+    optionHintZh:
+      '移入回收站时不会修改 opencode.db；彻底清空回收站或 7 天到期时将调用 opencode session delete 删除。',
+    optionHintEn:
+      'OpenCode opencode.db stays untouched while in Trash; permanent purge or 7-day expiry runs opencode session delete.',
+  },
+  {
+    id: 'codex',
+    displayName: 'Codex',
+    cliCommand: 'codex delete --force',
+    cliLabel: 'Codex CLI',
+    detailSecondZh:
+      '移入回收站时不会修改 ~/.codex 文件或 state_5.sqlite；若删除失败将保留在回收站中并提示错误原因。',
+    detailSecondEn:
+      'Codex ~/.codex rollouts and state_5.sqlite stay untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
+    optionLabelTargetZh: 'Codex 会话',
+    optionLabelTargetEn: 'Codex sessions',
+    optionHintZh:
+      '移入回收站时不会修改 ~/.codex；彻底清空回收站或 7 天到期时将调用 codex delete --force 删除。',
+    optionHintEn:
+      'Codex ~/.codex stays untouched while in Trash; permanent purge or 7-day expiry runs codex delete --force.',
+  },
+  {
+    id: 'openclaw',
+    displayName: 'OpenClaw',
+    cliCommand: 'openclaw sessions delete',
+    cliLabel: 'OpenClaw CLI',
+    detailSecondZh:
+      '移入回收站时不会修改 ~/.openclaw 文件；若删除失败将保留在回收站中并提示错误原因。',
+    detailSecondEn:
+      'OpenClaw ~/.openclaw files stay untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
+    optionLabelTargetZh: 'OpenClaw 会话',
+    optionLabelTargetEn: 'OpenClaw sessions',
+    optionHintZh:
+      '移入回收站时不会修改 ~/.openclaw；彻底清空回收站或 7 天到期时将调用 openclaw sessions delete 删除。',
+    optionHintEn:
+      'OpenClaw ~/.openclaw stays untouched while in Trash; permanent purge or 7-day expiry runs openclaw sessions delete.',
+  },
+  {
+    id: 'antigravity',
+    displayName: 'Antigravity',
+    cliCommand: 'agy conversations clean --yes',
+    cliLabel: 'agy CLI',
+    detailSecondZh:
+      '移入回收站时不会修改 ~/.gemini/antigravity-cli 文件；官方 CLI 删除仅支持 Antigravity CLI 会话，若删除失败将保留在回收站中并提示错误原因。',
+    detailSecondEn:
+      'Antigravity ~/.gemini/antigravity-cli files stay untouched while in Trash; official CLI deletion applies to Antigravity CLI sessions and failed purges keep the entry in Trash with the error surfaced.',
+    optionLabelTargetZh: 'Antigravity CLI 会话',
+    optionLabelTargetEn: 'Antigravity CLI sessions',
+    optionHintZh:
+      '移入回收站时不会修改 ~/.gemini/antigravity-cli；彻底清空回收站或 7 天到期时将调用 agy conversations clean --yes 删除。',
+    optionHintEn:
+      'Antigravity ~/.gemini/antigravity-cli stays untouched while in Trash; permanent purge or 7-day expiry runs agy conversations clean --yes.',
+  },
+];
+
+const CLI_PURGE_AGENT_SPEC_MAP = new Map<KnownAgentId, CliPurgeAgentCopy>(
+  CLI_PURGE_AGENT_SPECS.map((spec) => [spec.id, spec]),
+);
+
+function getAgentTotal(totals: AgentTotalMap, agent: KnownAgentId): number | null {
+  const value = totals[agent];
+  return typeof value === 'number' ? value : null;
+}
+
+function extractPageAgentTotals(
+  page: Record<string, unknown>,
+  prefix: 'selectable' | 'olderDuplicate',
+): AgentTotalMap {
+  const totals: AgentTotalMap = {};
+  for (const [agent, suffix] of TRACKED_AGENT_API_SUFFIX) {
+    const raw = page[`${prefix}${suffix}Total`];
+    totals[agent] = typeof raw === 'number' ? raw : null;
+  }
+  return totals;
+}
+
 let homeDuplicateGroups: HomeDuplicateGroup[] = [];
 let homeDuplicateSessionTotal = 0;
 let homeOlderDuplicateTotal = 0;
-let homeOlderDuplicatePiTotal: number | null = null;
-let homeOlderDuplicateDshTotal: number | null = null;
-let homeOlderDuplicateHermesTotal: number | null = null;
-let homeOlderDuplicateOpenCodeTotal: number | null = null;
-let homeOlderDuplicateCodexTotal: number | null = null;
-let homeOlderDuplicateOpenClawTotal: number | null = null;
-let homeOlderDuplicateAntigravityTotal: number | null = null;
+let homeOlderDuplicateAgentTotals: AgentTotalMap = {};
 let homeOlderDuplicateLoomTotal: number | null = null;
 let homeOlderDuplicatePiOnlyGroupTotal = 0;
 let homeOlderDuplicatePiOnlyNewestPiTotal = 0;
@@ -173,13 +322,7 @@ let homeHostEnv: 'wsl' | 'windows' | 'other' = 'other';
 let homeSessionTotal = 0;
 let homeTrashTotal = 0;
 let homeSelectableTotal = 0;
-let homeSelectablePiTotal: number | null = null;
-let homeSelectableDshTotal: number | null = null;
-let homeSelectableHermesTotal: number | null = null;
-let homeSelectableOpenCodeTotal: number | null = null;
-let homeSelectableCodexTotal: number | null = null;
-let homeSelectableOpenClawTotal: number | null = null;
-let homeSelectableAntigravityTotal: number | null = null;
+let homeSelectableAgentTotals: AgentTotalMap = {};
 let homeSelectableLoomTotal: number | null = null;
 let homePiHistoryTotal: number | null = null;
 
@@ -635,9 +778,7 @@ function setHomeView(next: HomeView): void {
     homeDuplicateGroups = [];
     homeDuplicateSessionTotal = 0;
     homeOlderDuplicateTotal = 0;
-    homeOlderDuplicatePiTotal = null;
-    homeOlderDuplicateDshTotal = null;
-    homeOlderDuplicateHermesTotal = null;
+    homeOlderDuplicateAgentTotals = {};
     homeOlderDuplicateLoomTotal = null;
     homeOlderDuplicatePiOnlyGroupTotal = 0;
     homeOlderDuplicatePiOnlyNewestPiTotal = 0;
@@ -1414,75 +1555,49 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const chosen = [...selectedHomeSessions.values()];
   const count = isAllMatching ? allTotal : chosen.length;
   if (!count) return;
+  const activeAgentTotals = isOlderDuplicatesAll
+    ? homeOlderDuplicateAgentTotals
+    : homeSelectableAgentTotals;
+  const activePiTotal = getAgentTotal(activeAgentTotals, 'pi');
   const allBreakdown = isOlderDuplicatesAll
-    ? homeOlderDuplicatePiTotal !== null && homeOlderDuplicateLoomTotal !== null
-      ? { piCount: homeOlderDuplicatePiTotal, loomOnlyCount: homeOlderDuplicateLoomTotal }
+    ? activePiTotal !== null && homeOlderDuplicateLoomTotal !== null
+      ? { piCount: activePiTotal, loomOnlyCount: homeOlderDuplicateLoomTotal }
       : null
-    : isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
-      ? { piCount: homeSelectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
+    : isAllMatching && activePiTotal !== null && homeSelectableLoomTotal !== null
+      ? { piCount: activePiTotal, loomOnlyCount: homeSelectableLoomTotal }
       : null;
   const availablePiCount = isAllMatching
     ? (allBreakdown?.piCount ?? null)
     : chosen.filter((item) => item.hasPiHistory).length;
-  const selectedPureDshCount = isAllMatching
-    ? isOlderDuplicatesAll
-      ? (homeOlderDuplicateDshTotal ?? 0)
-      : (homeSelectableDshTotal ?? 0)
-    : chosen.filter(
+  const selectedLocalAgentCounts: Record<LocalArchiveAgentId, number> = {
+    dsh: 0,
+    hermes: 0,
+    opencode: 0,
+    codex: 0,
+    openclaw: 0,
+    antigravity: 0,
+  };
+  for (const agent of LOCAL_ARCHIVE_AGENT_IDS) {
+    if (isAllMatching) {
+      selectedLocalAgentCounts[agent] = getAgentTotal(activeAgentTotals, agent) ?? 0;
+    } else if (agent === 'dsh') {
+      selectedLocalAgentCounts.dsh = chosen.filter(
         (item) =>
           item.hasDshHistory === true &&
-          !item.hasHermesHistory &&
-          !item.hasOpenCodeHistory &&
-          !item.hasCodexHistory &&
-          !item.hasOpenClawHistory &&
-          !item.hasAntigravityHistory,
+          CLI_PURGE_AGENT_SPECS.every((spec) => !item.localAgentHistory?.[spec.id]),
       ).length;
-  const selectedHermesCount = isAllMatching
-    ? isOlderDuplicatesAll
-      ? (homeOlderDuplicateHermesTotal ?? 0)
-      : (homeSelectableHermesTotal ?? 0)
-    : chosen.filter((item) => item.hasHermesHistory === true).length;
-  const selectedOpenCodeCount = isAllMatching
-    ? isOlderDuplicatesAll
-      ? (homeOlderDuplicateOpenCodeTotal ?? 0)
-      : (homeSelectableOpenCodeTotal ?? 0)
-    : chosen.filter((item) => item.hasOpenCodeHistory === true).length;
-  const selectedCodexCount = isAllMatching
-    ? isOlderDuplicatesAll
-      ? (homeOlderDuplicateCodexTotal ?? 0)
-      : (homeSelectableCodexTotal ?? 0)
-    : chosen.filter((item) => item.hasCodexHistory === true).length;
-  const selectedOpenClawCount = isAllMatching
-    ? isOlderDuplicatesAll
-      ? (homeOlderDuplicateOpenClawTotal ?? 0)
-      : (homeSelectableOpenClawTotal ?? 0)
-    : chosen.filter((item) => item.hasOpenClawHistory === true).length;
-  const selectedAntigravityCount = isAllMatching
-    ? isOlderDuplicatesAll
-      ? (homeOlderDuplicateAntigravityTotal ?? 0)
-      : (homeSelectableAntigravityTotal ?? 0)
-    : chosen.filter((item) => item.hasAntigravityHistory === true).length;
-  const hasAllLocalCounts = isOlderDuplicatesAll
-    ? homeOlderDuplicateDshTotal !== null ||
-      homeOlderDuplicateHermesTotal !== null ||
-      homeOlderDuplicateOpenCodeTotal !== null ||
-      homeOlderDuplicateCodexTotal !== null ||
-      homeOlderDuplicateOpenClawTotal !== null ||
-      homeOlderDuplicateAntigravityTotal !== null
-    : homeSelectableDshTotal !== null ||
-      homeSelectableHermesTotal !== null ||
-      homeSelectableOpenCodeTotal !== null ||
-      homeSelectableCodexTotal !== null ||
-      homeSelectableOpenClawTotal !== null ||
-      homeSelectableAntigravityTotal !== null;
+    } else {
+      selectedLocalAgentCounts[agent] = chosen.filter(
+        (item) => item.localAgentHistory?.[agent] === true,
+      ).length;
+    }
+  }
+  const hasAllLocalCounts = LOCAL_ARCHIVE_AGENT_IDS.some(
+    (agent) => getAgentTotal(activeAgentTotals, agent) !== null,
+  );
   const availableDshCount = isAllMatching
     ? hasAllLocalCounts
-      ? selectedPureDshCount +
-        selectedHermesCount +
-        selectedOpenCodeCount +
-        selectedCodexCount +
-        selectedOpenClawCount +
-        selectedAntigravityCount
+      ? LOCAL_ARCHIVE_AGENT_IDS.reduce((sum, agent) => sum + selectedLocalAgentCounts[agent], 0)
       : null
     : chosen.filter((item) => item.hasDshHistory === true).length;
   const availableLoomCount = isAllMatching
@@ -1765,47 +1880,16 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     const hasArchivableDsh =
       !isTrashPurge && state.includeLoom && availableDshCount !== null && availableDshCount > 0;
     const hasArchivablePi = !isTrashPurge && state.includePi;
-    const isHermesOnlyLocal =
-      selectedHermesCount > 0 &&
-      selectedPureDshCount === 0 &&
-      selectedOpenCodeCount === 0 &&
-      selectedCodexCount === 0 &&
-      selectedOpenClawCount === 0 &&
-      selectedAntigravityCount === 0;
-    const isOpenCodeOnlyLocal =
-      selectedOpenCodeCount > 0 &&
-      selectedPureDshCount === 0 &&
-      selectedHermesCount === 0 &&
-      selectedCodexCount === 0 &&
-      selectedOpenClawCount === 0 &&
-      selectedAntigravityCount === 0;
-    const isCodexOnlyLocal =
-      selectedCodexCount > 0 &&
-      selectedPureDshCount === 0 &&
-      selectedHermesCount === 0 &&
-      selectedOpenCodeCount === 0 &&
-      selectedOpenClawCount === 0 &&
-      selectedAntigravityCount === 0;
-    const isOpenClawOnlyLocal =
-      selectedOpenClawCount > 0 &&
-      selectedPureDshCount === 0 &&
-      selectedHermesCount === 0 &&
-      selectedOpenCodeCount === 0 &&
-      selectedCodexCount === 0 &&
-      selectedAntigravityCount === 0;
-    const isAntigravityOnlyLocal =
-      selectedAntigravityCount > 0 &&
-      selectedPureDshCount === 0 &&
-      selectedHermesCount === 0 &&
-      selectedOpenCodeCount === 0 &&
-      selectedCodexCount === 0 &&
-      selectedOpenClawCount === 0;
-    const isDshOnlyLocal =
-      selectedHermesCount === 0 &&
-      selectedOpenCodeCount === 0 &&
-      selectedCodexCount === 0 &&
-      selectedOpenClawCount === 0 &&
-      selectedAntigravityCount === 0;
+    const activeLocalAgents = LOCAL_ARCHIVE_AGENT_IDS.filter(
+      (agent) => selectedLocalAgentCounts[agent] > 0,
+    );
+    const isDshOnlyLocal = CLI_PURGE_AGENT_SPECS.every(
+      (spec) => selectedLocalAgentCounts[spec.id] === 0,
+    );
+    const soleLocalAgent = activeLocalAgents.length === 1 ? activeLocalAgents[0] : undefined;
+    const soleCliAgentSpec =
+      !isDshOnlyLocal && soleLocalAgent ? CLI_PURGE_AGENT_SPEC_MAP.get(soleLocalAgent) : undefined;
+    const soleCliAgentCount = soleCliAgentSpec ? selectedLocalAgentCounts[soleCliAgentSpec.id] : 0;
     if (hasArchivableDsh && archiveDshFiles) {
       if (isDshOnlyLocal) {
         details.push(
@@ -1820,71 +1904,14 @@ async function deleteSelectedHomeSessions(): Promise<void> {
             'Sessions currently active in a running DSH process are automatically blocked from deletion; close them in DSH first.',
           ),
         );
-      } else if (isHermesOnlyLocal) {
+      } else if (soleCliAgentSpec) {
         details.push(
           t(
-            `${selectedHermesCount} 个 Hermes 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 hermes sessions delete 命令同步删除，期间可在回收站无损恢复。`,
-            `${selectedHermesCount} Hermes ${selectedHermesCount === 1 ? 'session' : 'sessions'} will be deleted via the official hermes sessions delete CLI when permanently purged or after ${trashRetentionDays} days; restore losslessly from Trash until then.`,
+            `${soleCliAgentCount} 个 ${soleCliAgentSpec.displayName} 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 ${soleCliAgentSpec.cliCommand} 命令同步删除，期间可在回收站无损恢复。`,
+            `${soleCliAgentCount} ${soleCliAgentSpec.displayName} ${soleCliAgentCount === 1 ? 'session' : 'sessions'} will be deleted via the official ${soleCliAgentSpec.cliCommand} CLI when permanently purged or after ${trashRetentionDays} days; restore losslessly from Trash until then.`,
           ),
         );
-        details.push(
-          t(
-            '正在 Hermes 进程中运行的会话会被自动拦截并保留在回收站中，请先结束当前对话轮次。',
-            'Sessions with active turns in Hermes are automatically blocked and kept in Trash until the turn finishes.',
-          ),
-        );
-      } else if (isOpenCodeOnlyLocal) {
-        details.push(
-          t(
-            `${selectedOpenCodeCount} 个 OpenCode 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 opencode session delete 命令同步删除，期间可在回收站无损恢复。`,
-            `${selectedOpenCodeCount} OpenCode ${selectedOpenCodeCount === 1 ? 'session' : 'sessions'} will be deleted via the official opencode session delete CLI when permanently purged or after ${trashRetentionDays} days; restore losslessly from Trash until then.`,
-          ),
-        );
-        details.push(
-          t(
-            '移入回收站时不会修改 opencode.db；若删除失败将保留在回收站中并提示错误原因。',
-            'OpenCode opencode.db stays untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
-          ),
-        );
-      } else if (isCodexOnlyLocal) {
-        details.push(
-          t(
-            `${selectedCodexCount} 个 Codex 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 codex delete --force 命令同步删除，期间可在回收站无损恢复。`,
-            `${selectedCodexCount} Codex ${selectedCodexCount === 1 ? 'session' : 'sessions'} will be deleted via the official codex delete --force CLI when permanently purged or after ${trashRetentionDays} days; restore losslessly from Trash until then.`,
-          ),
-        );
-        details.push(
-          t(
-            '移入回收站时不会修改 ~/.codex 文件或 state_5.sqlite；若删除失败将保留在回收站中并提示错误原因。',
-            'Codex ~/.codex rollouts and state_5.sqlite stay untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
-          ),
-        );
-      } else if (isOpenClawOnlyLocal) {
-        details.push(
-          t(
-            `${selectedOpenClawCount} 个 OpenClaw 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 openclaw sessions delete 命令同步删除，期间可在回收站无损恢复。`,
-            `${selectedOpenClawCount} OpenClaw ${selectedOpenClawCount === 1 ? 'session' : 'sessions'} will be deleted via the official openclaw sessions delete CLI when permanently purged or after ${trashRetentionDays} days; restore losslessly from Trash until then.`,
-          ),
-        );
-        details.push(
-          t(
-            '移入回收站时不会修改 ~/.openclaw 文件；若删除失败将保留在回收站中并提示错误原因。',
-            'OpenClaw ~/.openclaw files stay untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
-          ),
-        );
-      } else if (isAntigravityOnlyLocal) {
-        details.push(
-          t(
-            `${selectedAntigravityCount} 个 Antigravity 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 agy conversations clean --yes 命令同步删除，期间可在回收站无损恢复。`,
-            `${selectedAntigravityCount} Antigravity ${selectedAntigravityCount === 1 ? 'session' : 'sessions'} will be deleted via the official agy conversations clean --yes CLI when permanently purged or after ${trashRetentionDays} days; restore losslessly from Trash until then.`,
-          ),
-        );
-        details.push(
-          t(
-            '移入回收站时不会修改 ~/.gemini/antigravity-cli 文件；官方 CLI 删除仅支持 Antigravity CLI 会话，若删除失败将保留在回收站中并提示错误原因。',
-            'Antigravity ~/.gemini/antigravity-cli files stay untouched while in Trash; official CLI deletion applies to Antigravity CLI sessions and failed purges keep the entry in Trash with the error surfaced.',
-          ),
-        );
+        details.push(t(soleCliAgentSpec.detailSecondZh, soleCliAgentSpec.detailSecondEn));
       } else {
         details.push(
           t(
@@ -1952,69 +1979,26 @@ async function deleteSelectedHomeSessions(): Promise<void> {
                       '同时移走 DSH 本地会话目录（转存至 Loom 回收站，7 天内可原位恢复）',
                       'Also move local DSH session directories into Loom Trash (restorable in place for 7 days)',
                     )
-                  : isHermesOnlyLocal
+                  : soleCliAgentSpec
                     ? t(
-                        '同时在彻底清空回收站时同步删除 Hermes 会话（7 天内可恢复）',
-                        'Also delete Hermes sessions via Hermes CLI on permanent Trash purge (restorable for 7 days)',
+                        `同时在彻底清空回收站时同步删除 ${soleCliAgentSpec.optionLabelTargetZh}（7 天内可恢复）`,
+                        `Also delete ${soleCliAgentSpec.optionLabelTargetEn} via ${soleCliAgentSpec.cliLabel} on permanent Trash purge (restorable for 7 days)`,
                       )
-                    : isOpenCodeOnlyLocal
-                      ? t(
-                          '同时在彻底清空回收站时同步删除 OpenCode 会话（7 天内可恢复）',
-                          'Also delete OpenCode sessions via OpenCode CLI on permanent Trash purge (restorable for 7 days)',
-                        )
-                      : isCodexOnlyLocal
-                        ? t(
-                            '同时在彻底清空回收站时同步删除 Codex 会话（7 天内可恢复）',
-                            'Also delete Codex sessions via Codex CLI on permanent Trash purge (restorable for 7 days)',
-                          )
-                        : isOpenClawOnlyLocal
-                          ? t(
-                              '同时在彻底清空回收站时同步删除 OpenClaw 会话（7 天内可恢复）',
-                              'Also delete OpenClaw sessions via OpenClaw CLI on permanent Trash purge (restorable for 7 days)',
-                            )
-                          : isAntigravityOnlyLocal
-                            ? t(
-                                '同时在彻底清空回收站时同步删除 Antigravity CLI 会话（7 天内可恢复）',
-                                'Also delete Antigravity CLI sessions via agy CLI on permanent Trash purge (restorable for 7 days)',
-                              )
-                            : t(
-                                '同时清理 DSH / Hermes / OpenCode / Codex / OpenClaw / Antigravity 本地会话（7 天内可在回收站恢复）',
-                                'Also delete local DSH / Hermes / OpenCode / Codex / OpenClaw / Antigravity sessions (restorable from Trash for 7 days)',
-                              ),
+                    : t(
+                        '同时清理 DSH / Hermes / OpenCode / Codex / OpenClaw / Antigravity 本地会话（7 天内可在回收站恢复）',
+                        'Also delete local DSH / Hermes / OpenCode / Codex / OpenClaw / Antigravity sessions (restorable from Trash for 7 days)',
+                      ),
                 hint: isDshOnlyLocal
                   ? t(
                       '正在 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
                       'Sessions currently active in a running DSH process will be blocked automatically.',
                     )
-                  : isHermesOnlyLocal
-                    ? t(
-                        '移入回收站时不会修改 state.db；彻底清空回收站或 7 天到期时将调用 hermes sessions delete 删除。',
-                        'Hermes state.db stays untouched while in Trash; permanent purge or 7-day expiry runs hermes sessions delete.',
-                      )
-                    : isOpenCodeOnlyLocal
-                      ? t(
-                          '移入回收站时不会修改 opencode.db；彻底清空回收站或 7 天到期时将调用 opencode session delete 删除。',
-                          'OpenCode opencode.db stays untouched while in Trash; permanent purge or 7-day expiry runs opencode session delete.',
-                        )
-                      : isCodexOnlyLocal
-                        ? t(
-                            '移入回收站时不会修改 ~/.codex；彻底清空回收站或 7 天到期时将调用 codex delete --force 删除。',
-                            'Codex ~/.codex stays untouched while in Trash; permanent purge or 7-day expiry runs codex delete --force.',
-                          )
-                        : isOpenClawOnlyLocal
-                          ? t(
-                              '移入回收站时不会修改 ~/.openclaw；彻底清空回收站或 7 天到期时将调用 openclaw sessions delete 删除。',
-                              'OpenClaw ~/.openclaw stays untouched while in Trash; permanent purge or 7-day expiry runs openclaw sessions delete.',
-                            )
-                          : isAntigravityOnlyLocal
-                            ? t(
-                                '移入回收站时不会修改 ~/.gemini/antigravity-cli；彻底清空回收站或 7 天到期时将调用 agy conversations clean --yes 删除。',
-                                'Antigravity ~/.gemini/antigravity-cli stays untouched while in Trash; permanent purge or 7-day expiry runs agy conversations clean --yes.',
-                              )
-                            : t(
-                                'DSH 目录将托管至回收站；Hermes / OpenCode / Codex / OpenClaw / Antigravity 会话在彻底清空回收站或 7 天到期时调用官方 CLI 删除。',
-                                'DSH directories are archived in Trash; Hermes / OpenCode / Codex / OpenClaw / Antigravity sessions are deleted via their official CLI on permanent purge or 7-day expiry.',
-                              ),
+                  : soleCliAgentSpec
+                    ? t(soleCliAgentSpec.optionHintZh, soleCliAgentSpec.optionHintEn)
+                    : t(
+                        'DSH 目录将托管至回收站；Hermes / OpenCode / Codex / OpenClaw / Antigravity 会话在彻底清空回收站或 7 天到期时调用官方 CLI 删除。',
+                        'DSH directories are archived in Trash; Hermes / OpenCode / Codex / OpenClaw / Antigravity sessions are deleted via their official CLI on permanent purge or 7-day expiry.',
+                      ),
                 checked: archiveDshFiles,
                 onToggle: (checked: boolean) => {
                   archiveDshFiles = checked;
@@ -2151,14 +2135,14 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         groupTotal: homeSessionTotal,
         sessionTotal: homeDuplicateSessionTotal,
         olderTotal: homeOlderDuplicateTotal,
-        olderPiTotal: homeOlderDuplicatePiTotal,
+        olderPiTotal: getAgentTotal(homeOlderDuplicateAgentTotals, 'pi'),
         olderLoomTotal: homeOlderDuplicateLoomTotal,
         olderDuplicatePiOnlyGroupTotal: homeOlderDuplicatePiOnlyGroupTotal,
         olderDuplicatePiOnlyNewestPiTotal: homeOlderDuplicatePiOnlyNewestPiTotal,
         olderDuplicateLoomOnlyGroupTotal: homeOlderDuplicateLoomOnlyGroupTotal,
         olderDuplicateLoomOnlyNewestPiTotal: homeOlderDuplicateLoomOnlyNewestPiTotal,
         selectableTotal: homeSelectableTotal,
-        selectablePiTotal: homeSelectablePiTotal,
+        selectablePiTotal: getAgentTotal(homeSelectableAgentTotals, 'pi'),
         selectableLoomTotal: homeSelectableLoomTotal,
         trashTotal: homeTrashTotal,
         trashFilterKey: allFilterKey(
@@ -2186,7 +2170,10 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       homeSessionTotal = counts.groupTotal;
       homeDuplicateSessionTotal = counts.sessionTotal;
       homeOlderDuplicateTotal = counts.olderTotal;
-      homeOlderDuplicatePiTotal = counts.olderPiTotal;
+      homeOlderDuplicateAgentTotals = {
+        ...homeOlderDuplicateAgentTotals,
+        pi: counts.olderPiTotal,
+      };
       homeOlderDuplicateLoomTotal = counts.olderLoomTotal;
       homeOlderDuplicatePiOnlyGroupTotal = pendingDeleting.pi
         ? 0
@@ -2217,7 +2204,10 @@ async function deleteSelectedHomeSessions(): Promise<void> {
               (beforeCollapse.loomOnlyNewestPi - afterCollapse.loomOnlyNewestPi),
           );
       homeSelectableTotal = counts.selectableTotal;
-      homeSelectablePiTotal = counts.selectablePiTotal;
+      homeSelectableAgentTotals = {
+        ...homeSelectableAgentTotals,
+        pi: counts.selectablePiTotal,
+      };
       homeSelectableLoomTotal = counts.selectableLoomTotal;
       homeTrashTotal = counts.trashTotal;
       renderHomeList();
@@ -2227,7 +2217,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         homeSessionTotal,
         homeTrashTotal,
         homeSelectableTotal,
-        homeSelectablePiTotal,
+        getAgentTotal(homeSelectableAgentTotals, 'pi'),
         homeSelectableLoomTotal,
         renderedQuery,
         renderedWorkspace,
@@ -2241,7 +2231,10 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       homeSessionTotal = effective.total;
       homeTrashTotal = effective.trashTotal;
       homeSelectableTotal = effective.selectableTotal;
-      homeSelectablePiTotal = effective.selectablePiTotal;
+      homeSelectableAgentTotals = {
+        ...homeSelectableAgentTotals,
+        pi: effective.selectablePiTotal,
+      };
       homeSelectableLoomTotal = effective.selectableLoomTotal;
       renderHomeList();
     }
@@ -2488,9 +2481,10 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
   const chosen = [...selectedHomeSessions.values()];
   const count = isAllMatching ? allTotal : chosen.length;
   if (!count) return;
+  const selectablePiTotal = getAgentTotal(homeSelectableAgentTotals, 'pi');
   const allBreakdown =
-    isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
-      ? { piCount: homeSelectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
+    isAllMatching && selectablePiTotal !== null && homeSelectableLoomTotal !== null
+      ? { piCount: selectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
       : null;
   const availablePiCount = isAllMatching
     ? (allBreakdown?.piCount ?? null)
@@ -3032,7 +3026,7 @@ function homePageCapturedCount(): number {
 export function homeVisibleHistoryCount(): number {
   if (homeState.rows !== undefined) {
     if (homePiHistoryTotal !== null) return Math.max(0, homePiHistoryTotal);
-    return Math.max(0, homeSelectablePiTotal ?? 0);
+    return Math.max(0, getAgentTotal(homeSelectableAgentTotals, 'pi') ?? 0);
   }
   return piState.sources.filter((source) => !source.hidden).length;
 }
@@ -3473,48 +3467,31 @@ function renderHomeSummary(): void {
   homeRowElements = new Map();
   homeGroupCheckboxes = new Map();
 
-  const makeSelectionEntry = (data: HomeSessionRow): HomeSelectionEntry => ({
-    key: data.key,
-    sessionId: data.sessionId,
-    sourceId: data.sourceId,
-    hasPiHistory:
-      homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
-    hasDshHistory:
-      homeView === 'trash'
-        ? data.trashKind === 'dsh' || data.trashKind === 'agent'
-        : (data.dshSource?.status === 'available' && data.dshSource?.backend === 'jsonl') ||
-          (data.agentSource?.status === 'available' &&
-            (data.agentSource?.backend !== 'sqlite' ||
-              data.agentSource?.agent === 'hermes' ||
-              data.agentSource?.agent === 'opencode' ||
-              data.agentSource?.agent === 'codex' ||
-              data.agentSource?.agent === 'openclaw')),
-    hasHermesHistory:
-      homeView === 'trash'
-        ? data.trashKind === 'agent' &&
-          (data.agentSource?.agent === 'hermes' || data.client === 'hermes')
-        : data.agentSource?.status === 'available' && data.agentSource?.agent === 'hermes',
-    hasOpenCodeHistory:
-      homeView === 'trash'
-        ? data.trashKind === 'agent' &&
-          (data.agentSource?.agent === 'opencode' || data.client === 'opencode')
-        : data.agentSource?.status === 'available' && data.agentSource?.agent === 'opencode',
-    hasCodexHistory:
-      homeView === 'trash'
-        ? data.trashKind === 'agent' &&
-          (data.agentSource?.agent === 'codex' || data.client === 'codex')
-        : data.agentSource?.status === 'available' && data.agentSource?.agent === 'codex',
-    hasOpenClawHistory:
-      homeView === 'trash'
-        ? data.trashKind === 'agent' &&
-          (data.agentSource?.agent === 'openclaw' || data.client === 'openclaw')
-        : data.agentSource?.status === 'available' && data.agentSource?.agent === 'openclaw',
-    hasAntigravityHistory:
-      homeView === 'trash'
-        ? data.trashKind === 'agent' &&
-          (data.agentSource?.agent === 'antigravity' || data.client === 'antigravity')
-        : data.agentSource?.status === 'available' && data.agentSource?.agent === 'antigravity',
-  });
+  const makeSelectionEntry = (data: HomeSessionRow): HomeSelectionEntry => {
+    const localAgentHistory: Partial<Record<KnownAgentId, boolean>> = {};
+    for (const spec of CLI_PURGE_AGENT_SPECS) {
+      localAgentHistory[spec.id] =
+        homeView === 'trash'
+          ? data.trashKind === 'agent' &&
+            (data.agentSource?.agent === spec.id || data.client === spec.id)
+          : data.agentSource?.status === 'available' && data.agentSource?.agent === spec.id;
+    }
+    return {
+      key: data.key,
+      sessionId: data.sessionId,
+      sourceId: data.sourceId,
+      hasPiHistory:
+        homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
+      hasDshHistory:
+        homeView === 'trash'
+          ? data.trashKind === 'dsh' || data.trashKind === 'agent'
+          : (data.dshSource?.status === 'available' && data.dshSource?.backend === 'jsonl') ||
+            (data.agentSource?.status === 'available' &&
+              (data.agentSource?.backend !== 'sqlite' ||
+                CLI_PURGE_SQLITE_AGENT_SET.has(data.agentSource.agent))),
+      localAgentHistory,
+    };
+  };
 
   const buildSummaryRow = (
     data: HomeSessionRow,
@@ -4564,20 +4541,15 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         : requestView === 'trash'
           ? page.total
           : Math.max(0, page.total - page.rows.filter((row) => row.loomDeleted).length);
-    const rawSelectablePi =
-      typeof page.selectablePiTotal === 'number' ? page.selectablePiTotal : null;
-    const rawSelectableDsh =
-      typeof page.selectableDshTotal === 'number' ? page.selectableDshTotal : null;
-    const rawSelectableHermes =
-      typeof page.selectableHermesTotal === 'number' ? page.selectableHermesTotal : null;
-    const rawSelectableOpenCode =
-      typeof page.selectableOpenCodeTotal === 'number' ? page.selectableOpenCodeTotal : null;
-    const rawSelectableCodex =
-      typeof page.selectableCodexTotal === 'number' ? page.selectableCodexTotal : null;
-    const rawSelectableOpenClaw =
-      typeof page.selectableOpenClawTotal === 'number' ? page.selectableOpenClawTotal : null;
-    const rawSelectableAntigravity =
-      typeof page.selectableAntigravityTotal === 'number' ? page.selectableAntigravityTotal : null;
+    const rawSelectableAgentTotals = extractPageAgentTotals(
+      page as unknown as Record<string, unknown>,
+      'selectable',
+    );
+    const rawOlderDuplicateAgentTotals = extractPageAgentTotals(
+      page as unknown as Record<string, unknown>,
+      'olderDuplicate',
+    );
+    const rawSelectablePi = getAgentTotal(rawSelectableAgentTotals, 'pi');
     const rawPiHistoryTotal =
       typeof page.activePiTotal === 'number' || typeof page.trashPiTotal === 'number'
         ? (typeof page.activePiTotal === 'number' ? page.activePiTotal : 0) +
@@ -4871,13 +4843,21 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
               pageLoomOnlyNewestPiTotal -
                 (duplicateCounts ? collapsePageDelta.loomOnlyNewestPi : 0),
             );
+    const nextOlderDuplicateAgentTotals: AgentTotalMap =
+      requestQuickFilter === 'duplicates'
+        ? { ...rawOlderDuplicateAgentTotals, pi: nextOlderDuplicatePiTotal }
+        : {};
+    const nextSelectableAgentTotals: AgentTotalMap = {
+      ...rawSelectableAgentTotals,
+      pi: effective.selectablePiTotal,
+    };
     const changed =
       JSON.stringify([
         homeState.rows,
         homeDuplicateGroups,
         homeDuplicateSessionTotal,
         homeOlderDuplicateTotal,
-        homeOlderDuplicatePiTotal,
+        homeOlderDuplicateAgentTotals,
         homeOlderDuplicateLoomTotal,
         homeOlderDuplicatePiOnlyGroupTotal,
         homeOlderDuplicatePiOnlyNewestPiTotal,
@@ -4886,7 +4866,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         homeSessionTotal,
         homeTrashTotal,
         homeSelectableTotal,
-        homeSelectablePiTotal,
+        homeSelectableAgentTotals,
         homeSelectableLoomTotal,
         homePiHistoryTotal,
         homeWorkspaces,
@@ -4911,7 +4891,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         nextGroups,
         nextDuplicateSessionTotal,
         nextOlderDuplicateTotal,
-        nextOlderDuplicatePiTotal,
+        nextOlderDuplicateAgentTotals,
         nextOlderDuplicateLoomTotal,
         nextPiOnlyGroupTotal,
         nextPiOnlyNewestPiTotal,
@@ -4920,7 +4900,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         effective.total,
         effective.trashTotal,
         effective.selectableTotal,
-        effective.selectablePiTotal,
+        nextSelectableAgentTotals,
         effective.selectableLoomTotal,
         rawPiHistoryTotal,
         nextWorkspaces,
@@ -4944,25 +4924,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeDuplicateGroups = nextGroups;
     homeDuplicateSessionTotal = nextDuplicateSessionTotal;
     homeOlderDuplicateTotal = nextOlderDuplicateTotal;
-    homeOlderDuplicatePiTotal = nextOlderDuplicatePiTotal;
-    homeOlderDuplicateDshTotal =
-      typeof page.olderDuplicateDshTotal === 'number' ? page.olderDuplicateDshTotal : null;
-    homeOlderDuplicateHermesTotal =
-      typeof page.olderDuplicateHermesTotal === 'number' ? page.olderDuplicateHermesTotal : null;
-    homeOlderDuplicateOpenCodeTotal =
-      typeof page.olderDuplicateOpenCodeTotal === 'number'
-        ? page.olderDuplicateOpenCodeTotal
-        : null;
-    homeOlderDuplicateCodexTotal =
-      typeof page.olderDuplicateCodexTotal === 'number' ? page.olderDuplicateCodexTotal : null;
-    homeOlderDuplicateOpenClawTotal =
-      typeof page.olderDuplicateOpenClawTotal === 'number'
-        ? page.olderDuplicateOpenClawTotal
-        : null;
-    homeOlderDuplicateAntigravityTotal =
-      typeof page.olderDuplicateAntigravityTotal === 'number'
-        ? page.olderDuplicateAntigravityTotal
-        : null;
+    homeOlderDuplicateAgentTotals = nextOlderDuplicateAgentTotals;
     homeOlderDuplicateLoomTotal = nextOlderDuplicateLoomTotal;
     homeOlderDuplicatePiOnlyGroupTotal = nextPiOnlyGroupTotal;
     homeOlderDuplicatePiOnlyNewestPiTotal = nextPiOnlyNewestPiTotal;
@@ -4971,13 +4933,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeSessionTotal = effective.total;
     homeTrashTotal = effective.trashTotal;
     homeSelectableTotal = effective.selectableTotal;
-    homeSelectablePiTotal = effective.selectablePiTotal;
-    homeSelectableDshTotal = rawSelectableDsh;
-    homeSelectableHermesTotal = rawSelectableHermes;
-    homeSelectableOpenCodeTotal = rawSelectableOpenCode;
-    homeSelectableCodexTotal = rawSelectableCodex;
-    homeSelectableOpenClawTotal = rawSelectableOpenClaw;
-    homeSelectableAntigravityTotal = rawSelectableAntigravity;
+    homeSelectableAgentTotals = nextSelectableAgentTotals;
     homeSelectableLoomTotal = effective.selectableLoomTotal;
     homePiHistoryTotal = rawPiHistoryTotal;
     homeWorkspaces = nextWorkspaces;
