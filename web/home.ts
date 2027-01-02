@@ -6,17 +6,7 @@ import {
   type SessionAgentKind,
 } from './agent-icon.js';
 import { activeChartModelFilter, clearChartModelFilter, renderOverview } from './charts.js';
-import {
-  ApiResponseError,
-  addClass,
-  api,
-  confirmDialog,
-  el,
-  newAbortController,
-  node,
-  removeClass,
-  showToast,
-} from './dom.js';
+import { addClass, api, confirmDialog, el, node, removeClass } from './dom.js';
 import {
   allFilterKey,
   cacheStats,
@@ -26,27 +16,54 @@ import {
   formatTrashBadge,
   noWorkspaceFilter,
   recentModel,
-  trashRetentionDays,
   workspaceFilterLabel,
 } from './format.js';
-import { displayModel, displayProvider, displaySessionTitle, locale, t } from './i18n.js';
 import {
-  markNoHistorySession,
-  markPiCapture,
-  piState,
-  refreshPi,
-  renderPiSync,
-} from './pi-views.js';
+  deleteSelectedHomeSessions,
+  restoreSelectedTrashedSessions,
+  restoreTrashedSession,
+} from './home-actions.js';
+import {
+  agentFilterLabel,
+  agentFilterOptionLabel,
+  applyPendingDuplicateGroups,
+  applyPendingHomeDeletes,
+  currentAgentSelectValue,
+  duplicateCollapseStats,
+  duplicateGroupStats,
+  duplicatePendingCounts,
+  envFullLabel,
+  envShortLabel,
+  normalizeAvailableAgents,
+  parseAgentSelectValue,
+  pendingKindsFor,
+  shouldShowAgentEnv,
+} from './home-filters.js';
+import {
+  abortScopedOverview,
+  homePageCapturedCount,
+  refreshScopedOverview,
+  renderHomeOverview,
+} from './home-overview.js';
+import {
+  type AgentTotalMap,
+  CLI_PURGE_AGENT_SPECS,
+  CLI_PURGE_SQLITE_AGENT_SET,
+  extractPageAgentTotals,
+  getAgentTotal,
+  homeEnv,
+  homeState,
+  homeUi,
+  quickFilterSpec,
+  quickFilterSpecs,
+  sessionSortColumns,
+  sessionsPerPage,
+} from './home-state.js';
+import { displayModel, displayProvider, displaySessionTitle, locale, t } from './i18n.js';
+import { markNoHistorySession, markPiCapture, piState, renderPiSync } from './pi-views.js';
 import type {
-  ConfirmDialogOption,
-  ConfirmDialogStep,
-  ConfirmDialogStepInput,
-  HomeCostTotal,
   HomeDuplicateGroup,
   HomeSelectionEntry,
-  HomeSessionAgentFilter,
-  HomeSessionDeleteKind,
-  HomeSessionEnvFilter,
   HomeSessionQuickFilter,
   HomeSessionRow,
   HomeView,
@@ -58,385 +75,19 @@ import type {
   Summary,
 } from './types.js';
 
-export const homeState: {
-  rows: HomeSessionRow[] | undefined;
-  pageReady: boolean;
-  rowsStale: boolean;
-  rowsPending: number;
-  hiddenSources: PiSource[];
-  overviewAvailable: boolean | undefined;
-  overviewHasCwd: boolean;
-  overviewHasAgent: boolean;
-  overviewRetryAt: number;
-  overviewGeneratedAt: string | null;
-  overviewPending: boolean;
-  costTotals: HomeCostTotal[] | null;
-  costError: boolean;
-  costPending: boolean;
-  costStale: boolean;
-  costKey: string;
-  costFetchedAt: number;
-  snapshotRequested: boolean;
-  snapshotRevision: number;
-} = {
-  rows: undefined,
-  pageReady: false,
-  rowsStale: false,
-  rowsPending: 0,
-  hiddenSources: [],
-  overviewAvailable: undefined,
-  overviewHasCwd: false,
-  overviewHasAgent: false,
-  overviewRetryAt: 0,
-  overviewGeneratedAt: null,
-  overviewPending: false,
-  costTotals: null,
-  costError: false,
-  costPending: false,
-  costStale: false,
-  costKey: '',
-  costFetchedAt: 0,
-  snapshotRequested: false,
-  snapshotRevision: 0,
-};
-
-interface ScopedOverviewEntry {
-  totals: HomeCostTotal[];
-  generatedAt: string | null;
-  stale: boolean;
-}
-const scopedOverviewCache = new Map<string, ScopedOverviewEntry>();
-let scopedOverviewSeq = 0;
-let scopedOverviewController: AbortController | undefined;
-let localFilteredOverviewMemo:
-  | {
-      source: HomeCostTotal[];
-      workspace: string;
-      agent: HomeSessionAgentFilter;
-      result: HomeCostTotal[];
-    }
-  | undefined;
-
-function overviewScopeKey(workspace: string, agent: HomeSessionAgentFilter): string {
-  return `${workspace}\0${agent}`;
-}
-
-export const homeEnv: {
-  getSessionId: () => string | null;
-  getRecords: () => Summary[];
-  setRecords: (next: Summary[]) => void;
-  getSessionTitle: (items: Summary[], id: string, source?: PiSource) => string;
-  onRefresh: () => Promise<void>;
-  onClearOperationError: (scope: string) => void;
-  onShowError: (error: unknown, scope: string, action?: string) => void;
-} = {
-  getSessionId: () => null,
-  getRecords: () => [],
-  setRecords: () => {},
-  getSessionTitle: (_items, id) => id,
-  onRefresh: async () => {},
-  onClearOperationError: () => {},
-  onShowError: () => {},
-};
-
-const sessionsPerPage = 20;
-let sessionPage = 0;
-let sessionPageRequestPending = false;
-let homeView: HomeView = 'active';
-let homeRenderedView: HomeView = 'active';
-let sessionQuickFilter: HomeSessionQuickFilter = '';
-let homeRenderedQuickFilter: HomeSessionQuickFilter = '';
-type TrackedHistoryAgentId =
-  | 'pi'
-  | 'dsh'
-  | 'hermes'
-  | 'opencode'
-  | 'codex'
-  | 'openclaw'
-  | 'antigravity';
-type CliPurgeAgentId = 'hermes' | 'opencode' | 'codex' | 'openclaw' | 'antigravity';
-type LocalArchiveAgentId = Exclude<TrackedHistoryAgentId, 'pi'>;
-type AgentTotalMap = Partial<Record<KnownAgentId, number | null>>;
-
-const TRACKED_AGENT_API_SUFFIX: ReadonlyArray<readonly [TrackedHistoryAgentId, string]> = [
-  ['pi', 'Pi'],
-  ['dsh', 'Dsh'],
-  ['hermes', 'Hermes'],
-  ['opencode', 'OpenCode'],
-  ['codex', 'Codex'],
-  ['openclaw', 'OpenClaw'],
-  ['antigravity', 'Antigravity'],
-];
-
-const LOCAL_ARCHIVE_AGENT_IDS: readonly LocalArchiveAgentId[] = [
-  'dsh',
-  'hermes',
-  'opencode',
-  'codex',
-  'openclaw',
-  'antigravity',
-];
-
-const CLI_PURGE_SQLITE_AGENT_SET = new Set<KnownAgentId>([
-  'hermes',
-  'opencode',
-  'codex',
-  'openclaw',
-]);
-
-interface CliPurgeAgentCopy {
-  readonly id: CliPurgeAgentId;
-  readonly displayName: string;
-  readonly cliCommand: string;
-  readonly cliLabel: string;
-  readonly detailSecondZh: string;
-  readonly detailSecondEn: string;
-  readonly optionLabelTargetZh: string;
-  readonly optionLabelTargetEn: string;
-  readonly optionHintZh: string;
-  readonly optionHintEn: string;
-}
-
-const CLI_PURGE_AGENT_SPECS: readonly CliPurgeAgentCopy[] = [
-  {
-    id: 'hermes',
-    displayName: 'Hermes',
-    cliCommand: 'hermes sessions delete',
-    cliLabel: 'Hermes CLI',
-    detailSecondZh:
-      '正在 Hermes 进程中运行的会话会被自动拦截并保留在回收站中，请先结束当前对话轮次。',
-    detailSecondEn:
-      'Sessions with active turns in Hermes are automatically blocked and kept in Trash until the turn finishes.',
-    optionLabelTargetZh: 'Hermes 会话',
-    optionLabelTargetEn: 'Hermes sessions',
-    optionHintZh:
-      '移入回收站时不会修改 state.db；彻底清空回收站或 7 天到期时将调用 hermes sessions delete 删除。',
-    optionHintEn:
-      'Hermes state.db stays untouched while in Trash; permanent purge or 7-day expiry runs hermes sessions delete.',
-  },
-  {
-    id: 'opencode',
-    displayName: 'OpenCode',
-    cliCommand: 'opencode session delete',
-    cliLabel: 'OpenCode CLI',
-    detailSecondZh: '移入回收站时不会修改 opencode.db；若删除失败将保留在回收站中并提示错误原因。',
-    detailSecondEn:
-      'OpenCode opencode.db stays untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
-    optionLabelTargetZh: 'OpenCode 会话',
-    optionLabelTargetEn: 'OpenCode sessions',
-    optionHintZh:
-      '移入回收站时不会修改 opencode.db；彻底清空回收站或 7 天到期时将调用 opencode session delete 删除。',
-    optionHintEn:
-      'OpenCode opencode.db stays untouched while in Trash; permanent purge or 7-day expiry runs opencode session delete.',
-  },
-  {
-    id: 'codex',
-    displayName: 'Codex',
-    cliCommand: 'codex delete --force',
-    cliLabel: 'Codex CLI',
-    detailSecondZh:
-      '移入回收站时不会修改 ~/.codex 文件或 state_5.sqlite；若删除失败将保留在回收站中并提示错误原因。',
-    detailSecondEn:
-      'Codex ~/.codex rollouts and state_5.sqlite stay untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
-    optionLabelTargetZh: 'Codex 会话',
-    optionLabelTargetEn: 'Codex sessions',
-    optionHintZh:
-      '移入回收站时不会修改 ~/.codex；彻底清空回收站或 7 天到期时将调用 codex delete --force 删除。',
-    optionHintEn:
-      'Codex ~/.codex stays untouched while in Trash; permanent purge or 7-day expiry runs codex delete --force.',
-  },
-  {
-    id: 'openclaw',
-    displayName: 'OpenClaw',
-    cliCommand: 'openclaw sessions delete',
-    cliLabel: 'OpenClaw CLI',
-    detailSecondZh:
-      '移入回收站时不会修改 ~/.openclaw 文件；若删除失败将保留在回收站中并提示错误原因。',
-    detailSecondEn:
-      'OpenClaw ~/.openclaw files stay untouched while in Trash; failed CLI purges keep the entry in Trash and report the error.',
-    optionLabelTargetZh: 'OpenClaw 会话',
-    optionLabelTargetEn: 'OpenClaw sessions',
-    optionHintZh:
-      '移入回收站时不会修改 ~/.openclaw；彻底清空回收站或 7 天到期时将调用 openclaw sessions delete 删除。',
-    optionHintEn:
-      'OpenClaw ~/.openclaw stays untouched while in Trash; permanent purge or 7-day expiry runs openclaw sessions delete.',
-  },
-  {
-    id: 'antigravity',
-    displayName: 'Antigravity',
-    cliCommand: 'agy conversations clean --yes',
-    cliLabel: 'agy CLI',
-    detailSecondZh:
-      '移入回收站时不会修改 ~/.gemini/antigravity-cli 文件；官方 CLI 删除仅支持 Antigravity CLI 会话，若删除失败将保留在回收站中并提示错误原因。',
-    detailSecondEn:
-      'Antigravity ~/.gemini/antigravity-cli files stay untouched while in Trash; official CLI deletion applies to Antigravity CLI sessions and failed purges keep the entry in Trash with the error surfaced.',
-    optionLabelTargetZh: 'Antigravity CLI 会话',
-    optionLabelTargetEn: 'Antigravity CLI sessions',
-    optionHintZh:
-      '移入回收站时不会修改 ~/.gemini/antigravity-cli；彻底清空回收站或 7 天到期时将调用 agy conversations clean --yes 删除。',
-    optionHintEn:
-      'Antigravity ~/.gemini/antigravity-cli stays untouched while in Trash; permanent purge or 7-day expiry runs agy conversations clean --yes.',
-  },
-];
-
-const CLI_PURGE_AGENT_SPEC_MAP = new Map<KnownAgentId, CliPurgeAgentCopy>(
-  CLI_PURGE_AGENT_SPECS.map((spec) => [spec.id, spec]),
-);
-
-function getAgentTotal(totals: AgentTotalMap, agent: KnownAgentId): number | null {
-  const value = totals[agent];
-  return typeof value === 'number' ? value : null;
-}
-
-function extractPageAgentTotals(
-  page: Record<string, unknown>,
-  prefix: 'selectable' | 'olderDuplicate',
-): AgentTotalMap {
-  const totals: AgentTotalMap = {};
-  for (const [agent, suffix] of TRACKED_AGENT_API_SUFFIX) {
-    const raw = page[`${prefix}${suffix}Total`];
-    totals[agent] = typeof raw === 'number' ? raw : null;
-  }
-  return totals;
-}
-
-let homeDuplicateGroups: HomeDuplicateGroup[] = [];
-let homeDuplicateSessionTotal = 0;
-let homeOlderDuplicateTotal = 0;
-let homeOlderDuplicateAgentTotals: AgentTotalMap = {};
-let homeOlderDuplicateLoomTotal: number | null = null;
-let homeOlderDuplicatePiOnlyGroupTotal = 0;
-let homeOlderDuplicatePiOnlyNewestPiTotal = 0;
-let homeOlderDuplicateLoomOnlyGroupTotal = 0;
-let homeOlderDuplicateLoomOnlyNewestPiTotal = 0;
-const expandedDuplicateGroups = new Set<string>();
-let homeGroupCheckboxes = new Map<string, { checkbox: HTMLInputElement; rowKeys: string[] }>();
-let selectOlderDuplicatesMatching = false;
-let sessionWorkspace = '';
-let homeRenderedWorkspace = '';
-let homeWorkspaces: HomeWorkspaceSummary[] = [];
-let homeAvailableAgents: SessionAgentKind[] = [];
-let homeAvailableEnvs: SessionEnvironmentKind[] = [];
-let homeAvailableAgentEnvs: Partial<Record<SessionAgentKind, SessionEnvironmentKind[]>> = {};
-let homeHostEnv: 'wsl' | 'windows' | 'other' = 'other';
-let homeSessionTotal = 0;
-let homeTrashTotal = 0;
-let homeSelectableTotal = 0;
-let homeSelectableAgentTotals: AgentTotalMap = {};
-let homeSelectableLoomTotal: number | null = null;
-let homePiHistoryTotal: number | null = null;
-
-const sessionSortColumns: { key: SessionSort; id: string }[] = [
-  { key: 'requests', id: 'sort-requests' },
-  { key: 'tokens', id: 'sort-tokens' },
-  { key: 'cost', id: 'sort-cost' },
-  { key: 'model', id: 'sort-model' },
-  { key: 'updated', id: 'sort-updated' },
-];
-let sessionSort: SessionSort = 'updated';
-let sessionDir: 'asc' | 'desc' = 'desc';
-let sessionQuery = '';
-let homeRenderedQuery = '';
-let sessionModelFilter = '';
-let sessionProviderFilter = '';
-let homeRenderedModel = '';
-let homeRenderedProvider = '';
-let sessionAgentFilter: HomeSessionAgentFilter = '';
-let homeRenderedAgent: HomeSessionAgentFilter = '';
-let sessionEnvFilter: HomeSessionEnvFilter = '';
-let homeRenderedEnv: HomeSessionEnvFilter = '';
-let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
-let sessionSearchComposing = false;
-let homeSessionOrder: { sessionId: string; sourceId: string | null }[] = [];
-
-const selectedHomeSessions = new Map<string, HomeSelectionEntry>();
-const pendingHomeDeletes = new Map<string, { trashKind: 'loom' | 'pi'; expiresAt: string }>();
-const pendingDeleteAllOps: Array<{
-  filterKey: string;
-  kind: HomeSessionDeleteKind;
-  expiresAt: string;
-}> = [];
-const pendingTrashPurges = new Map<string, { trashKind: 'loom' | 'pi' }>();
-const pendingPurgeAllOps: Array<{
-  filterKey: string;
-  kind: HomeSessionDeleteKind;
-  count: number | null;
-}> = [];
-let selectAllMatching = false;
-let homeDeleteQueue: Promise<void> = Promise.resolve();
-let homeSelectableEntries: HomeSelectionEntry[] = [];
-let homeRowCheckboxes = new Map<string, HTMLInputElement>();
-let homeRowElements = new Map<string, HTMLTableRowElement>();
-let homeSessionActionPending = false;
-
-const quickFilterSpecs: ReadonlyArray<{
-  key: Exclude<HomeSessionQuickFilter, ''>;
-  id: string;
-  label: () => string;
-  scopeZh: string;
-  scopeEn: string;
-  emptyZh: string;
-  emptyEn: string;
-}> = [
-  {
-    key: 'duplicates',
-    id: 'quick-filter-duplicates',
-    label: () => t('重复标题', 'Duplicate Titles'),
-    scopeZh: '重复标题中的',
-    scopeEn: 'in "Duplicate Titles"',
-    emptyZh: '当前没有标题重复的会话',
-    emptyEn: 'No duplicate-title sessions found',
-  },
-  {
-    key: 'dead_workspace',
-    id: 'quick-filter-dead-workspace',
-    label: () => t('失效/临时目录', 'Missing / Temp Dir'),
-    scopeZh: '「失效/临时目录」中的',
-    scopeEn: 'in "Missing / Temp Dir"',
-    emptyZh: '当前没有位于失效或临时目录的会话',
-    emptyEn: 'No sessions in missing or temporary directories',
-  },
-  {
-    key: 'empty_failed',
-    id: 'quick-filter-empty-failed',
-    label: () => t('空/中断会话', 'Empty / Interrupted'),
-    scopeZh: '「空/中断会话」中的',
-    scopeEn: 'in "Empty / Interrupted"',
-    emptyZh: '当前没有空会话或报错中断的会话',
-    emptyEn: 'No empty or interrupted sessions found',
-  },
-  {
-    key: 'subagent',
-    id: 'quick-filter-subagent',
-    label: () => t('子代理/自动任务', 'Subagent / Auto'),
-    scopeZh: '「子代理/自动任务」中的',
-    scopeEn: 'in "Subagent / Auto"',
-    emptyZh: '当前没有子代理或自动任务会话',
-    emptyEn: 'No subagent or automated sessions found',
-  },
-  {
-    key: 'stale_30d',
-    id: 'quick-filter-stale-30d',
-    label: () => t('30 天前', '> 30d Old'),
-    scopeZh: '「30 天前」的',
-    scopeEn: 'older than 30 days',
-    emptyZh: '当前没有超过 30 天未更新的会话',
-    emptyEn: 'No sessions older than 30 days',
-  },
-  {
-    key: 'stale_90d',
-    id: 'quick-filter-stale-90d',
-    label: () => t('90 天前', '> 90d Old'),
-    scopeZh: '「90 天前」的',
-    scopeEn: 'older than 90 days',
-    emptyZh: '当前没有超过 90 天未更新的会话',
-    emptyEn: 'No sessions older than 90 days',
-  },
-];
-
-function quickFilterSpec(key: HomeSessionQuickFilter) {
-  return quickFilterSpecs.find((spec) => spec.key === key);
-}
+export {
+  activeHomeAgent,
+  activeHomeAgentLabel,
+  activeHomeWorkspace,
+  activeHomeWorkspaceLabel,
+  homeVisibleHistoryCount,
+  invalidateHomeSnapshot,
+  refreshHomeCosts,
+  renderHomeOverview,
+  scopedHomeCostState,
+  scopedHomeCostTotals,
+} from './home-overview.js';
+export { homeEnv, homeState } from './home-state.js';
 
 interface HomeControlElements {
   homeViewActiveButton: HTMLButtonElement;
@@ -462,28 +113,24 @@ function controls(): HomeControlElements {
   return homeControls as HomeControlElements;
 }
 
-export function invalidateHomeSnapshot(): void {
-  homeState.snapshotRevision++;
-  homeState.costTotals = null;
-  homeState.costStale = false;
-  homeState.overviewHasCwd = false;
-  homeState.overviewHasAgent = false;
-  scopedOverviewCache.clear();
-  localFilteredOverviewMemo = undefined;
-  scopedOverviewController?.abort();
-  scopedOverviewController = undefined;
+function actionCallbacks() {
+  return {
+    renderHomeList,
+    syncHomeViewControls,
+    syncHomeSelectionControls,
+  };
 }
 
 function renderSessionModelFilterChip(): void {
   const { sessionModelFilterChip } = controls();
-  if (!sessionModelFilter) {
+  if (!homeUi.sessionModelFilter) {
     sessionModelFilterChip.hidden = true;
     sessionModelFilterChip.replaceChildren();
     return;
   }
   const label = formatSessionModelLabel(
-    displayModel(sessionModelFilter),
-    displayProvider(sessionProviderFilter),
+    displayModel(homeUi.sessionModelFilter),
+    displayProvider(homeUi.sessionProviderFilter),
   );
   const text = node('span', t(`模型：${label}`, `Model: ${label}`), 'session-model-filter-text');
   text.title = t(
@@ -506,134 +153,24 @@ export function syncHomeModelFilter(): void {
   const next = activeChartModelFilter();
   const nextModel = next?.model ?? '';
   const nextProvider = next?.provider ?? '';
-  if (nextModel === sessionModelFilter && nextProvider === sessionProviderFilter) return;
-  sessionModelFilter = nextModel;
-  sessionProviderFilter = nextProvider;
-  selectAllMatching = false;
-  selectOlderDuplicatesMatching = false;
-  selectedHomeSessions.clear();
-  sessionPage = 0;
+  if (nextModel === homeUi.sessionModelFilter && nextProvider === homeUi.sessionProviderFilter) {
+    return;
+  }
+  homeUi.sessionModelFilter = nextModel;
+  homeUi.sessionProviderFilter = nextProvider;
+  homeUi.selectAllMatching = false;
+  homeUi.selectOlderDuplicatesMatching = false;
+  homeUi.selectedHomeSessions.clear();
+  homeUi.sessionPage = 0;
   renderSessionModelFilterChip();
   syncHomeSelectionControls();
   if (homeEnv.getSessionId() === null) void homeEnv.onRefresh();
 }
 
-const homeAgentOrder: readonly SessionAgentKind[] = [
-  'pi',
-  'dsh',
-  'hermes',
-  'claude-code',
-  'codex',
-  'opencode',
-  'openclaw',
-  'antigravity',
-  'gemini-cli',
-  'proxy',
-];
-const homeAgentOrderIndex = new Map<SessionAgentKind, number>(
-  homeAgentOrder.map((agent, index) => [agent, index]),
-);
-
-function normalizeAvailableAgents(values: Iterable<unknown>): SessionAgentKind[] {
-  const unique = new Set<SessionAgentKind>();
-  for (const value of values) {
-    if (typeof value === 'string' && isSessionAgentFilter(value) && value !== '') {
-      unique.add(value);
-    }
-  }
-  return [...unique].sort(
-    (a, b) =>
-      (homeAgentOrderIndex.get(a) ?? Number.MAX_SAFE_INTEGER) -
-      (homeAgentOrderIndex.get(b) ?? Number.MAX_SAFE_INTEGER),
-  );
-}
-
-function agentFilterOptionLabel(agent: SessionAgentKind): string {
-  switch (agent) {
-    case 'pi':
-      return 'Pi';
-    case 'dsh':
-      return 'DSH';
-    case 'hermes':
-      return 'Hermes';
-    case 'claude-code':
-      return 'Claude Code';
-    case 'codex':
-      return 'Codex';
-    case 'opencode':
-      return 'OpenCode';
-    case 'openclaw':
-      return 'OpenClaw';
-    case 'antigravity':
-      return 'Antigravity';
-    case 'gemini-cli':
-      return 'Gemini CLI';
-    case 'proxy':
-      return t('代理', 'Proxy');
-  }
-}
-
-function agentFilterLabel(agent: HomeSessionAgentFilter): string {
-  return agentDisplayLabel(agent);
-}
-
-function envShortLabel(env: SessionEnvironmentKind): string {
-  return env === 'windows' ? 'Win' : 'WSL';
-}
-
-function envFullLabel(env: SessionEnvironmentKind): string {
-  return env === 'windows' ? 'Windows' : 'WSL';
-}
-
-function shouldShowAgentEnv(
-  rowEnv: SessionEnvironmentKind | undefined,
-): rowEnv is SessionEnvironmentKind {
-  if (rowEnv !== 'windows' && rowEnv !== 'wsl') return false;
-  return (
-    homeAvailableEnvs.length > 1 ||
-    sessionEnvFilter !== '' ||
-    (homeHostEnv !== 'other' && rowEnv !== homeHostEnv)
-  );
-}
-
-function currentAgentSelectValue(): string {
-  if (sessionAgentFilter && sessionEnvFilter) {
-    return `${sessionAgentFilter}@${sessionEnvFilter}`;
-  }
-  if (sessionAgentFilter) return sessionAgentFilter;
-  if (sessionEnvFilter) return `env:${sessionEnvFilter}`;
-  return '';
-}
-
-function parseAgentSelectValue(raw: string): {
-  agent: HomeSessionAgentFilter;
-  env: HomeSessionEnvFilter;
-} {
-  if (!raw) return { agent: '', env: '' };
-  if (raw === 'env:windows') return { agent: '', env: 'windows' };
-  if (raw === 'env:wsl') return { agent: '', env: 'wsl' };
-  const at = raw.indexOf('@');
-  if (at > 0) {
-    const agentPart = raw.slice(0, at);
-    const envPart = raw.slice(at + 1);
-    if (
-      isSessionAgentFilter(agentPart) &&
-      agentPart !== '' &&
-      (envPart === 'windows' || envPart === 'wsl')
-    ) {
-      return { agent: agentPart, env: envPart };
-    }
-  }
-  if (isSessionAgentFilter(raw)) {
-    return { agent: raw, env: '' };
-  }
-  return { agent: '', env: '' };
-}
-
 function renderAgentFilterControl(): void {
   const { sessionAgentSelect } = controls();
   if (!sessionAgentSelect) return;
-  const crossEnvActive = homeAvailableEnvs.length > 1 || sessionEnvFilter !== '';
+  const crossEnvActive = homeUi.homeAvailableEnvs.length > 1 || homeUi.sessionEnvFilter !== '';
   const selectedValue = currentAgentSelectValue();
   const options: HTMLOptionElement[] = [];
   const allOption = node('option', 'Agent');
@@ -649,14 +186,14 @@ function renderAgentFilterControl(): void {
   };
 
   if (crossEnvActive) {
-    for (const env of homeAvailableEnvs) {
+    for (const env of homeUi.homeAvailableEnvs) {
       pushOption(`env:${env}`, envFullLabel(env));
     }
   }
 
-  for (const agent of homeAvailableAgents) {
+  for (const agent of homeUi.homeAvailableAgents) {
     const baseLabel = agentFilterOptionLabel(agent);
-    const agentEnvs = homeAvailableAgentEnvs[agent] ?? [];
+    const agentEnvs = homeUi.homeAvailableAgentEnvs[agent] ?? [];
     if (crossEnvActive && agentEnvs.length > 1) {
       pushOption(agent, baseLabel);
       for (const env of agentEnvs) {
@@ -671,26 +208,26 @@ function renderAgentFilterControl(): void {
 
   if (!selectedFound && selectedValue) {
     const fallbackLabel =
-      sessionAgentFilter && sessionEnvFilter
-        ? `${agentFilterOptionLabel(sessionAgentFilter)} · ${envShortLabel(sessionEnvFilter)}`
-        : sessionAgentFilter
-          ? agentFilterOptionLabel(sessionAgentFilter)
-          : sessionEnvFilter
-            ? envFullLabel(sessionEnvFilter)
+      homeUi.sessionAgentFilter && homeUi.sessionEnvFilter
+        ? `${agentFilterOptionLabel(homeUi.sessionAgentFilter)} · ${envShortLabel(homeUi.sessionEnvFilter)}`
+        : homeUi.sessionAgentFilter
+          ? agentFilterOptionLabel(homeUi.sessionAgentFilter)
+          : homeUi.sessionEnvFilter
+            ? envFullLabel(homeUi.sessionEnvFilter)
             : selectedValue;
     pushOption(selectedValue, fallbackLabel);
   }
 
   sessionAgentSelect.replaceChildren(...options);
   sessionAgentSelect.value = selectedValue;
-  const isFiltered = Boolean(sessionAgentFilter || sessionEnvFilter);
+  const isFiltered = Boolean(homeUi.sessionAgentFilter || homeUi.sessionEnvFilter);
   const filterDesc =
-    sessionAgentFilter && sessionEnvFilter
-      ? `${agentFilterLabel(sessionAgentFilter)} (${envFullLabel(sessionEnvFilter)})`
-      : sessionAgentFilter
-        ? agentFilterLabel(sessionAgentFilter)
-        : sessionEnvFilter
-          ? envFullLabel(sessionEnvFilter)
+    homeUi.sessionAgentFilter && homeUi.sessionEnvFilter
+      ? `${agentFilterLabel(homeUi.sessionAgentFilter)} (${envFullLabel(homeUi.sessionEnvFilter)})`
+      : homeUi.sessionAgentFilter
+        ? agentFilterLabel(homeUi.sessionAgentFilter)
+        : homeUi.sessionEnvFilter
+          ? envFullLabel(homeUi.sessionEnvFilter)
           : '';
   sessionAgentSelect.setAttribute('aria-label', t('按 Agent 筛选', 'Filter by Agent'));
   sessionAgentSelect.title = isFiltered
@@ -715,7 +252,7 @@ function renderAgentFilterControl(): void {
 
 function renderWorkspaceOptions(): void {
   const { sessionWorkspaceSelect } = controls();
-  const totalCount = homeWorkspaces.reduce((sum, item) => sum + item.count, 0);
+  const totalCount = homeUi.homeWorkspaces.reduce((sum, item) => sum + item.count, 0);
   const options: HTMLOptionElement[] = [];
   const allOption = node(
     'option',
@@ -725,94 +262,96 @@ function renderWorkspaceOptions(): void {
   );
   allOption.value = '';
   options.push(allOption);
-  let selectedFound = sessionWorkspace === '';
-  for (const item of homeWorkspaces) {
+  let selectedFound = homeUi.sessionWorkspace === '';
+  for (const item of homeUi.homeWorkspaces) {
     const value = item.cwd ?? noWorkspaceFilter;
-    if (value === sessionWorkspace) selectedFound = true;
+    if (value === homeUi.sessionWorkspace) selectedFound = true;
     const label = item.cwd ?? t('未记录路径', 'No Workspace');
     const option = node('option', `${label} (${item.count})`);
     option.value = value;
     options.push(option);
   }
   if (!selectedFound) {
-    const fallback = node('option', `${workspaceFilterLabel(sessionWorkspace)} (0)`);
-    fallback.value = sessionWorkspace;
+    const fallback = node('option', `${workspaceFilterLabel(homeUi.sessionWorkspace)} (0)`);
+    fallback.value = homeUi.sessionWorkspace;
     options.push(fallback);
   }
   sessionWorkspaceSelect.replaceChildren(...options);
-  sessionWorkspaceSelect.value = sessionWorkspace;
-  sessionWorkspaceSelect.title = sessionWorkspace
-    ? workspaceFilterLabel(sessionWorkspace)
+  sessionWorkspaceSelect.value = homeUi.sessionWorkspace;
+  sessionWorkspaceSelect.title = homeUi.sessionWorkspace
+    ? workspaceFilterLabel(homeUi.sessionWorkspace)
     : t('全部路径', 'All Workspaces');
 }
 
 function syncHomeViewControls(): void {
   const { homeViewActiveButton, homeViewTrashButton, sessionQuickFiltersBar, quickFilterButtons } =
     controls();
-  homeViewActiveButton.setAttribute('aria-pressed', String(homeView === 'active'));
-  homeViewTrashButton.setAttribute('aria-pressed', String(homeView === 'trash'));
+  homeViewActiveButton.setAttribute('aria-pressed', String(homeUi.homeView === 'active'));
+  homeViewTrashButton.setAttribute('aria-pressed', String(homeUi.homeView === 'trash'));
   homeViewActiveButton.textContent = t('会话', 'Sessions');
   homeViewTrashButton.textContent =
-    homeTrashTotal > 0
-      ? t(`回收站 (${homeTrashTotal})`, `Trash (${homeTrashTotal})`)
+    homeUi.homeTrashTotal > 0
+      ? t(`回收站 (${homeUi.homeTrashTotal})`, `Trash (${homeUi.homeTrashTotal})`)
       : t('回收站', 'Trash');
   if (sessionQuickFiltersBar) {
-    sessionQuickFiltersBar.hidden = homeView !== 'active';
+    sessionQuickFiltersBar.hidden = homeUi.homeView !== 'active';
   }
   for (const spec of quickFilterSpecs) {
     const button = quickFilterButtons.get(spec.key);
     if (!button) continue;
-    const active = homeView === 'active' && sessionQuickFilter === spec.key;
+    const active = homeUi.homeView === 'active' && homeUi.sessionQuickFilter === spec.key;
     button.setAttribute('aria-pressed', String(active));
     const baseLabel = spec.label();
     button.textContent =
-      active && homeSessionTotal > 0 ? `${baseLabel} (${homeSessionTotal})` : baseLabel;
+      active && homeUi.homeSessionTotal > 0
+        ? `${baseLabel} (${homeUi.homeSessionTotal})`
+        : baseLabel;
   }
 }
 
 function setHomeView(next: HomeView): void {
-  if (homeView === next) return;
-  homeView = next;
+  if (homeUi.homeView === next) return;
+  homeUi.homeView = next;
   if (next !== 'active') {
-    sessionQuickFilter = '';
-    homeDuplicateGroups = [];
-    homeDuplicateSessionTotal = 0;
-    homeOlderDuplicateTotal = 0;
-    homeOlderDuplicateAgentTotals = {};
-    homeOlderDuplicateLoomTotal = null;
-    homeOlderDuplicatePiOnlyGroupTotal = 0;
-    homeOlderDuplicatePiOnlyNewestPiTotal = 0;
-    homeOlderDuplicateLoomOnlyGroupTotal = 0;
-    homeOlderDuplicateLoomOnlyNewestPiTotal = 0;
-    expandedDuplicateGroups.clear();
+    homeUi.sessionQuickFilter = '';
+    homeUi.homeDuplicateGroups = [];
+    homeUi.homeDuplicateSessionTotal = 0;
+    homeUi.homeOlderDuplicateTotal = 0;
+    homeUi.homeOlderDuplicateAgentTotals = {};
+    homeUi.homeOlderDuplicateLoomTotal = null;
+    homeUi.homeOlderDuplicatePiOnlyGroupTotal = 0;
+    homeUi.homeOlderDuplicatePiOnlyNewestPiTotal = 0;
+    homeUi.homeOlderDuplicateLoomOnlyGroupTotal = 0;
+    homeUi.homeOlderDuplicateLoomOnlyNewestPiTotal = 0;
+    homeUi.expandedDuplicateGroups.clear();
   }
-  selectAllMatching = false;
-  selectOlderDuplicatesMatching = false;
-  selectedHomeSessions.clear();
-  sessionPage = 0;
+  homeUi.selectAllMatching = false;
+  homeUi.selectOlderDuplicatesMatching = false;
+  homeUi.selectedHomeSessions.clear();
+  homeUi.sessionPage = 0;
   syncHomeViewControls();
   syncHomeSelectionControls();
   void homeEnv.onRefresh();
 }
 
 function toggleQuickFilter(next: HomeSessionQuickFilter): void {
-  const target: HomeSessionQuickFilter = sessionQuickFilter === next ? '' : next;
-  if (target === sessionQuickFilter) return;
-  sessionQuickFilter = target;
-  selectAllMatching = false;
-  selectOlderDuplicatesMatching = false;
-  selectedHomeSessions.clear();
-  expandedDuplicateGroups.clear();
-  sessionPage = 0;
+  const target: HomeSessionQuickFilter = homeUi.sessionQuickFilter === next ? '' : next;
+  if (target === homeUi.sessionQuickFilter) return;
+  homeUi.sessionQuickFilter = target;
+  homeUi.selectAllMatching = false;
+  homeUi.selectOlderDuplicatesMatching = false;
+  homeUi.selectedHomeSessions.clear();
+  homeUi.expandedDuplicateGroups.clear();
+  homeUi.sessionPage = 0;
   syncHomeViewControls();
   syncHomeSelectionControls();
   void homeEnv.onRefresh();
 }
 
 function pageOlderDuplicateEntries(): HomeSelectionEntry[] {
-  const entryByKey = new Map(homeSelectableEntries.map((item) => [item.key, item]));
+  const entryByKey = new Map(homeUi.homeSelectableEntries.map((item) => [item.key, item]));
   const older: HomeSelectionEntry[] = [];
-  for (const group of homeDuplicateGroups) {
+  for (const group of homeUi.homeDuplicateGroups) {
     const sorted = [...group.rows].sort(
       (a, b) => (b.updated ?? '').localeCompare(a.updated ?? '') || a.key.localeCompare(b.key),
     );
@@ -827,547 +366,40 @@ function pageOlderDuplicateEntries(): HomeSelectionEntry[] {
 function isPageOlderDuplicatesSelected(): boolean {
   const older = pageOlderDuplicateEntries();
   if (!older.length) return false;
-  if (selectedHomeSessions.size !== older.length) return false;
-  return older.every((item) => selectedHomeSessions.has(item.key));
+  if (homeUi.selectedHomeSessions.size !== older.length) return false;
+  return older.every((item) => homeUi.selectedHomeSessions.has(item.key));
 }
 
 function toggleSelectAllOlderDuplicates(): void {
-  if (homeSessionActionPending || homeView !== 'active' || sessionQuickFilter !== 'duplicates') {
+  if (
+    homeUi.homeSessionActionPending ||
+    homeUi.homeView !== 'active' ||
+    homeUi.sessionQuickFilter !== 'duplicates'
+  ) {
     return;
   }
-  const olderTotal = homeOlderDuplicateTotal;
+  const olderTotal = homeUi.homeOlderDuplicateTotal;
   if (olderTotal <= 0) return;
-  const spansMultiplePages = homeSessionTotal > homeDuplicateGroups.length;
+  const spansMultiplePages = homeUi.homeSessionTotal > homeUi.homeDuplicateGroups.length;
   const alreadyActive = spansMultiplePages
-    ? selectOlderDuplicatesMatching
+    ? homeUi.selectOlderDuplicatesMatching
     : isPageOlderDuplicatesSelected();
-  selectAllMatching = false;
+  homeUi.selectAllMatching = false;
   if (alreadyActive) {
-    selectOlderDuplicatesMatching = false;
-    selectedHomeSessions.clear();
+    homeUi.selectOlderDuplicatesMatching = false;
+    homeUi.selectedHomeSessions.clear();
     syncHomeSelectionControls();
     return;
   }
-  selectedHomeSessions.clear();
+  homeUi.selectedHomeSessions.clear();
   for (const entry of pageOlderDuplicateEntries()) {
-    selectedHomeSessions.set(entry.key, entry);
+    homeUi.selectedHomeSessions.set(entry.key, entry);
   }
-  selectOlderDuplicatesMatching = spansMultiplePages;
-  for (const group of homeDuplicateGroups) {
-    expandedDuplicateGroups.add(group.groupKey);
+  homeUi.selectOlderDuplicatesMatching = spansMultiplePages;
+  for (const group of homeUi.homeDuplicateGroups) {
+    homeUi.expandedDuplicateGroups.add(group.groupKey);
   }
   renderHomeSummary();
-}
-
-function pendingKindsFor(
-  ops: ReadonlyArray<{ filterKey: string; kind: HomeSessionDeleteKind }>,
-  filterKey: string,
-): { loom: boolean; pi: boolean } {
-  let loom = false;
-  let pi = false;
-  for (const op of ops) {
-    if (op.filterKey !== filterKey) continue;
-    if (op.kind === 'all' || op.kind === 'loom') loom = true;
-    if (op.kind === 'all' || op.kind === 'pi') pi = true;
-  }
-  return { loom, pi };
-}
-
-function applyPendingHomeDeletes(
-  rows: HomeSessionRow[],
-  total: number,
-  trashTotal: number,
-  selectableTotal: number,
-  selectablePiTotal: number | null,
-  selectableLoomTotal: number | null,
-  query: string,
-  workspace: string,
-  view: HomeView,
-  model = '',
-  provider = '',
-  quickFilter: HomeSessionQuickFilter = '',
-  agent: HomeSessionAgentFilter = '',
-): {
-  rows: HomeSessionRow[];
-  total: number;
-  trashTotal: number;
-  selectableTotal: number;
-  selectablePiTotal: number | null;
-  selectableLoomTotal: number | null;
-} {
-  const filterKey = allFilterKey(query, workspace, model, provider, quickFilter, agent);
-  if (view === 'trash') {
-    const purging = pendingKindsFor(pendingPurgeAllOps, filterKey);
-    const purgingAll = purging.loom && purging.pi;
-    if (!pendingTrashPurges.size && !purging.loom && !purging.pi) {
-      return { rows, total, trashTotal, selectableTotal, selectablePiTotal, selectableLoomTotal };
-    }
-    if (purgingAll) {
-      return {
-        rows: [],
-        total: 0,
-        trashTotal: 0,
-        selectableTotal: 0,
-        selectablePiTotal: selectablePiTotal === null ? null : 0,
-        selectableLoomTotal: selectableLoomTotal === null ? null : 0,
-      };
-    }
-    const nextRows: HomeSessionRow[] = [];
-    let purgedNow = 0;
-    let purgedPiNow = 0;
-    let purgedLoomNow = 0;
-    for (const row of rows) {
-      const isPi = row.trashKind === 'pi';
-      const pending = pendingTrashPurges.get(row.key);
-      if (pending || (isPi ? purging.pi : purging.loom)) {
-        purgedNow++;
-        if (isPi) purgedPiNow++;
-        else purgedLoomNow++;
-        continue;
-      }
-      nextRows.push(row);
-    }
-    const removedPi = purging.pi ? (selectablePiTotal ?? purgedPiNow) : purgedPiNow;
-    const removedLoom = purging.loom ? (selectableLoomTotal ?? purgedLoomNow) : purgedLoomNow;
-    const removedTotal = purging.pi || purging.loom ? removedPi + removedLoom : purgedNow;
-    return {
-      rows: nextRows,
-      total: Math.max(0, total - removedTotal),
-      trashTotal: Math.max(0, trashTotal - removedTotal),
-      selectableTotal: Math.max(0, selectableTotal - removedTotal),
-      selectablePiTotal:
-        selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - removedPi),
-      selectableLoomTotal:
-        selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - removedLoom),
-    };
-  }
-  const purgingTrash = pendingKindsFor(pendingPurgeAllOps, filterKey);
-  const purgedAllCount = pendingPurgeAllOps
-    .filter((op) => op.filterKey === filterKey)
-    .reduce((sum, op) => sum + (op.count ?? 0), 0);
-  const adjustedTrashTotal = Math.max(
-    0,
-    trashTotal -
-      (purgingTrash.loom && purgingTrash.pi && purgedAllCount === 0 ? trashTotal : purgedAllCount) -
-      pendingTrashPurges.size,
-  );
-  const deleting = pendingKindsFor(pendingDeleteAllOps, filterKey);
-  const deletingAll = deleting.loom && deleting.pi;
-  if (!pendingHomeDeletes.size && !deleting.loom && !deleting.pi) {
-    return {
-      rows,
-      total,
-      trashTotal: adjustedTrashTotal,
-      selectableTotal,
-      selectablePiTotal,
-      selectableLoomTotal,
-    };
-  }
-  if (deletingAll) {
-    return {
-      rows: [],
-      total: 0,
-      trashTotal: adjustedTrashTotal + selectableTotal,
-      selectableTotal: 0,
-      selectablePiTotal: selectablePiTotal === null ? null : 0,
-      selectableLoomTotal: selectableLoomTotal === null ? null : 0,
-    };
-  }
-  const nextRows: HomeSessionRow[] = [];
-  let trashedNow = 0;
-  let trashedPiNow = 0;
-  let trashedLoomNow = 0;
-  for (const row of rows) {
-    if (row.loomDeleted) continue;
-    const isPi = row.source?.status === 'available';
-    const pending = pendingHomeDeletes.get(row.key);
-    if (pending || (isPi ? deleting.pi : deleting.loom)) {
-      trashedNow++;
-      if (isPi) trashedPiNow++;
-      else trashedLoomNow++;
-      continue;
-    }
-    nextRows.push(row);
-  }
-  const removedPi = deleting.pi ? (selectablePiTotal ?? trashedPiNow) : trashedPiNow;
-  const removedLoom = deleting.loom ? (selectableLoomTotal ?? trashedLoomNow) : trashedLoomNow;
-  const removedTotal = deleting.pi || deleting.loom ? removedPi + removedLoom : trashedNow;
-  return {
-    rows: nextRows,
-    total: Math.max(0, total - removedTotal),
-    trashTotal: adjustedTrashTotal + removedTotal,
-    selectableTotal: Math.max(0, selectableTotal - removedTotal),
-    selectablePiTotal:
-      selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - removedPi),
-    selectableLoomTotal:
-      selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - removedLoom),
-  };
-}
-
-function duplicateGroupStats(groups: HomeDuplicateGroup[]): {
-  groups: number;
-  sessions: number;
-  older: number;
-  pi: number;
-  loom: number;
-  olderPi: number;
-  olderLoom: number;
-} {
-  let sessions = 0;
-  let pi = 0;
-  let older = 0;
-  let olderPi = 0;
-  for (const group of groups) {
-    sessions += group.rows.length;
-    for (const [index, row] of group.rows.entries()) {
-      const isPi = row.source?.status === 'available';
-      if (isPi) pi++;
-      if (index > 0) {
-        older++;
-        if (isPi) olderPi++;
-      }
-    }
-  }
-  return {
-    groups: groups.length,
-    sessions,
-    older,
-    pi,
-    loom: Math.max(0, sessions - pi),
-    olderPi,
-    olderLoom: Math.max(0, older - olderPi),
-  };
-}
-
-function duplicateCollapseStats(groups: HomeDuplicateGroup[]): {
-  piOnlyGroups: number;
-  piOnlyNewestPi: number;
-  loomOnlyGroups: number;
-  loomOnlyNewestPi: number;
-} {
-  let piOnlyGroups = 0;
-  let piOnlyNewestPi = 0;
-  let loomOnlyGroups = 0;
-  let loomOnlyNewestPi = 0;
-  for (const group of groups) {
-    if (group.rows.length < 2) continue;
-    const newestPi = group.rows[0]?.source?.status === 'available';
-    const older = group.rows.slice(1);
-    if (older.every((row) => row.source?.status === 'available')) {
-      piOnlyGroups++;
-      if (newestPi) piOnlyNewestPi++;
-    } else if (older.every((row) => row.source?.status !== 'available')) {
-      loomOnlyGroups++;
-      if (newestPi) loomOnlyNewestPi++;
-    }
-  }
-  return { piOnlyGroups, piOnlyNewestPi, loomOnlyGroups, loomOnlyNewestPi };
-}
-
-function applyPendingDuplicateGroups(
-  groups: HomeDuplicateGroup[],
-  query: string,
-  workspace: string,
-  model: string,
-  provider: string,
-  agent: HomeSessionAgentFilter = '',
-): {
-  groups: HomeDuplicateGroup[];
-  removed: { total: number; pi: number; loom: number };
-  deletingAllOlder: boolean;
-  extraSingleDelta: {
-    groups: number;
-    sessions: number;
-    older: number;
-    olderPi: number;
-    olderLoom: number;
-    pi: number;
-    loom: number;
-    removed: number;
-  };
-} {
-  const emptyExtra = {
-    groups: 0,
-    sessions: 0,
-    older: 0,
-    olderPi: 0,
-    olderLoom: 0,
-    pi: 0,
-    loom: 0,
-    removed: 0,
-  };
-  const filterKey = allFilterKey(query, workspace, model, provider, 'duplicates_older', agent);
-  const deleting = pendingKindsFor(pendingDeleteAllOps, filterKey);
-  const deletingOlder = deleting.loom || deleting.pi;
-  const deletingAllOlder = deleting.loom && deleting.pi;
-  if (!pendingHomeDeletes.size && !deletingOlder) {
-    return {
-      groups,
-      removed: { total: 0, pi: 0, loom: 0 },
-      deletingAllOlder: false,
-      extraSingleDelta: emptyExtra,
-    };
-  }
-  const rebuildGroup = (group: HomeDuplicateGroup, rows: HomeSessionRow[]): HomeDuplicateGroup => {
-    let totalRequests = 0;
-    let totalTokens = 0;
-    let totalCost = 0;
-    let costCovered = 0;
-    let latestUpdated: string | null = null;
-    for (const row of rows) {
-      totalRequests += row.requests;
-      totalTokens += row.tokens ?? 0;
-      if (row.cost.covered > 0) {
-        totalCost += row.cost.amount;
-        costCovered += row.cost.covered;
-      }
-      if (row.updated && (!latestUpdated || row.updated > latestUpdated))
-        latestUpdated = row.updated;
-    }
-    return {
-      ...group,
-      rows,
-      count: rows.length,
-      totalRequests,
-      totalTokens,
-      totalCost,
-      costCovered,
-      latestUpdated,
-    };
-  };
-  let removedTotal = 0;
-  let removedPi = 0;
-  let removedLoom = 0;
-  let extraSingleRemoved = 0;
-  const bulkOnlyGroups: HomeDuplicateGroup[] = [];
-  const nextGroups: HomeDuplicateGroup[] = [];
-  for (const group of groups) {
-    const newest = [...group.rows].sort(
-      (a, b) => (b.updated ?? '').localeCompare(a.updated ?? '') || a.key.localeCompare(b.key),
-    )[0];
-    const bulkRows: HomeSessionRow[] = [];
-    const rows: HomeSessionRow[] = [];
-    for (const row of group.rows) {
-      const isPi = row.source?.status === 'available';
-      const removedByBulk =
-        deletingOlder && row.key !== newest?.key && (isPi ? deleting.pi : deleting.loom);
-      const removedBySingle = pendingHomeDeletes.has(row.key);
-      if (!removedByBulk) bulkRows.push(row);
-      if (removedByBulk || removedBySingle) {
-        removedTotal++;
-        if (isPi) removedPi++;
-        else removedLoom++;
-        if (!removedByBulk && removedBySingle) extraSingleRemoved++;
-        continue;
-      }
-      rows.push(row);
-    }
-    if (bulkRows.length >= 2) bulkOnlyGroups.push(rebuildGroup(group, bulkRows));
-    if (rows.length >= 2) nextGroups.push(rebuildGroup(group, rows));
-  }
-  const extraSingleDelta =
-    deletingOlder && !deletingAllOlder && extraSingleRemoved > 0
-      ? (() => {
-          const bulkStats = duplicateGroupStats(bulkOnlyGroups);
-          const finalStats = duplicateGroupStats(nextGroups);
-          return {
-            groups: Math.max(0, bulkStats.groups - finalStats.groups),
-            sessions: Math.max(0, bulkStats.sessions - finalStats.sessions),
-            older: Math.max(0, bulkStats.older - finalStats.older),
-            olderPi: Math.max(0, bulkStats.olderPi - finalStats.olderPi),
-            olderLoom: Math.max(0, bulkStats.olderLoom - finalStats.olderLoom),
-            pi: Math.max(0, bulkStats.pi - finalStats.pi),
-            loom: Math.max(0, bulkStats.loom - finalStats.loom),
-            removed: extraSingleRemoved,
-          };
-        })()
-      : emptyExtra;
-  return {
-    groups: nextGroups,
-    removed: { total: removedTotal, pi: removedPi, loom: removedLoom },
-    deletingAllOlder,
-    extraSingleDelta,
-  };
-}
-
-function adjustedActiveTrashTotal(rawTrashTotal: number, filterKey: string): number {
-  const purgingTrash = pendingKindsFor(pendingPurgeAllOps, filterKey);
-  const purgedAllCount = pendingPurgeAllOps
-    .filter((op) => op.filterKey === filterKey)
-    .reduce((sum, op) => sum + (op.count ?? 0), 0);
-  return Math.max(
-    0,
-    rawTrashTotal -
-      (purgingTrash.loom && purgingTrash.pi && purgedAllCount === 0
-        ? rawTrashTotal
-        : purgedAllCount) -
-      pendingTrashPurges.size,
-  );
-}
-
-function duplicatePendingCounts(input: {
-  groupTotal: number;
-  sessionTotal: number;
-  olderTotal: number;
-  olderPiTotal: number | null;
-  olderLoomTotal: number | null;
-  olderDuplicatePiOnlyGroupTotal: number;
-  olderDuplicatePiOnlyNewestPiTotal: number;
-  olderDuplicateLoomOnlyGroupTotal: number;
-  olderDuplicateLoomOnlyNewestPiTotal: number;
-  selectableTotal: number;
-  selectablePiTotal: number | null;
-  selectableLoomTotal: number | null;
-  trashTotal: number;
-  trashFilterKey?: string;
-  deleting: { loom: boolean; pi: boolean };
-  deletingAllOlder: boolean;
-  pageRemovedTotal: number;
-  pageDelta: {
-    groups: number;
-    sessions: number;
-    older: number;
-    olderPi: number;
-    olderLoom: number;
-    pi: number;
-    loom: number;
-  };
-  extraSingleDelta?: {
-    groups: number;
-    sessions: number;
-    older: number;
-    olderPi: number;
-    olderLoom: number;
-    pi: number;
-    loom: number;
-    removed: number;
-  };
-}): {
-  groupTotal: number;
-  sessionTotal: number;
-  olderTotal: number;
-  olderPiTotal: number | null;
-  olderLoomTotal: number | null;
-  selectableTotal: number;
-  selectablePiTotal: number | null;
-  selectableLoomTotal: number | null;
-  trashTotal: number;
-} {
-  const {
-    groupTotal,
-    sessionTotal,
-    olderTotal,
-    olderPiTotal,
-    olderLoomTotal,
-    olderDuplicatePiOnlyGroupTotal,
-    olderDuplicatePiOnlyNewestPiTotal,
-    olderDuplicateLoomOnlyGroupTotal,
-    olderDuplicateLoomOnlyNewestPiTotal,
-    selectableTotal,
-    selectablePiTotal,
-    selectableLoomTotal,
-    trashTotal: rawTrashTotal,
-    trashFilterKey,
-    deleting,
-    deletingAllOlder,
-    pageRemovedTotal,
-    pageDelta,
-    extraSingleDelta,
-  } = input;
-  const baseTrashTotal =
-    trashFilterKey !== undefined
-      ? adjustedActiveTrashTotal(rawTrashTotal, trashFilterKey)
-      : Math.max(0, rawTrashTotal - pendingTrashPurges.size);
-  if (deletingAllOlder) {
-    return {
-      groupTotal: 0,
-      sessionTotal: 0,
-      olderTotal: 0,
-      olderPiTotal: olderPiTotal === null ? null : 0,
-      olderLoomTotal: olderLoomTotal === null ? null : 0,
-      selectableTotal: 0,
-      selectablePiTotal: selectablePiTotal === null ? null : 0,
-      selectableLoomTotal: selectableLoomTotal === null ? null : 0,
-      trashTotal: baseTrashTotal + olderTotal,
-    };
-  }
-  const deletingOneOlder = deleting.loom || deleting.pi;
-  if (!deletingOneOlder) {
-    return {
-      groupTotal: Math.max(0, groupTotal - pageDelta.groups),
-      sessionTotal: Math.max(0, sessionTotal - pageDelta.sessions),
-      olderTotal: Math.max(0, olderTotal - pageDelta.older),
-      olderPiTotal: olderPiTotal === null ? null : Math.max(0, olderPiTotal - pageDelta.olderPi),
-      olderLoomTotal:
-        olderLoomTotal === null ? null : Math.max(0, olderLoomTotal - pageDelta.olderLoom),
-      selectableTotal: Math.max(0, selectableTotal - pageDelta.sessions),
-      selectablePiTotal:
-        selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - pageDelta.pi),
-      selectableLoomTotal:
-        selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - pageDelta.loom),
-      trashTotal: baseTrashTotal + pageRemovedTotal,
-    };
-  }
-  const extra = extraSingleDelta ?? {
-    groups: 0,
-    sessions: 0,
-    older: 0,
-    olderPi: 0,
-    olderLoom: 0,
-    pi: 0,
-    loom: 0,
-    removed: 0,
-  };
-  const fallbackOlder = deleting.pi ? pageDelta.olderPi : pageDelta.olderLoom;
-  const globalOlder = deleting.pi
-    ? (olderPiTotal ?? fallbackOlder)
-    : (olderLoomTotal ?? fallbackOlder);
-  const removedOlder = Math.max(0, globalOlder);
-  const collapseGroups = Math.max(
-    0,
-    deleting.pi ? olderDuplicatePiOnlyGroupTotal : olderDuplicateLoomOnlyGroupTotal,
-  );
-  const collapseNewestPi = Math.max(
-    0,
-    Math.min(
-      collapseGroups,
-      deleting.pi ? olderDuplicatePiOnlyNewestPiTotal : olderDuplicateLoomOnlyNewestPiTotal,
-    ),
-  );
-  const collapseNewestLoom = Math.max(0, collapseGroups - collapseNewestPi);
-  const nextSession = Math.max(0, sessionTotal - removedOlder - collapseGroups - extra.sessions);
-  return {
-    groupTotal: Math.max(0, groupTotal - collapseGroups - extra.groups),
-    sessionTotal: nextSession,
-    olderTotal: Math.max(0, olderTotal - removedOlder - extra.older),
-    olderPiTotal:
-      olderPiTotal === null ? null : deleting.pi ? 0 : Math.max(0, olderPiTotal - extra.olderPi),
-    olderLoomTotal:
-      olderLoomTotal === null
-        ? null
-        : deleting.loom
-          ? 0
-          : Math.max(0, olderLoomTotal - extra.olderLoom),
-    selectableTotal: nextSession,
-    selectablePiTotal:
-      selectablePiTotal === null
-        ? null
-        : Math.max(
-            0,
-            selectablePiTotal - (deleting.pi ? removedOlder : 0) - collapseNewestPi - extra.pi,
-          ),
-    selectableLoomTotal:
-      selectableLoomTotal === null
-        ? null
-        : Math.max(
-            0,
-            selectableLoomTotal -
-              (deleting.loom ? removedOlder : 0) -
-              collapseNewestLoom -
-              extra.loom,
-          ),
-    trashTotal: baseTrashTotal + removedOlder + extra.removed,
-  };
 }
 
 function syncHomeSelectionControls(): void {
@@ -1378,62 +410,67 @@ function syncHomeSelectionControls(): void {
     sessionSelectionHint,
     selectOlderDuplicatesButton,
   } = controls();
-  const selectableKeys = new Set(homeSelectableEntries.map((item) => item.key));
-  for (const key of [...selectedHomeSessions.keys()]) {
-    if (!selectableKeys.has(key)) selectedHomeSessions.delete(key);
+  const selectableKeys = new Set(homeUi.homeSelectableEntries.map((item) => item.key));
+  for (const key of [...homeUi.selectedHomeSessions.keys()]) {
+    if (!selectableKeys.has(key)) homeUi.selectedHomeSessions.delete(key);
   }
-  const pageTotal = homeSelectableEntries.length;
-  const allTotal = Math.max(homeSelectableTotal, pageTotal);
-  const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
+  const pageTotal = homeUi.homeSelectableEntries.length;
+  const allTotal = Math.max(homeUi.homeSelectableTotal, pageTotal);
+  const inDuplicateMode =
+    homeUi.homeView === 'active' && homeUi.sessionQuickFilter === 'duplicates';
   const hasMorePages = !inDuplicateMode && allTotal > pageTotal;
-  if (inDuplicateMode && selectAllMatching) selectAllMatching = false;
-  if ((!inDuplicateMode || homeOlderDuplicateTotal <= 0) && selectOlderDuplicatesMatching) {
-    selectOlderDuplicatesMatching = false;
+  if (inDuplicateMode && homeUi.selectAllMatching) homeUi.selectAllMatching = false;
+  if (
+    (!inDuplicateMode || homeUi.homeOlderDuplicateTotal <= 0) &&
+    homeUi.selectOlderDuplicatesMatching
+  ) {
+    homeUi.selectOlderDuplicatesMatching = false;
   }
-  if (selectAllMatching && allTotal === 0) selectAllMatching = false;
-  if (selectAllMatching) {
-    for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
+  if (homeUi.selectAllMatching && allTotal === 0) homeUi.selectAllMatching = false;
+  if (homeUi.selectAllMatching) {
+    for (const item of homeUi.homeSelectableEntries)
+      homeUi.selectedHomeSessions.set(item.key, item);
   }
-  const pageSelected = selectedHomeSessions.size;
+  const pageSelected = homeUi.selectedHomeSessions.size;
   const pageAllSelected = pageTotal > 0 && pageSelected === pageTotal;
-  const effectiveSelected = selectOlderDuplicatesMatching
-    ? homeOlderDuplicateTotal
-    : selectAllMatching
+  const effectiveSelected = homeUi.selectOlderDuplicatesMatching
+    ? homeUi.homeOlderDuplicateTotal
+    : homeUi.selectAllMatching
       ? allTotal
       : pageSelected;
-  selectAllSessions.disabled = allTotal === 0 || homeSessionActionPending;
-  selectAllSessions.checked = selectAllMatching || pageAllSelected;
+  selectAllSessions.disabled = allTotal === 0 || homeUi.homeSessionActionPending;
+  selectAllSessions.checked = homeUi.selectAllMatching || pageAllSelected;
   selectAllSessions.indeterminate =
-    !selectAllMatching &&
-    (selectOlderDuplicatesMatching || (pageSelected > 0 && pageSelected < pageTotal));
-  if (selectAllMatching) addClass(selectAllSessions, 'is-select-all-matching');
+    !homeUi.selectAllMatching &&
+    (homeUi.selectOlderDuplicatesMatching || (pageSelected > 0 && pageSelected < pageTotal));
+  if (homeUi.selectAllMatching) addClass(selectAllSessions, 'is-select-all-matching');
   else removeClass(selectAllSessions, 'is-select-all-matching');
   if (selectOlderDuplicatesButton) {
-    const showGlobalKeepLatest = inDuplicateMode && homeOlderDuplicateTotal > 0;
+    const showGlobalKeepLatest = inDuplicateMode && homeUi.homeOlderDuplicateTotal > 0;
     selectOlderDuplicatesButton.hidden = !showGlobalKeepLatest;
-    selectOlderDuplicatesButton.disabled = !showGlobalKeepLatest || homeSessionActionPending;
-    const spansMultiplePages = homeSessionTotal > homeDuplicateGroups.length;
+    selectOlderDuplicatesButton.disabled = !showGlobalKeepLatest || homeUi.homeSessionActionPending;
+    const spansMultiplePages = homeUi.homeSessionTotal > homeUi.homeDuplicateGroups.length;
     const olderSelected = spansMultiplePages
-      ? selectOlderDuplicatesMatching
+      ? homeUi.selectOlderDuplicatesMatching
       : isPageOlderDuplicatesSelected();
     selectOlderDuplicatesButton.setAttribute('aria-pressed', String(olderSelected));
     selectOlderDuplicatesButton.textContent = t(
-      `全选旧重复，每组保留最新 (${homeOlderDuplicateTotal})`,
-      `Select older duplicates, keep latest (${homeOlderDuplicateTotal})`,
+      `全选旧重复，每组保留最新 (${homeUi.homeOlderDuplicateTotal})`,
+      `Select older duplicates, keep latest (${homeUi.homeOlderDuplicateTotal})`,
     );
   }
   const hasScopeFilter = Boolean(
-    sessionQuery ||
-      sessionWorkspace ||
-      sessionModelFilter ||
-      sessionProviderFilter ||
-      sessionAgentFilter ||
-      sessionEnvFilter ||
-      (homeView === 'active' && sessionQuickFilter !== ''),
+    homeUi.sessionQuery ||
+      homeUi.sessionWorkspace ||
+      homeUi.sessionModelFilter ||
+      homeUi.sessionProviderFilter ||
+      homeUi.sessionAgentFilter ||
+      homeUi.sessionEnvFilter ||
+      (homeUi.homeView === 'active' && homeUi.sessionQuickFilter !== ''),
   );
   const scopeLabel = hasScopeFilter ? t('全部匹配', 'all matching') : t('全部', 'all');
   const scopeTitleLabel = hasScopeFilter ? t('全部匹配', 'All Matching') : t('全部', 'All');
-  const selectAllLabel = selectAllMatching
+  const selectAllLabel = homeUi.selectAllMatching
     ? t(
         `已选择${scopeLabel} (${allTotal})，再次点击取消全选`,
         `Selected ${scopeLabel} (${allTotal}); click again to deselect all`,
@@ -1456,13 +493,13 @@ function syncHomeSelectionControls(): void {
           : t('选择当前页所有项', 'Select all items on current page');
   selectAllSessions.title = selectAllLabel;
   selectAllSessions.setAttribute('aria-label', selectAllLabel);
-  if (selectOlderDuplicatesMatching) {
+  if (homeUi.selectOlderDuplicatesMatching) {
     sessionSelectionHint.hidden = false;
     sessionSelectionHint.textContent = t(
-      `已选全部 ${homeSessionTotal} 组中的 ${homeOlderDuplicateTotal} 个旧重复会话（每组保留最新）`,
-      `Selected ${homeOlderDuplicateTotal} older duplicate sessions across all ${homeSessionTotal} groups (keeping latest in each)`,
+      `已选全部 ${homeUi.homeSessionTotal} 组中的 ${homeUi.homeOlderDuplicateTotal} 个旧重复会话（每组保留最新）`,
+      `Selected ${homeUi.homeOlderDuplicateTotal} older duplicate sessions across all ${homeUi.homeSessionTotal} groups (keeping latest in each)`,
     );
-  } else if (selectAllMatching) {
+  } else if (homeUi.selectAllMatching) {
     sessionSelectionHint.hidden = false;
     sessionSelectionHint.textContent = t(
       `已选择${scopeLabel} (${allTotal})，再次点击多选框取消`,
@@ -1479,10 +516,10 @@ function syncHomeSelectionControls(): void {
     sessionSelectionHint.textContent = '';
   }
   if (restoreSessionsButton) {
-    const showRestore = homeView === 'trash' && effectiveSelected > 0;
+    const showRestore = homeUi.homeView === 'trash' && effectiveSelected > 0;
     restoreSessionsButton.hidden = !showRestore;
-    restoreSessionsButton.disabled = !showRestore || homeSessionActionPending;
-    restoreSessionsButton.textContent = selectAllMatching
+    restoreSessionsButton.disabled = !showRestore || homeUi.homeSessionActionPending;
+    restoreSessionsButton.textContent = homeUi.selectAllMatching
       ? t(
           `恢复${scopeLabel} (${effectiveSelected})`,
           `Restore ${scopeTitleLabel} (${effectiveSelected})`,
@@ -1492,14 +529,14 @@ function syncHomeSelectionControls(): void {
         : t('恢复所选', 'Restore Selected');
   }
   deleteSessionsButton.hidden = effectiveSelected === 0;
-  deleteSessionsButton.disabled = effectiveSelected === 0 || homeSessionActionPending;
-  const actionVerb = homeView === 'trash' ? t('永久清空', 'Purge') : t('删除', 'Delete');
-  deleteSessionsButton.textContent = selectOlderDuplicatesMatching
+  deleteSessionsButton.disabled = effectiveSelected === 0 || homeUi.homeSessionActionPending;
+  const actionVerb = homeUi.homeView === 'trash' ? t('永久清空', 'Purge') : t('删除', 'Delete');
+  deleteSessionsButton.textContent = homeUi.selectOlderDuplicatesMatching
     ? t(
         `${actionVerb}全部旧重复 (${effectiveSelected})`,
         `${actionVerb} Older Duplicates (${effectiveSelected})`,
       )
-    : selectAllMatching
+    : homeUi.selectAllMatching
       ? t(
           `${actionVerb}${scopeLabel} (${effectiveSelected})`,
           `${actionVerb} ${scopeTitleLabel} (${effectiveSelected})`,
@@ -1510,1301 +547,23 @@ function syncHomeSelectionControls(): void {
             `${actionVerb} Selected (${effectiveSelected})`,
           )
         : t(`${actionVerb}所选`, `${actionVerb} Selected`);
-  for (const [key, checkbox] of homeRowCheckboxes) {
-    const selected = selectedHomeSessions.has(key);
+  for (const [key, checkbox] of homeUi.homeRowCheckboxes) {
+    const selected = homeUi.selectedHomeSessions.has(key);
     checkbox.checked = selected;
-    checkbox.disabled = homeSessionActionPending;
-    const rowEl = homeRowElements.get(key);
+    checkbox.disabled = homeUi.homeSessionActionPending;
+    const rowEl = homeUi.homeRowElements.get(key);
     if (rowEl) {
       if (selected) addClass(rowEl, 'is-selected');
       else removeClass(rowEl, 'is-selected');
     }
   }
-  for (const { checkbox, rowKeys } of homeGroupCheckboxes.values()) {
+  for (const { checkbox, rowKeys } of homeUi.homeGroupCheckboxes.values()) {
     const selectedInGroup = rowKeys.filter(
-      (key) => selectAllMatching || selectedHomeSessions.has(key),
+      (key) => homeUi.selectAllMatching || homeUi.selectedHomeSessions.has(key),
     ).length;
     checkbox.checked = rowKeys.length > 0 && selectedInGroup === rowKeys.length;
     checkbox.indeterminate = selectedInGroup > 0 && selectedInGroup < rowKeys.length;
-    checkbox.disabled = homeSessionActionPending;
-  }
-}
-
-async function deleteSelectedHomeSessions(): Promise<void> {
-  if (homeSessionActionPending) return;
-  // 冻结打开确认框时的筛选范围，避免确认期间搜索防抖或筛选变化扩大提交范围。
-  const scope = {
-    view: homeView,
-    query: sessionQuery,
-    workspace: sessionWorkspace,
-    model: sessionModelFilter,
-    provider: sessionProviderFilter,
-    quickFilter: sessionQuickFilter,
-    agent: sessionAgentFilter,
-  };
-  const isTrashPurge = scope.view === 'trash';
-  const isOlderDuplicatesAll =
-    !isTrashPurge &&
-    scope.quickFilter === 'duplicates' &&
-    selectOlderDuplicatesMatching &&
-    homeOlderDuplicateTotal > 0;
-  const allTotal = isOlderDuplicatesAll
-    ? homeOlderDuplicateTotal
-    : Math.max(homeSelectableTotal, homeSelectableEntries.length);
-  const isAllMatching = isOlderDuplicatesAll || (selectAllMatching && allTotal > 0);
-  const chosen = [...selectedHomeSessions.values()];
-  const count = isAllMatching ? allTotal : chosen.length;
-  if (!count) return;
-  const activeAgentTotals = isOlderDuplicatesAll
-    ? homeOlderDuplicateAgentTotals
-    : homeSelectableAgentTotals;
-  const activePiTotal = getAgentTotal(activeAgentTotals, 'pi');
-  const allBreakdown = isOlderDuplicatesAll
-    ? activePiTotal !== null && homeOlderDuplicateLoomTotal !== null
-      ? { piCount: activePiTotal, loomOnlyCount: homeOlderDuplicateLoomTotal }
-      : null
-    : isAllMatching && activePiTotal !== null && homeSelectableLoomTotal !== null
-      ? { piCount: activePiTotal, loomOnlyCount: homeSelectableLoomTotal }
-      : null;
-  const availablePiCount = isAllMatching
-    ? (allBreakdown?.piCount ?? null)
-    : chosen.filter((item) => item.hasPiHistory).length;
-  const selectedLocalAgentCounts: Record<LocalArchiveAgentId, number> = {
-    dsh: 0,
-    hermes: 0,
-    opencode: 0,
-    codex: 0,
-    openclaw: 0,
-    antigravity: 0,
-  };
-  for (const agent of LOCAL_ARCHIVE_AGENT_IDS) {
-    if (isAllMatching) {
-      selectedLocalAgentCounts[agent] = getAgentTotal(activeAgentTotals, agent) ?? 0;
-    } else if (agent === 'dsh') {
-      selectedLocalAgentCounts.dsh = chosen.filter(
-        (item) =>
-          item.hasDshHistory === true &&
-          CLI_PURGE_AGENT_SPECS.every((spec) => !item.localAgentHistory?.[spec.id]),
-      ).length;
-    } else {
-      selectedLocalAgentCounts[agent] = chosen.filter(
-        (item) => item.localAgentHistory?.[agent] === true,
-      ).length;
-    }
-  }
-  const hasAllLocalCounts = LOCAL_ARCHIVE_AGENT_IDS.some(
-    (agent) => getAgentTotal(activeAgentTotals, agent) !== null,
-  );
-  const availableDshCount = isAllMatching
-    ? hasAllLocalCounts
-      ? LOCAL_ARCHIVE_AGENT_IDS.reduce((sum, agent) => sum + selectedLocalAgentCounts[agent], 0)
-      : null
-    : chosen.filter((item) => item.hasDshHistory === true).length;
-  const availableLoomCount = isAllMatching
-    ? (allBreakdown?.loomOnlyCount ?? null)
-    : chosen.length - (availablePiCount ?? 0);
-  const showCategoryOptions =
-    (availablePiCount !== null &&
-      availableLoomCount !== null &&
-      availablePiCount > 0 &&
-      availableLoomCount > 0) ||
-    (isAllMatching && allBreakdown === null);
-  const categoryChoice = { loom: true, pi: true };
-  let archivePiFiles = false;
-  let archiveDshFiles = false;
-  const displayedModelLabel = scope.model
-    ? formatSessionModelLabel(displayModel(scope.model), displayProvider(scope.provider))
-    : '';
-  const activeSpec = scope.view === 'active' ? quickFilterSpec(scope.quickFilter) : undefined;
-  const displayedAgentLabel = scope.agent ? agentFilterLabel(scope.agent) : '';
-  const filterScopeText = [
-    scope.workspace ? `路径「${workspaceFilterLabel(scope.workspace)}」中` : '',
-    displayedAgentLabel ? `来自「${displayedAgentLabel}」的` : '',
-    displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
-    scope.query ? `匹配「${scope.query}」的` : '',
-    isOlderDuplicatesAll
-      ? '重复标题中保留最新后的旧'
-      : activeSpec && activeSpec.key !== 'duplicates'
-        ? activeSpec.scopeZh
-        : '',
-  ].join('');
-  const filterScopePartsEn = [
-    scope.workspace ? `in workspace "${workspaceFilterLabel(scope.workspace)}"` : '',
-    displayedAgentLabel ? `from ${displayedAgentLabel}` : '',
-    displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
-    scope.query ? `matching "${scope.query}"` : '',
-    isOlderDuplicatesAll
-      ? '(older duplicates, keeping latest per title)'
-      : activeSpec && activeSpec.key !== 'duplicates'
-        ? activeSpec.scopeEn
-        : '',
-  ].filter(Boolean);
-  const filterScopeSuffixEn = filterScopePartsEn.length ? ` ${filterScopePartsEn.join(' ')}` : '';
-  const resolveCategoryState = () => {
-    const includeLoom = showCategoryOptions
-      ? categoryChoice.loom
-      : availableLoomCount === null
-        ? true
-        : availableLoomCount > 0;
-    const includePi = showCategoryOptions
-      ? categoryChoice.pi
-      : availablePiCount === null
-        ? true
-        : availablePiCount > 0;
-    const kind: HomeSessionDeleteKind | null = !showCategoryOptions
-      ? 'all'
-      : includeLoom && includePi
-        ? 'all'
-        : includeLoom
-          ? 'loom'
-          : includePi
-            ? 'pi'
-            : null;
-    const selectedLoomCount = includeLoom ? availableLoomCount : 0;
-    const selectedPiCount = includePi ? availablePiCount : 0;
-    const selectedCount =
-      kind === null
-        ? 0
-        : kind === 'all'
-          ? count
-          : kind === 'loom'
-            ? availableLoomCount
-            : availablePiCount;
-    return {
-      includeLoom,
-      includePi,
-      kind,
-      selectedLoomCount,
-      selectedPiCount,
-      selectedCount,
-    };
-  };
-  const buildBreakdownSuffix = (kind: HomeSessionDeleteKind | null) =>
-    kind === 'all' && allBreakdown
-      ? t(
-          `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`,
-          ` (${allBreakdown.piCount} with Pi history, ${allBreakdown.loomOnlyCount} Loom-only)`,
-        )
-      : '';
-  const buildTargetPhrase = (kind: HomeSessionDeleteKind, selectedCount: number | null) => {
-    if (isAllMatching) {
-      if (kind === 'all') {
-        return t(
-          `${filterScopeText}全部 ${count} 个会话`,
-          `all ${count} ${count === 1 ? 'session' : 'sessions'}${filterScopeSuffixEn}`,
-        );
-      }
-      const kindLabelZh = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
-      const kindLabelEn =
-        kind === 'loom'
-          ? selectedCount === 1
-            ? 'Loom-only session'
-            : 'Loom-only sessions'
-          : selectedCount === 1
-            ? 'session with Pi history'
-            : 'sessions with Pi history';
-      return t(
-        `${filterScopeText}${selectedCount !== null ? ` ${selectedCount} 个` : '所有'}${kindLabelZh}`,
-        `${selectedCount !== null ? `${selectedCount} ` : 'all '}${kindLabelEn}${filterScopeSuffixEn}`,
-      );
-    }
-    if (kind === 'all') {
-      return isTrashPurge
-        ? t(
-            `选中的 ${count} 个回收站会话`,
-            `${count} selected trashed ${count === 1 ? 'session' : 'sessions'}`,
-          )
-        : t(`选中的 ${count} 个会话`, `${count} selected ${count === 1 ? 'session' : 'sessions'}`);
-    }
-    const kindLabelZh = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
-    const n = selectedCount ?? 0;
-    const kindLabelEn =
-      kind === 'loom'
-        ? n === 1
-          ? 'Loom-only session'
-          : 'Loom-only sessions'
-        : n === 1
-          ? 'session with Pi history'
-          : 'sessions with Pi history';
-    return t(`选中的 ${n} 个${kindLabelZh}`, `${n} selected ${kindLabelEn}`);
-  };
-  const buildFirstStep = (): ConfirmDialogStep => {
-    const state = resolveCategoryState();
-    const optionFields = showCategoryOptions
-      ? {
-          optionsTitle: isTrashPurge
-            ? t('按类型选择要永久清空的会话', 'Select session types to permanently purge')
-            : t('按类型选择要移入回收站的会话', 'Select session types to move to Trash'),
-          options: [
-            {
-              id: 'loom',
-              label: t('Loom 独占会话', 'Loom-only sessions'),
-              count: availableLoomCount,
-              checked: categoryChoice.loom,
-            },
-            {
-              id: 'pi',
-              label: t('含 Pi 历史会话', 'Sessions with Pi history'),
-              count: availablePiCount,
-              checked: categoryChoice.pi,
-            },
-          ] as ConfirmDialogOption[],
-          onOptionToggle: (id: string, checked: boolean) => {
-            if (id === 'loom') categoryChoice.loom = checked;
-            else if (id === 'pi') categoryChoice.pi = checked;
-          },
-        }
-      : {};
-    if (state.kind === null) {
-      return {
-        title: isTrashPurge
-          ? t('永久清空回收站', 'Permanently Purge Trash')
-          : t('移入回收站', 'Move to Trash'),
-        message: isTrashPurge
-          ? t(
-              '请至少勾选一种要永久清空的会话类型。',
-              'Please select at least one session type to permanently purge.',
-            )
-          : t(
-              '请至少勾选一种要移入回收站的会话类型。',
-              'Please select at least one session type to move to Trash.',
-            ),
-        ...optionFields,
-        confirmLabel: isAllMatching
-          ? t('下一步', 'Next')
-          : isTrashPurge
-            ? t('永久清空', 'Purge Permanently')
-            : t('移入回收站', 'Move to Trash'),
-        confirmDisabled: true,
-        tone: 'danger',
-      };
-    }
-    const details: string[] = [];
-    if (isTrashPurge) {
-      if (state.includeLoom) {
-        details.push(
-          state.selectedLoomCount !== null
-            ? t(
-                `${state.selectedLoomCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`,
-                `Data for ${state.selectedLoomCount} Loom-only ${state.selectedLoomCount === 1 ? 'session' : 'sessions'} will be permanently deleted and cannot be recovered.`,
-              )
-            : t(
-                'Loom 独占会话的数据将被永久删除，无法恢复。',
-                'Data for Loom-only sessions will be permanently deleted and cannot be recovered.',
-              ),
-        );
-      }
-      if (state.includePi) {
-        details.push(
-          state.selectedPiCount !== null
-            ? t(
-                `${state.selectedPiCount} 个含 Pi 历史的会话将从回收站永久移除（若已托管 Pi 会话文件，将一并永久删除；未托管的磁盘原文件不受影响）。`,
-                `${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will be permanently removed from Trash (any archived Pi files in Loom Trash will also be deleted; untouched original Pi files on disk remain intact).`,
-              )
-            : t(
-                '含 Pi 历史的会话将从回收站永久移除（若已托管 Pi 会话文件，将一并永久删除；未托管的磁盘原文件不受影响）。',
-                'Sessions with Pi history will be permanently removed from Trash (any archived Pi files in Loom Trash will also be deleted; untouched original Pi files on disk remain intact).',
-              ),
-        );
-      }
-      details.push(
-        t(
-          '汇总页中的历史费用统计将继续永久保留。',
-          'Historical cost totals in the overview will continue to be preserved permanently.',
-        ),
-      );
-      const prefix = isAllMatching ? '回收站中' : '';
-      return {
-        title: t('永久清空回收站', 'Permanently Purge Trash'),
-        message: t(
-          `确定永久清空${prefix}${buildTargetPhrase(state.kind, state.selectedCount)}？${buildBreakdownSuffix(state.kind)}`,
-          `Permanently purge ${buildTargetPhrase(state.kind, state.selectedCount)}${isAllMatching ? ' from Trash' : ''}?${buildBreakdownSuffix(state.kind)}`,
-        ),
-        ...optionFields,
-        details,
-        confirmLabel: isAllMatching ? t('下一步', 'Next') : t('永久清空', 'Purge Permanently'),
-        tone: 'danger',
-      };
-    }
-    if (state.includeLoom) {
-      details.push(
-        state.selectedLoomCount !== null
-          ? isAllMatching
-            ? t(
-                `${state.selectedLoomCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
-                `${state.selectedLoomCount} Loom-only ${state.selectedLoomCount === 1 ? 'session' : 'sessions'} will stay in Trash for ${trashRetentionDays} days (double-click to restore) before automatic permanent cleanup.`,
-              )
-            : t(
-                `${state.selectedLoomCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`,
-                `${state.selectedLoomCount} Loom-only ${state.selectedLoomCount === 1 ? 'session' : 'sessions'} will be moved to Trash for ${trashRetentionDays} days (double-click to restore) before automatic cleanup.`,
-              )
-          : t(
-              `Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
-              `Loom-only sessions will stay in Trash for ${trashRetentionDays} days (double-click to restore) before automatic permanent cleanup.`,
-            ),
-      );
-    }
-    if (state.includePi) {
-      if (archivePiFiles) {
-        details.push(
-          state.selectedPiCount !== null
-            ? t(
-                `${state.selectedPiCount} 个含 Pi 历史的会话将把原始 .jsonl 文件压缩转存到 Loom 回收站并从 Pi 目录移走，${trashRetentionDays} 天内可在回收站双击原位恢复，到期自动彻底清理。`,
-                `Original .jsonl files for ${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will be archived into Loom Trash and removed from Pi's directory; double-click in Trash within ${trashRetentionDays} days to restore in place.`,
-              )
-            : t(
-                `含 Pi 历史的会话将把原始 .jsonl 文件压缩转存到 Loom 回收站并从 Pi 目录移走，${trashRetentionDays} 天内可在回收站双击原位恢复，到期自动彻底清理。`,
-                `Original .jsonl files for sessions with Pi history will be archived into Loom Trash and removed from Pi's directory; double-click in Trash within ${trashRetentionDays} days to restore in place.`,
-              ),
-        );
-        details.push(
-          t(
-            '正在 Pi 进程中运行的会话会被自动拦截并提示无法删除，请先关闭或切换该会话。',
-            'Sessions currently open in a running Pi process are automatically blocked from deletion; close or switch away from them in Pi first.',
-          ),
-        );
-      } else {
-        details.push(
-          state.selectedPiCount !== null
-            ? t(
-                `${state.selectedPiCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-                `${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will clear local Loom storage (Pi history files on disk remain intact); double-click within ${trashRetentionDays} days to restore from Pi history.`,
-              )
-            : t(
-                `含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-                `Sessions with Pi history will clear local Loom storage (Pi history files on disk remain intact); double-click within ${trashRetentionDays} days to restore from Pi history.`,
-              ),
-        );
-      }
-    }
-    const hasArchivableDsh =
-      !isTrashPurge && state.includeLoom && availableDshCount !== null && availableDshCount > 0;
-    const hasArchivablePi = !isTrashPurge && state.includePi;
-    const activeLocalAgents = LOCAL_ARCHIVE_AGENT_IDS.filter(
-      (agent) => selectedLocalAgentCounts[agent] > 0,
-    );
-    const isDshOnlyLocal = CLI_PURGE_AGENT_SPECS.every(
-      (spec) => selectedLocalAgentCounts[spec.id] === 0,
-    );
-    const soleLocalAgent = activeLocalAgents.length === 1 ? activeLocalAgents[0] : undefined;
-    const soleCliAgentSpec =
-      !isDshOnlyLocal && soleLocalAgent ? CLI_PURGE_AGENT_SPEC_MAP.get(soleLocalAgent) : undefined;
-    const soleCliAgentCount = soleCliAgentSpec ? selectedLocalAgentCounts[soleCliAgentSpec.id] : 0;
-    if (hasArchivableDsh && archiveDshFiles) {
-      if (isDshOnlyLocal) {
-        details.push(
-          t(
-            `${availableDshCount} 个 DSH 本地会话目录将压缩转存到 Loom 回收站并从 DSH 目录移走，${trashRetentionDays} 天内可在回收站双击原位恢复，到期自动彻底清理。`,
-            `Local DSH session directories for ${availableDshCount} ${availableDshCount === 1 ? 'session' : 'sessions'} will be archived into Loom Trash and removed from DSH's directory; double-click in Trash within ${trashRetentionDays} days to restore in place.`,
-          ),
-        );
-        details.push(
-          t(
-            '正在 DSH 进程中运行的会话会被自动拦截并提示无法删除，请先关闭该会话。',
-            'Sessions currently active in a running DSH process are automatically blocked from deletion; close them in DSH first.',
-          ),
-        );
-      } else if (soleCliAgentSpec) {
-        details.push(
-          t(
-            `${soleCliAgentCount} 个 ${soleCliAgentSpec.displayName} 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 ${soleCliAgentSpec.cliCommand} 命令同步删除，期间可在回收站无损恢复。`,
-            `${soleCliAgentCount} ${soleCliAgentSpec.displayName} ${soleCliAgentCount === 1 ? 'session' : 'sessions'} will be deleted via the official ${soleCliAgentSpec.cliCommand} CLI when permanently purged or after ${trashRetentionDays} days; restore losslessly from Trash until then.`,
-          ),
-        );
-        details.push(t(soleCliAgentSpec.detailSecondZh, soleCliAgentSpec.detailSecondEn));
-      } else {
-        details.push(
-          t(
-            `${availableDshCount} 个本地 Agent 会话将联动清理：DSH 目录将压缩转存到回收站（${trashRetentionDays} 天内可原位恢复）；Hermes / OpenCode / Codex / OpenClaw / Antigravity 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过各自官方 CLI 同步删除。`,
-            `${availableDshCount} local agent ${availableDshCount === 1 ? 'session' : 'sessions'} will also be cleaned: DSH directories are archived into Trash (restorable in place for ${trashRetentionDays} days); Hermes / OpenCode / Codex / OpenClaw / Antigravity sessions are deleted via their official CLIs when permanently purged or after ${trashRetentionDays} days.`,
-          ),
-        );
-        details.push(
-          t(
-            '正在运行中的会话会被自动拦截并提示无法删除，请先关闭该会话。',
-            'Sessions currently active in a running agent process are automatically blocked from deletion; close them first.',
-          ),
-        );
-      }
-    }
-    const extraOption =
-      hasArchivablePi && hasArchivableDsh
-        ? {
-            id: 'archive-pi-files',
-            label: isDshOnlyLocal
-              ? t(
-                  '同时移走 Pi / DSH 本地会话文件（转存至 Loom 回收站，7 天内可原位恢复）',
-                  'Also move local Pi / DSH session files into Loom Trash (restorable in place for 7 days)',
-                )
-              : t(
-                  '同时清理 Pi 及本地 Agent 会话（7 天内可在回收站恢复）',
-                  'Also delete local Pi and agent sessions (restorable from Trash for 7 days)',
-                ),
-            hint: isDshOnlyLocal
-              ? t(
-                  '正在 Pi 或 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
-                  'Sessions currently active in a running Pi or DSH process will be blocked automatically.',
-                )
-              : t(
-                  '正在运行中的会话会被拦截；Hermes / OpenCode / Codex / OpenClaw / Antigravity 会话在彻底清空回收站或到期时调用官方 CLI 删除。',
-                  'Active sessions are blocked; Hermes / OpenCode / Codex / OpenClaw / Antigravity sessions are deleted via their official CLI on permanent purge or expiry.',
-                ),
-            checked: archivePiFiles || archiveDshFiles,
-            onToggle: (checked: boolean) => {
-              archivePiFiles = checked;
-              archiveDshFiles = checked;
-            },
-          }
-        : hasArchivablePi
-          ? {
-              id: 'archive-pi-files',
-              label: t(
-                '同时移走 Pi 本地会话文件（转存至 Loom 回收站，7 天内可原位恢复）',
-                'Also move local Pi session files into Loom Trash (restorable in place for 7 days)',
-              ),
-              hint: t(
-                '正在 Pi 进程中运行的会话会被直接拦截并提示无法删除。',
-                'Sessions currently active in a running Pi process will be blocked automatically.',
-              ),
-              checked: archivePiFiles,
-              onToggle: (checked: boolean) => {
-                archivePiFiles = checked;
-              },
-            }
-          : hasArchivableDsh
-            ? {
-                id: 'archive-dsh-files',
-                label: isDshOnlyLocal
-                  ? t(
-                      '同时移走 DSH 本地会话目录（转存至 Loom 回收站，7 天内可原位恢复）',
-                      'Also move local DSH session directories into Loom Trash (restorable in place for 7 days)',
-                    )
-                  : soleCliAgentSpec
-                    ? t(
-                        `同时在彻底清空回收站时同步删除 ${soleCliAgentSpec.optionLabelTargetZh}（7 天内可恢复）`,
-                        `Also delete ${soleCliAgentSpec.optionLabelTargetEn} via ${soleCliAgentSpec.cliLabel} on permanent Trash purge (restorable for 7 days)`,
-                      )
-                    : t(
-                        '同时清理 DSH / Hermes / OpenCode / Codex / OpenClaw / Antigravity 本地会话（7 天内可在回收站恢复）',
-                        'Also delete local DSH / Hermes / OpenCode / Codex / OpenClaw / Antigravity sessions (restorable from Trash for 7 days)',
-                      ),
-                hint: isDshOnlyLocal
-                  ? t(
-                      '正在 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
-                      'Sessions currently active in a running DSH process will be blocked automatically.',
-                    )
-                  : soleCliAgentSpec
-                    ? t(soleCliAgentSpec.optionHintZh, soleCliAgentSpec.optionHintEn)
-                    : t(
-                        'DSH 目录将托管至回收站；Hermes / OpenCode / Codex / OpenClaw / Antigravity 会话在彻底清空回收站或 7 天到期时调用官方 CLI 删除。',
-                        'DSH directories are archived in Trash; Hermes / OpenCode / Codex / OpenClaw / Antigravity sessions are deleted via their official CLI on permanent purge or 7-day expiry.',
-                      ),
-                checked: archiveDshFiles,
-                onToggle: (checked: boolean) => {
-                  archiveDshFiles = checked;
-                },
-              }
-            : undefined;
-    return {
-      title: t('移入回收站', 'Move to Trash'),
-      message: t(
-        `确定将${buildTargetPhrase(state.kind, state.selectedCount)}移入回收站？${buildBreakdownSuffix(state.kind)}`,
-        `Move ${buildTargetPhrase(state.kind, state.selectedCount)} to Trash?${buildBreakdownSuffix(state.kind)}`,
-      ),
-      ...optionFields,
-      ...(extraOption ? { extraOption } : {}),
-      details,
-      confirmLabel: isAllMatching ? t('下一步', 'Next') : t('移入回收站', 'Move to Trash'),
-      tone: 'danger',
-    };
-  };
-  const steps: ConfirmDialogStepInput[] = [buildFirstStep];
-  if (isAllMatching) {
-    steps.push(() => {
-      const state = resolveCategoryState();
-      const kind = state.kind ?? 'all';
-      return isTrashPurge
-        ? {
-            title: t('再次确认永久清空', 'Confirm Permanent Purge'),
-            message: t(
-              `此操作不可恢复，确定永久清空回收站中${buildTargetPhrase(kind, state.selectedCount)}吗？${buildBreakdownSuffix(kind)}`,
-              `This cannot be undone. Permanently purge ${buildTargetPhrase(kind, state.selectedCount)} from Trash?${buildBreakdownSuffix(kind)}`,
-            ),
-            confirmLabel: t('确认永久清空', 'Confirm Purge'),
-            tone: 'danger',
-          }
-        : {
-            title: t('再次确认移入回收站', 'Confirm Move to Trash'),
-            message: t(
-              `确定要将${buildTargetPhrase(kind, state.selectedCount)}移入回收站吗？${buildBreakdownSuffix(kind)}`,
-              `Move ${buildTargetPhrase(kind, state.selectedCount)} to Trash?${buildBreakdownSuffix(kind)}`,
-            ),
-            confirmLabel: t('确认移入回收站', 'Confirm Move to Trash'),
-            tone: 'danger',
-          };
-    });
-  }
-  if (!(await confirmDialog(steps))) return;
-  const finalState = resolveCategoryState();
-  if (finalState.kind === null) return;
-  const selectedKind = finalState.kind;
-  const targetChosen = isAllMatching
-    ? []
-    : chosen.filter((item) => (item.hasPiHistory ? finalState.includePi : finalState.includeLoom));
-  if (!isAllMatching && !targetChosen.length) return;
-  const expiresAt = new Date(Date.now() + trashRetentionDays * 86_400_000).toISOString();
-  const activeQuery = scope.query;
-  const activeWorkspace = scope.workspace;
-  const activeModel = scope.model;
-  const activeProvider = scope.provider;
-  const activeAgent = scope.agent;
-  const activeDeleteFilter = isOlderDuplicatesAll
-    ? 'duplicates_older'
-    : scope.view === 'active' && scope.quickFilter !== '' && scope.quickFilter !== 'duplicates'
-      ? scope.quickFilter
-      : '';
-  const filterKey = allFilterKey(
-    activeQuery,
-    activeWorkspace,
-    activeModel,
-    activeProvider,
-    activeDeleteFilter,
-    activeAgent,
-  );
-  selectAllMatching = false;
-  selectOlderDuplicatesMatching = false;
-  selectedHomeSessions.clear();
-  const pendingPurgeOp =
-    isTrashPurge && isAllMatching
-      ? { filterKey, kind: selectedKind, count: finalState.selectedCount }
-      : null;
-  const pendingDeleteOp =
-    !isTrashPurge && isAllMatching ? { filterKey, kind: selectedKind, expiresAt } : null;
-  if (isTrashPurge) {
-    if (pendingPurgeOp) {
-      pendingPurgeAllOps.push(pendingPurgeOp);
-    } else {
-      for (const item of targetChosen) {
-        pendingTrashPurges.set(item.key, { trashKind: item.hasPiHistory ? 'pi' : 'loom' });
-      }
-    }
-  } else if (pendingDeleteOp) {
-    pendingDeleteAllOps.push(pendingDeleteOp);
-  } else {
-    for (const item of targetChosen) {
-      pendingHomeDeletes.set(item.key, {
-        trashKind: item.hasPiHistory ? 'pi' : 'loom',
-        expiresAt,
-      });
-    }
-  }
-  if (homeState.rows !== undefined) {
-    const renderedView = homeRenderedView;
-    const renderedQuickFilter = homeRenderedQuickFilter;
-    const renderedQuery = homeRenderedQuery;
-    const renderedWorkspace = homeRenderedWorkspace;
-    const renderedModel = homeRenderedModel;
-    const renderedProvider = homeRenderedProvider;
-    const renderedAgent = homeRenderedAgent;
-    if (renderedView === 'active' && renderedQuickFilter === 'duplicates') {
-      const before = homeDuplicateGroups;
-      const filtered = applyPendingDuplicateGroups(
-        before,
-        renderedQuery,
-        renderedWorkspace,
-        renderedModel,
-        renderedProvider,
-        renderedAgent,
-      );
-      const beforeStats = duplicateGroupStats(before);
-      const afterStats = duplicateGroupStats(filtered.groups);
-      const beforeCollapse = duplicateCollapseStats(before);
-      const afterCollapse = duplicateCollapseStats(filtered.groups);
-      homeDuplicateGroups = filtered.groups;
-      homeState.rows = filtered.groups.flatMap((group) => group.rows);
-      const duplicateFilterKey = allFilterKey(
-        renderedQuery,
-        renderedWorkspace,
-        renderedModel,
-        renderedProvider,
-        'duplicates_older',
-        renderedAgent,
-      );
-      const pendingDeleting = pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey);
-      const counts = duplicatePendingCounts({
-        groupTotal: homeSessionTotal,
-        sessionTotal: homeDuplicateSessionTotal,
-        olderTotal: homeOlderDuplicateTotal,
-        olderPiTotal: getAgentTotal(homeOlderDuplicateAgentTotals, 'pi'),
-        olderLoomTotal: homeOlderDuplicateLoomTotal,
-        olderDuplicatePiOnlyGroupTotal: homeOlderDuplicatePiOnlyGroupTotal,
-        olderDuplicatePiOnlyNewestPiTotal: homeOlderDuplicatePiOnlyNewestPiTotal,
-        olderDuplicateLoomOnlyGroupTotal: homeOlderDuplicateLoomOnlyGroupTotal,
-        olderDuplicateLoomOnlyNewestPiTotal: homeOlderDuplicateLoomOnlyNewestPiTotal,
-        selectableTotal: homeSelectableTotal,
-        selectablePiTotal: getAgentTotal(homeSelectableAgentTotals, 'pi'),
-        selectableLoomTotal: homeSelectableLoomTotal,
-        trashTotal: homeTrashTotal,
-        trashFilterKey: allFilterKey(
-          renderedQuery,
-          renderedWorkspace,
-          renderedModel,
-          renderedProvider,
-          '',
-          renderedAgent,
-        ),
-        deleting: pendingDeleting,
-        deletingAllOlder: filtered.deletingAllOlder,
-        pageDelta: {
-          groups: Math.max(0, beforeStats.groups - afterStats.groups),
-          sessions: Math.max(0, beforeStats.sessions - afterStats.sessions),
-          older: Math.max(0, beforeStats.older - afterStats.older),
-          olderPi: Math.max(0, beforeStats.olderPi - afterStats.olderPi),
-          olderLoom: Math.max(0, beforeStats.olderLoom - afterStats.olderLoom),
-          pi: Math.max(0, beforeStats.pi - afterStats.pi),
-          loom: Math.max(0, beforeStats.loom - afterStats.loom),
-        },
-        pageRemovedTotal: filtered.removed.total,
-        extraSingleDelta: filtered.extraSingleDelta,
-      });
-      homeSessionTotal = counts.groupTotal;
-      homeDuplicateSessionTotal = counts.sessionTotal;
-      homeOlderDuplicateTotal = counts.olderTotal;
-      homeOlderDuplicateAgentTotals = {
-        ...homeOlderDuplicateAgentTotals,
-        pi: counts.olderPiTotal,
-      };
-      homeOlderDuplicateLoomTotal = counts.olderLoomTotal;
-      homeOlderDuplicatePiOnlyGroupTotal = pendingDeleting.pi
-        ? 0
-        : Math.max(
-            0,
-            homeOlderDuplicatePiOnlyGroupTotal -
-              (beforeCollapse.piOnlyGroups - afterCollapse.piOnlyGroups),
-          );
-      homeOlderDuplicatePiOnlyNewestPiTotal = pendingDeleting.pi
-        ? 0
-        : Math.max(
-            0,
-            homeOlderDuplicatePiOnlyNewestPiTotal -
-              (beforeCollapse.piOnlyNewestPi - afterCollapse.piOnlyNewestPi),
-          );
-      homeOlderDuplicateLoomOnlyGroupTotal = pendingDeleting.loom
-        ? 0
-        : Math.max(
-            0,
-            homeOlderDuplicateLoomOnlyGroupTotal -
-              (beforeCollapse.loomOnlyGroups - afterCollapse.loomOnlyGroups),
-          );
-      homeOlderDuplicateLoomOnlyNewestPiTotal = pendingDeleting.loom
-        ? 0
-        : Math.max(
-            0,
-            homeOlderDuplicateLoomOnlyNewestPiTotal -
-              (beforeCollapse.loomOnlyNewestPi - afterCollapse.loomOnlyNewestPi),
-          );
-      homeSelectableTotal = counts.selectableTotal;
-      homeSelectableAgentTotals = {
-        ...homeSelectableAgentTotals,
-        pi: counts.selectablePiTotal,
-      };
-      homeSelectableLoomTotal = counts.selectableLoomTotal;
-      homeTrashTotal = counts.trashTotal;
-      renderHomeList();
-    } else {
-      const effective = applyPendingHomeDeletes(
-        homeState.rows,
-        homeSessionTotal,
-        homeTrashTotal,
-        homeSelectableTotal,
-        getAgentTotal(homeSelectableAgentTotals, 'pi'),
-        homeSelectableLoomTotal,
-        renderedQuery,
-        renderedWorkspace,
-        renderedView,
-        renderedModel,
-        renderedProvider,
-        renderedView === 'active' ? renderedQuickFilter : '',
-        renderedAgent,
-      );
-      homeState.rows = effective.rows;
-      homeSessionTotal = effective.total;
-      homeTrashTotal = effective.trashTotal;
-      homeSelectableTotal = effective.selectableTotal;
-      homeSelectableAgentTotals = {
-        ...homeSelectableAgentTotals,
-        pi: effective.selectablePiTotal,
-      };
-      homeSelectableLoomTotal = effective.selectableLoomTotal;
-      renderHomeList();
-    }
-  } else {
-    syncHomeViewControls();
-    syncHomeSelectionControls();
-  }
-  const shouldArchivePiFiles = !isTrashPurge && archivePiFiles && finalState.includePi;
-  const shouldArchiveDshFiles =
-    !isTrashPurge &&
-    archiveDshFiles &&
-    finalState.includeLoom &&
-    availableDshCount !== null &&
-    availableDshCount > 0;
-  const maxBatchSize = isTrashPurge ? 200 : 100;
-  const payloads: Array<Record<string, unknown>> = isAllMatching
-    ? [
-        {
-          allMatching: true,
-          query: activeQuery,
-          ...(activeWorkspace ? { cwd: activeWorkspace } : {}),
-          ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
-          ...(activeModel ? { model: activeModel } : {}),
-          ...(activeProvider ? { provider: activeProvider } : {}),
-          ...(activeDeleteFilter ? { filter: activeDeleteFilter } : {}),
-          ...(activeAgent ? { agent: activeAgent } : {}),
-          ...(sessionEnvFilter ? { env: sessionEnvFilter } : {}),
-          ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
-          ...(shouldArchiveDshFiles ? { archiveDshFiles: true, archiveLocalFiles: true } : {}),
-        },
-      ]
-    : (() => {
-        const chunks: Array<Record<string, unknown>> = [];
-        for (let offset = 0; offset < targetChosen.length; offset += maxBatchSize) {
-          chunks.push({
-            sessions: targetChosen.slice(offset, offset + maxBatchSize).map((item) => ({
-              key: item.key,
-              sessionId: item.sessionId,
-              sourceId: item.sourceId,
-            })),
-            ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
-            ...(shouldArchiveDshFiles ? { archiveDshFiles: true, archiveLocalFiles: true } : {}),
-          });
-        }
-        return chunks;
-      })();
-  const batchKeys = isAllMatching ? [] : targetChosen.map((item) => item.key);
-  const errorScope = isTrashPurge ? 'action:purge-sessions' : 'action:delete-sessions';
-  const endpoint = isTrashPurge ? '/api/home/sessions/purge' : '/api/home/sessions/delete';
-  homeDeleteQueue = homeDeleteQueue.then(async () => {
-    try {
-      const result: {
-        ok: boolean;
-        deleted: string[];
-        purged: Array<string | { sessionId: string; sourceId: string }>;
-        blocked: string[];
-        activeBlocked: string[];
-        archivedPiCount: number;
-        archivedDshCount: number;
-        piFileErrors: Array<{ sessionId: string; error: string }>;
-        dshFileErrors: Array<{ sessionId: string; error: string }>;
-        agentPurgeErrors: Array<{ agent: string; sessionId: string; error: string }>;
-      } = {
-        ok: true,
-        deleted: [],
-        purged: [],
-        blocked: [],
-        activeBlocked: [],
-        archivedPiCount: 0,
-        archivedDshCount: 0,
-        piFileErrors: [],
-        dshFileErrors: [],
-        agentPurgeErrors: [],
-      };
-      for (const chunkPayload of payloads) {
-        const part = await api<{
-          ok: boolean;
-          deleted?: string[];
-          purged?: Array<string | { sessionId: string; sourceId: string }>;
-          blocked?: string[];
-          activeBlocked?: string[];
-          archivedPiCount?: number;
-          archivedDshCount?: number;
-          piFileErrors?: Array<{ sessionId: string; error: string }>;
-          dshFileErrors?: Array<{ sessionId: string; error: string }>;
-          agentPurgeErrors?: Array<{ agent: string; sessionId: string; error: string }>;
-        }>(endpoint, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(chunkPayload),
-        });
-        if (part.deleted) result.deleted.push(...part.deleted);
-        if (part.purged) result.purged.push(...part.purged);
-        if (part.blocked) result.blocked.push(...part.blocked);
-        if (part.activeBlocked) result.activeBlocked.push(...part.activeBlocked);
-        if (typeof part.archivedPiCount === 'number')
-          result.archivedPiCount += part.archivedPiCount;
-        if (typeof part.archivedDshCount === 'number')
-          result.archivedDshCount += part.archivedDshCount;
-        if (part.piFileErrors) result.piFileErrors.push(...part.piFileErrors);
-        if (part.dshFileErrors) result.dshFileErrors.push(...part.dshFileErrors);
-        if (part.agentPurgeErrors) result.agentPurgeErrors.push(...part.agentPurgeErrors);
-      }
-      if (result.agentPurgeErrors?.length) {
-        const firstReason = result.agentPurgeErrors[0]?.error ?? '';
-        homeEnv.onShowError(
-          new Error(
-            t(
-              `${result.agentPurgeErrors.length} 个本地 Agent 会话未能彻底删除，已保留在回收站中${firstReason ? `：${firstReason}` : '。'}`,
-              `${result.agentPurgeErrors.length} local agent ${result.agentPurgeErrors.length === 1 ? 'session' : 'sessions'} could not be permanently deleted and remain in Trash${firstReason ? `: ${firstReason}` : '.'}`,
-            ),
-          ),
-          errorScope,
-        );
-      } else if (result.piFileErrors?.length) {
-        const firstReason = result.piFileErrors[0]?.error ?? '';
-        homeEnv.onShowError(
-          new Error(
-            t(
-              `${result.piFileErrors.length} 个 Pi 会话文件未能移入回收站${firstReason ? `：${firstReason}` : '。'}`,
-              `${result.piFileErrors.length} Pi session ${result.piFileErrors.length === 1 ? 'file' : 'files'} could not be moved to Trash${firstReason ? `: ${firstReason}` : '.'}`,
-            ),
-          ),
-          errorScope,
-        );
-      } else if (result.dshFileErrors?.length) {
-        const firstReason = result.dshFileErrors[0]?.error ?? '';
-        homeEnv.onShowError(
-          new Error(
-            t(
-              `${result.dshFileErrors.length} 个 DSH 会话目录未能移入回收站${firstReason ? `：${firstReason}` : '。'}`,
-              `${result.dshFileErrors.length} DSH session ${result.dshFileErrors.length === 1 ? 'directory' : 'directories'} could not be moved to Trash${firstReason ? `: ${firstReason}` : '.'}`,
-            ),
-          ),
-          errorScope,
-        );
-      } else if (result.activeBlocked?.length) {
-        const hasPiTarget = isAllMatching
-          ? availablePiCount === null || availablePiCount > 0
-          : targetChosen.some((item) => item.hasPiHistory);
-        const hasDshTarget = isAllMatching
-          ? availableDshCount !== null && availableDshCount > 0
-          : targetChosen.some((item) => item.hasDshHistory);
-        homeEnv.onShowError(
-          new Error(
-            isTrashPurge
-              ? t(
-                  `${result.activeBlocked.length} 个会话仍关联活跃的 Pi 历史来源，暂未永久清空，请先清理对应的活跃 Pi 会话。`,
-                  `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session still has' : 'sessions still have'} active Pi history sources and could not be purged. Remove or clean the active Pi sources first.`,
-                )
-              : hasDshTarget && !hasPiTarget
-                ? t(
-                    `${result.activeBlocked.length} 个会话正在 DSH 进程中运行，无法删除，请先关闭该会话。`,
-                    `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running DSH process and cannot be deleted. Close the session in DSH first.`,
-                  )
-                : hasPiTarget && !hasDshTarget
-                  ? t(
-                      `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法删除，请先在 Pi 中关闭或切换会话。`,
-                      `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi process and cannot be deleted. Close or switch away in Pi first.`,
-                    )
-                  : t(
-                      `${result.activeBlocked.length} 个会话正在 Pi / DSH 进程中运行，无法删除，请先关闭或切换会话。`,
-                      `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi or DSH process and cannot be deleted. Close or switch away first.`,
-                    ),
-          ),
-          errorScope,
-        );
-      } else if (result.blocked?.length) {
-        homeEnv.onShowError(
-          new Error(
-            isTrashPurge
-              ? t(
-                  `${result.blocked.length} 个会话存在正在进行的请求，暂未永久清空。`,
-                  `${result.blocked.length} ${result.blocked.length === 1 ? 'session has' : 'sessions have'} in-flight requests and could not be purged.`,
-                )
-              : t(
-                  `${result.blocked.length} 个会话存在正在进行的请求，暂未移入回收站。`,
-                  `${result.blocked.length} ${result.blocked.length === 1 ? 'session has' : 'sessions have'} in-flight requests and could not be moved to Trash.`,
-                ),
-          ),
-          errorScope,
-        );
-      } else {
-        homeEnv.onClearOperationError(errorScope);
-        const archivedTotal = result.archivedPiCount + result.archivedDshCount;
-        showToast(
-          isTrashPurge
-            ? t('已永久清空所选会话', 'Selected sessions permanently purged')
-            : archivedTotal > 0
-              ? result.archivedDshCount > 0 && result.archivedPiCount === 0
-                ? t(
-                    `已移入回收站（已托管 ${result.archivedDshCount} 个 DSH 会话目录，${trashRetentionDays} 天内可原位恢复）`,
-                    `Moved to Trash (${result.archivedDshCount} DSH session ${result.archivedDshCount === 1 ? 'directory' : 'directories'} archived; restorable for ${trashRetentionDays} days)`,
-                  )
-                : result.archivedPiCount > 0 && result.archivedDshCount === 0
-                  ? t(
-                      `已移入回收站（已托管 ${result.archivedPiCount} 个 Pi 会话文件，${trashRetentionDays} 天内可原位恢复）`,
-                      `Moved to Trash (${result.archivedPiCount} Pi session ${result.archivedPiCount === 1 ? 'file' : 'files'} archived; restorable for ${trashRetentionDays} days)`,
-                    )
-                  : t(
-                      `已移入回收站（已托管 ${archivedTotal} 个本地会话文件，${trashRetentionDays} 天内可原位恢复）`,
-                      `Moved to Trash (${archivedTotal} local session files archived; restorable for ${trashRetentionDays} days)`,
-                    )
-              : t('已移入回收站', 'Moved to Trash'),
-        );
-      }
-    } catch (error) {
-      homeEnv.onShowError(
-        error,
-        errorScope,
-        isTrashPurge ? t('清空回收站', 'Purge Trash') : t('删除会话', 'Delete Sessions'),
-      );
-    } finally {
-      if (isTrashPurge) {
-        if (pendingPurgeOp) {
-          const idx = pendingPurgeAllOps.indexOf(pendingPurgeOp);
-          if (idx >= 0) pendingPurgeAllOps.splice(idx, 1);
-        }
-        for (const key of batchKeys) pendingTrashPurges.delete(key);
-      } else {
-        if (pendingDeleteOp) {
-          const idx = pendingDeleteAllOps.indexOf(pendingDeleteOp);
-          if (idx >= 0) pendingDeleteAllOps.splice(idx, 1);
-        }
-        for (const key of batchKeys) pendingHomeDeletes.delete(key);
-      }
-      await homeEnv.onRefresh();
-      void refreshPi();
-    }
-  });
-}
-
-async function restoreSelectedTrashedSessions(): Promise<void> {
-  if (homeSessionActionPending || homeView !== 'trash') return;
-  const scope = {
-    query: sessionQuery,
-    workspace: sessionWorkspace,
-    model: sessionModelFilter,
-    provider: sessionProviderFilter,
-    agent: sessionAgentFilter,
-  };
-  const allTotal = Math.max(homeSelectableTotal, homeSelectableEntries.length);
-  const isAllMatching = selectAllMatching && allTotal > 0;
-  const chosen = [...selectedHomeSessions.values()];
-  const count = isAllMatching ? allTotal : chosen.length;
-  if (!count) return;
-  const selectablePiTotal = getAgentTotal(homeSelectableAgentTotals, 'pi');
-  const allBreakdown =
-    isAllMatching && selectablePiTotal !== null && homeSelectableLoomTotal !== null
-      ? { piCount: selectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
-      : null;
-  const availablePiCount = isAllMatching
-    ? (allBreakdown?.piCount ?? null)
-    : chosen.filter((item) => item.hasPiHistory).length;
-  const availableLoomCount = isAllMatching
-    ? (allBreakdown?.loomOnlyCount ?? null)
-    : chosen.length - (availablePiCount ?? 0);
-  const showCategoryOptions =
-    (availablePiCount !== null &&
-      availableLoomCount !== null &&
-      availablePiCount > 0 &&
-      availableLoomCount > 0) ||
-    (isAllMatching && allBreakdown === null);
-  const categoryChoice = { loom: true, pi: true };
-  const displayedModelLabel = scope.model
-    ? formatSessionModelLabel(displayModel(scope.model), displayProvider(scope.provider))
-    : '';
-  const displayedAgentLabel = scope.agent ? agentFilterLabel(scope.agent) : '';
-  const filterScopeText = [
-    scope.workspace ? `路径「${workspaceFilterLabel(scope.workspace)}」中` : '',
-    displayedAgentLabel ? `来自「${displayedAgentLabel}」的` : '',
-    displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
-    scope.query ? `匹配「${scope.query}」的` : '',
-  ].join('');
-  const filterScopePartsEn = [
-    scope.workspace ? `in workspace "${workspaceFilterLabel(scope.workspace)}"` : '',
-    displayedAgentLabel ? `from ${displayedAgentLabel}` : '',
-    displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
-    scope.query ? `matching "${scope.query}"` : '',
-  ].filter(Boolean);
-  const filterScopeSuffixEn = filterScopePartsEn.length ? ` ${filterScopePartsEn.join(' ')}` : '';
-  const resolveCategoryState = () => {
-    const includeLoom = showCategoryOptions
-      ? categoryChoice.loom
-      : availableLoomCount === null
-        ? true
-        : availableLoomCount > 0;
-    const includePi = showCategoryOptions
-      ? categoryChoice.pi
-      : availablePiCount === null
-        ? true
-        : availablePiCount > 0;
-    const kind: HomeSessionDeleteKind | null = !showCategoryOptions
-      ? 'all'
-      : includeLoom && includePi
-        ? 'all'
-        : includeLoom
-          ? 'loom'
-          : includePi
-            ? 'pi'
-            : null;
-    const selectedLoomCount = includeLoom ? availableLoomCount : 0;
-    const selectedPiCount = includePi ? availablePiCount : 0;
-    const selectedCount =
-      kind === null
-        ? 0
-        : kind === 'all'
-          ? count
-          : kind === 'loom'
-            ? availableLoomCount
-            : availablePiCount;
-    return {
-      includeLoom,
-      includePi,
-      kind,
-      selectedLoomCount,
-      selectedPiCount,
-      selectedCount,
-    };
-  };
-  const buildBreakdownSuffix = (kind: HomeSessionDeleteKind | null) =>
-    kind === 'all' && allBreakdown
-      ? t(
-          `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`,
-          ` (${allBreakdown.piCount} with Pi history, ${allBreakdown.loomOnlyCount} Loom-only)`,
-        )
-      : '';
-  const buildTargetPhrase = (kind: HomeSessionDeleteKind, selectedCount: number | null) => {
-    if (isAllMatching) {
-      if (kind === 'all') {
-        return t(
-          `回收站中${filterScopeText}全部 ${count} 个会话`,
-          `all ${count} trashed ${count === 1 ? 'session' : 'sessions'}${filterScopeSuffixEn}`,
-        );
-      }
-      const kindLabelZh = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
-      const kindLabelEn =
-        kind === 'loom'
-          ? selectedCount === 1
-            ? 'Loom-only session'
-            : 'Loom-only sessions'
-          : selectedCount === 1
-            ? 'session with Pi history'
-            : 'sessions with Pi history';
-      return t(
-        `回收站中${filterScopeText}${selectedCount !== null ? ` ${selectedCount} 个` : '所有'}${kindLabelZh}`,
-        `${selectedCount !== null ? `${selectedCount} ` : 'all '}trashed ${kindLabelEn}${filterScopeSuffixEn}`,
-      );
-    }
-    if (kind === 'all') {
-      return t(
-        `选中的 ${count} 个回收站会话`,
-        `${count} selected trashed ${count === 1 ? 'session' : 'sessions'}`,
-      );
-    }
-    const kindLabelZh = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
-    const n = selectedCount ?? 0;
-    const kindLabelEn =
-      kind === 'loom'
-        ? n === 1
-          ? 'Loom-only session'
-          : 'Loom-only sessions'
-        : n === 1
-          ? 'session with Pi history'
-          : 'sessions with Pi history';
-    return t(`选中的 ${n} 个${kindLabelZh}`, `${n} selected ${kindLabelEn}`);
-  };
-  const buildStep = (): ConfirmDialogStep => {
-    const state = resolveCategoryState();
-    const optionFields = showCategoryOptions
-      ? {
-          optionsTitle: t('按类型选择要恢复的会话', 'Select session types to restore'),
-          options: [
-            {
-              id: 'loom',
-              label: t('Loom 独占会话', 'Loom-only sessions'),
-              count: availableLoomCount,
-              checked: categoryChoice.loom,
-            },
-            {
-              id: 'pi',
-              label: t('含 Pi 历史会话', 'Sessions with Pi history'),
-              count: availablePiCount,
-              checked: categoryChoice.pi,
-            },
-          ] as ConfirmDialogOption[],
-          onOptionToggle: (id: string, checked: boolean) => {
-            if (id === 'loom') categoryChoice.loom = checked;
-            else if (id === 'pi') categoryChoice.pi = checked;
-          },
-        }
-      : {};
-    if (state.kind === null) {
-      return {
-        title: t('批量恢复会话', 'Restore Sessions'),
-        message: t(
-          '请至少勾选一种要恢复的会话类型。',
-          'Please select at least one session type to restore.',
-        ),
-        ...optionFields,
-        confirmLabel: t('立即恢复', 'Restore Now'),
-        confirmDisabled: true,
-        tone: 'primary',
-      };
-    }
-    const details: string[] = [];
-    if (state.includeLoom) {
-      details.push(
-        t(
-          'Loom 独占会话将回到活跃列表，不会在 7 天到期时被自动清理。',
-          'Loom-only sessions will return to the active list and will not be auto-purged after 7 days.',
-        ),
-      );
-    }
-    if (state.includePi) {
-      details.push(
-        t(
-          '已托管到回收站的 Pi .jsonl 文件将无损原位恢复到原目录（若原路径已有同名文件会跳过并提示）；未托管的会话将从磁盘 Pi 历史重新同步。',
-          'Archived Pi .jsonl files will be restored losslessly to their original paths (existing files will never be overwritten); unarchived Pi sessions will re-sync from disk.',
-        ),
-      );
-    }
-    return {
-      title: t('批量恢复会话', 'Restore Sessions'),
-      message: t(
-        `确定恢复${buildTargetPhrase(state.kind, state.selectedCount)}？${buildBreakdownSuffix(state.kind)}`,
-        `Restore ${buildTargetPhrase(state.kind, state.selectedCount)}?${buildBreakdownSuffix(state.kind)}`,
-      ),
-      ...optionFields,
-      details,
-      confirmLabel: t('立即恢复', 'Restore Now'),
-      tone: 'primary',
-    };
-  };
-  if (!(await confirmDialog([buildStep]))) return;
-  const finalState = resolveCategoryState();
-  if (finalState.kind === null) return;
-  const selectedKind = finalState.kind;
-  const targetChosen = isAllMatching
-    ? []
-    : chosen.filter((item) => (item.hasPiHistory ? finalState.includePi : finalState.includeLoom));
-  if (!isAllMatching && !targetChosen.length) return;
-  const payload = isAllMatching
-    ? {
-        allMatching: true,
-        query: scope.query,
-        ...(scope.workspace ? { cwd: scope.workspace } : {}),
-        ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
-        ...(scope.model ? { model: scope.model } : {}),
-        ...(scope.provider ? { provider: scope.provider } : {}),
-        ...(scope.agent ? { agent: scope.agent } : {}),
-        ...(sessionEnvFilter ? { env: sessionEnvFilter } : {}),
-      }
-    : {
-        sessions: targetChosen.map((item) => ({
-          key: item.key,
-          sessionId: item.sessionId,
-          sourceId: item.sourceId,
-        })),
-      };
-  const errorScope = 'action:restore-sessions';
-  homeSessionActionPending = true;
-  selectAllMatching = false;
-  selectedHomeSessions.clear();
-  syncHomeSelectionControls();
-  try {
-    const result = await api<{
-      ok: boolean;
-      restored?: Array<{
-        key: string;
-        sessionId: string;
-        piFileRestored?: boolean;
-        dshFileRestored?: boolean;
-      }>;
-      failed?: Array<{ key: string; sessionId: string; error: string }>;
-      restoredFromArchiveCount?: number;
-    }>('/api/home/sessions/restore', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const restoredCount = result.restored?.length ?? 0;
-    const failedCount = result.failed?.length ?? 0;
-    const archivedCount = result.restoredFromArchiveCount ?? 0;
-    const dshArchivedRestored = result.restored?.filter((r) => r.dshFileRestored).length ?? 0;
-    const piArchivedRestored = result.restored?.filter((r) => r.piFileRestored).length ?? 0;
-    if (failedCount > 0) {
-      const firstReason = result.failed?.[0]?.error ?? '';
-      homeEnv.onShowError(
-        new Error(
-          restoredCount > 0
-            ? t(
-                `已恢复 ${restoredCount} 个会话，另有 ${failedCount} 个未能恢复${firstReason ? `：${firstReason}` : '。'}`,
-                `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'}, but ${failedCount} failed${firstReason ? `: ${firstReason}` : '.'}`,
-              )
-            : t(
-                `${failedCount} 个会话未能恢复${firstReason ? `：${firstReason}` : '。'}`,
-                `${failedCount} ${failedCount === 1 ? 'session' : 'sessions'} could not be restored${firstReason ? `: ${firstReason}` : '.'}`,
-              ),
-        ),
-        errorScope,
-      );
-    } else {
-      homeEnv.onClearOperationError(errorScope);
-      showToast(
-        archivedCount > 0
-          ? dshArchivedRestored > 0 && piArchivedRestored === 0
-            ? t(
-                `已恢复 ${restoredCount} 个会话（其中 ${dshArchivedRestored} 个 DSH 会话目录已原位恢复）`,
-                `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'} (${dshArchivedRestored} DSH ${dshArchivedRestored === 1 ? 'directory' : 'directories'} restored in place)`,
-              )
-            : t(
-                `已恢复 ${restoredCount} 个会话（其中 ${archivedCount} 个本地会话文件已原位恢复）`,
-                `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'} (${archivedCount} local ${archivedCount === 1 ? 'file' : 'files'} restored in place)`,
-              )
-          : t(
-              `已恢复 ${restoredCount} 个会话`,
-              `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'}`,
-            ),
-      );
-    }
-    await homeEnv.onRefresh();
-    void refreshPi();
-  } catch (error) {
-    homeEnv.onShowError(error, errorScope, t('批量恢复会话', 'Restore Sessions'));
-  } finally {
-    homeSessionActionPending = false;
-    syncHomeSelectionControls();
-  }
-}
-
-async function restoreTrashedSession(target: {
-  key: string;
-  sessionId: string;
-  sourceId: string | null;
-}): Promise<void> {
-  if (homeSessionActionPending) return;
-  const errorScope = `action:restore-session:${target.key}`;
-  homeSessionActionPending = true;
-  syncHomeSelectionControls();
-  try {
-    const result = await api<{ ok: boolean; piFileRestored?: boolean; dshFileRestored?: boolean }>(
-      '/api/home/sessions/restore',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(target),
-      },
-    );
-    homeEnv.onClearOperationError(errorScope);
-    showToast(
-      result.dshFileRestored
-        ? t(
-            '已将 DSH 会话目录原位恢复并重新同步',
-            'DSH session directory restored in place and re-synced',
-          )
-        : result.piFileRestored
-          ? t(
-              '已将 Pi 会话文件原位恢复并重新同步',
-              'Pi session file restored in place and re-synced',
-            )
-          : t('会话已恢复', 'Session restored'),
-    );
-    await homeEnv.onRefresh();
-    void refreshPi();
-  } catch (error) {
-    homeEnv.onShowError(error, errorScope, t('恢复会话', 'Restore Session'));
-  } finally {
-    homeSessionActionPending = false;
-    syncHomeSelectionControls();
+    checkbox.disabled = homeUi.homeSessionActionPending;
   }
 }
 
@@ -2814,48 +573,48 @@ function syncSessionSearchClear(): void {
 }
 
 function applySessionSearch(raw: string): void {
-  if (sessionSearchTimer !== undefined) {
-    clearTimeout(sessionSearchTimer);
-    sessionSearchTimer = undefined;
+  if (homeUi.sessionSearchTimer !== undefined) {
+    clearTimeout(homeUi.sessionSearchTimer);
+    homeUi.sessionSearchTimer = undefined;
   }
   syncSessionSearchClear();
   const next = raw.trim();
-  if (next === sessionQuery) return;
-  sessionQuery = next;
-  selectAllMatching = false;
-  selectOlderDuplicatesMatching = false;
-  selectedHomeSessions.clear();
-  sessionPage = 0;
+  if (next === homeUi.sessionQuery) return;
+  homeUi.sessionQuery = next;
+  homeUi.selectAllMatching = false;
+  homeUi.selectOlderDuplicatesMatching = false;
+  homeUi.selectedHomeSessions.clear();
+  homeUi.sessionPage = 0;
   void homeEnv.onRefresh();
 }
 
 function scheduleSessionSearch(): void {
   const { sessionSearchInput } = controls();
   syncSessionSearchClear();
-  if (sessionSearchTimer !== undefined) clearTimeout(sessionSearchTimer);
-  sessionSearchTimer = setTimeout(() => {
-    sessionSearchTimer = undefined;
+  if (homeUi.sessionSearchTimer !== undefined) clearTimeout(homeUi.sessionSearchTimer);
+  homeUi.sessionSearchTimer = setTimeout(() => {
+    homeUi.sessionSearchTimer = undefined;
     applySessionSearch(sessionSearchInput.value);
   }, 200);
 }
 
 function renderSessionSort(): void {
   for (const { key, id } of sessionSortColumns) {
-    const active = sessionSort === key;
+    const active = homeUi.sessionSort === key;
     el(id).setAttribute(
       'aria-sort',
-      active ? (sessionDir === 'asc' ? 'ascending' : 'descending') : 'none',
+      active ? (homeUi.sessionDir === 'asc' ? 'ascending' : 'descending') : 'none',
     );
   }
 }
 
 function changeSessionSort(key: SessionSort): void {
-  if (sessionSort === key) sessionDir = sessionDir === 'desc' ? 'asc' : 'desc';
+  if (homeUi.sessionSort === key) homeUi.sessionDir = homeUi.sessionDir === 'desc' ? 'asc' : 'desc';
   else {
-    sessionSort = key;
-    sessionDir = 'desc';
+    homeUi.sessionSort = key;
+    homeUi.sessionDir = 'desc';
   }
-  sessionPage = 0;
+  homeUi.sessionPage = 0;
   renderSessionSort();
   void homeEnv.onRefresh();
 }
@@ -2898,22 +657,21 @@ export function initHomeControls(): void {
 
   elements.sessionWorkspaceSelect.addEventListener('change', () => {
     const next = elements.sessionWorkspaceSelect.value.trim();
-    if (next === sessionWorkspace) return;
-    sessionWorkspace = next;
-    selectAllMatching = false;
-    selectOlderDuplicatesMatching = false;
-    selectedHomeSessions.clear();
-    sessionPage = 0;
-    elements.sessionWorkspaceSelect.title = sessionWorkspace
-      ? workspaceFilterLabel(sessionWorkspace)
+    if (next === homeUi.sessionWorkspace) return;
+    homeUi.sessionWorkspace = next;
+    homeUi.selectAllMatching = false;
+    homeUi.selectOlderDuplicatesMatching = false;
+    homeUi.selectedHomeSessions.clear();
+    homeUi.sessionPage = 0;
+    elements.sessionWorkspaceSelect.title = homeUi.sessionWorkspace
+      ? workspaceFilterLabel(homeUi.sessionWorkspace)
       : t('全部路径', 'All Workspaces');
     syncHomeSelectionControls();
     renderHomeOverview();
-    if (sessionWorkspace || sessionAgentFilter) {
-      refreshScopedOverview(sessionWorkspace, sessionAgentFilter);
+    if (homeUi.sessionWorkspace || homeUi.sessionAgentFilter) {
+      refreshScopedOverview(homeUi.sessionWorkspace, homeUi.sessionAgentFilter);
     } else {
-      scopedOverviewController?.abort();
-      scopedOverviewController = undefined;
+      abortScopedOverview();
     }
     void homeEnv.onRefresh();
   });
@@ -2921,21 +679,22 @@ export function initHomeControls(): void {
   elements.sessionAgentSelect?.addEventListener('change', () => {
     const raw = elements.sessionAgentSelect?.value.trim() ?? '';
     const parsed = parseAgentSelectValue(raw);
-    if (parsed.agent === sessionAgentFilter && parsed.env === sessionEnvFilter) return;
-    sessionAgentFilter = parsed.agent;
-    sessionEnvFilter = parsed.env;
-    selectAllMatching = false;
-    selectOlderDuplicatesMatching = false;
-    selectedHomeSessions.clear();
-    sessionPage = 0;
+    if (parsed.agent === homeUi.sessionAgentFilter && parsed.env === homeUi.sessionEnvFilter) {
+      return;
+    }
+    homeUi.sessionAgentFilter = parsed.agent;
+    homeUi.sessionEnvFilter = parsed.env;
+    homeUi.selectAllMatching = false;
+    homeUi.selectOlderDuplicatesMatching = false;
+    homeUi.selectedHomeSessions.clear();
+    homeUi.sessionPage = 0;
     renderAgentFilterControl();
     syncHomeSelectionControls();
     renderHomeOverview();
-    if (sessionWorkspace || sessionAgentFilter) {
-      refreshScopedOverview(sessionWorkspace, sessionAgentFilter);
+    if (homeUi.sessionWorkspace || homeUi.sessionAgentFilter) {
+      refreshScopedOverview(homeUi.sessionWorkspace, homeUi.sessionAgentFilter);
     } else {
-      scopedOverviewController?.abort();
-      scopedOverviewController = undefined;
+      abortScopedOverview();
     }
     void homeEnv.onRefresh();
   });
@@ -2948,49 +707,54 @@ export function initHomeControls(): void {
   });
 
   elements.selectAllSessions.addEventListener('change', () => {
-    if (homeSessionActionPending) {
+    if (homeUi.homeSessionActionPending) {
       syncHomeSelectionControls();
       return;
     }
-    const pageTotal = homeSelectableEntries.length;
-    const allTotal = Math.max(homeSelectableTotal, pageTotal);
-    const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
-    const pageAllSelected = pageTotal > 0 && selectedHomeSessions.size === pageTotal;
-    if (selectAllMatching || selectOlderDuplicatesMatching) {
-      selectAllMatching = false;
-      selectOlderDuplicatesMatching = false;
-      selectedHomeSessions.clear();
+    const pageTotal = homeUi.homeSelectableEntries.length;
+    const allTotal = Math.max(homeUi.homeSelectableTotal, pageTotal);
+    const inDuplicateMode =
+      homeUi.homeView === 'active' && homeUi.sessionQuickFilter === 'duplicates';
+    const pageAllSelected = pageTotal > 0 && homeUi.selectedHomeSessions.size === pageTotal;
+    if (homeUi.selectAllMatching || homeUi.selectOlderDuplicatesMatching) {
+      homeUi.selectAllMatching = false;
+      homeUi.selectOlderDuplicatesMatching = false;
+      homeUi.selectedHomeSessions.clear();
     } else if (!inDuplicateMode && pageTotal === 0 && allTotal > 0) {
-      selectAllMatching = true;
+      homeUi.selectAllMatching = true;
     } else if (!inDuplicateMode && pageAllSelected && allTotal > pageTotal) {
-      selectAllMatching = true;
-      for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
+      homeUi.selectAllMatching = true;
+      for (const item of homeUi.homeSelectableEntries) {
+        homeUi.selectedHomeSessions.set(item.key, item);
+      }
     } else if (pageAllSelected) {
-      selectedHomeSessions.clear();
+      homeUi.selectedHomeSessions.clear();
     } else {
-      selectAllMatching = false;
-      for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
+      homeUi.selectAllMatching = false;
+      for (const item of homeUi.homeSelectableEntries) {
+        homeUi.selectedHomeSessions.set(item.key, item);
+      }
     }
     syncHomeSelectionControls();
   });
 
   elements.restoreSessionsButton?.addEventListener('click', () => {
-    void restoreSelectedTrashedSessions();
+    void restoreSelectedTrashedSessions(actionCallbacks());
   });
 
   elements.deleteSessionsButton.addEventListener('click', () => {
-    void deleteSelectedHomeSessions();
+    void deleteSelectedHomeSessions(actionCallbacks());
   });
 
   elements.sessionSearchInput.addEventListener('compositionstart', () => {
-    sessionSearchComposing = true;
+    homeUi.sessionSearchComposing = true;
   });
   elements.sessionSearchInput.addEventListener('compositionend', () => {
-    sessionSearchComposing = false;
+    homeUi.sessionSearchComposing = false;
     scheduleSessionSearch();
   });
   elements.sessionSearchInput.addEventListener('input', () => {
-    if (sessionSearchComposing) {
+    if (homeUi.sessionSearchComposing) {
       syncSessionSearchClear();
       return;
     }
@@ -3002,7 +766,10 @@ export function initHomeControls(): void {
   elements.sessionSearchInput.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
       applySessionSearch(elements.sessionSearchInput.value);
-    } else if (event.key === 'Escape' && (elements.sessionSearchInput.value || sessionQuery)) {
+    } else if (
+      event.key === 'Escape' &&
+      (elements.sessionSearchInput.value || homeUi.sessionQuery)
+    ) {
       elements.sessionSearchInput.value = '';
       applySessionSearch('');
     }
@@ -3017,293 +784,6 @@ export function initHomeControls(): void {
   for (const { key, id } of sessionSortColumns)
     el(id).addEventListener('click', () => changeSessionSort(key));
   renderSessionSort();
-}
-
-function homePageCapturedCount(): number {
-  return homeState.rows?.reduce((sum, row) => sum + row.requests, 0) ?? 0;
-}
-
-export function homeVisibleHistoryCount(): number {
-  if (homeState.rows !== undefined) {
-    if (homePiHistoryTotal !== null) return Math.max(0, homePiHistoryTotal);
-    return Math.max(0, getAgentTotal(homeSelectableAgentTotals, 'pi') ?? 0);
-  }
-  return piState.sources.filter((source) => !source.hidden).length;
-}
-
-export function activeHomeWorkspace(): string {
-  return sessionWorkspace;
-}
-
-export function activeHomeWorkspaceLabel(): string {
-  return sessionWorkspace ? workspaceFilterLabel(sessionWorkspace) : '';
-}
-
-export function activeHomeAgent(): HomeSessionAgentFilter {
-  return sessionAgentFilter;
-}
-
-export function activeHomeAgentLabel(): string {
-  return sessionAgentFilter ? agentFilterLabel(sessionAgentFilter) : '';
-}
-
-function fullOverviewHasCwd(totals: HomeCostTotal[] | null): boolean {
-  if (!totals) return false;
-  if (homeState.overviewHasCwd) return true;
-  return totals.some((item) => typeof item.cwd === 'string' && item.cwd.trim().length > 0);
-}
-
-function fullOverviewHasAgent(totals: HomeCostTotal[] | null): boolean {
-  if (!totals) return false;
-  if (homeState.overviewHasAgent) return true;
-  return totals.some((item) => typeof item.agent === 'string' && item.agent.trim().length > 0);
-}
-
-export function scopedHomeCostState(): {
-  totals: HomeCostTotal[] | null;
-  stale: boolean;
-  generatedAt: string | null;
-} {
-  if (!sessionWorkspace && !sessionAgentFilter) {
-    return {
-      totals: homeState.costTotals,
-      stale: homeState.costStale,
-      generatedAt: homeState.overviewGeneratedAt,
-    };
-  }
-  const cacheKey = overviewScopeKey(sessionWorkspace, sessionAgentFilter);
-  const cached = scopedOverviewCache.get(cacheKey);
-  if (cached) {
-    return {
-      totals: cached.totals,
-      stale: cached.stale,
-      generatedAt: cached.generatedAt,
-    };
-  }
-  if (
-    homeState.costTotals === null ||
-    (sessionWorkspace && !fullOverviewHasCwd(homeState.costTotals)) ||
-    (sessionAgentFilter && !fullOverviewHasAgent(homeState.costTotals))
-  ) {
-    return {
-      totals: null,
-      stale: false,
-      generatedAt: homeState.overviewGeneratedAt,
-    };
-  }
-  if (
-    localFilteredOverviewMemo &&
-    localFilteredOverviewMemo.source === homeState.costTotals &&
-    localFilteredOverviewMemo.workspace === sessionWorkspace &&
-    localFilteredOverviewMemo.agent === sessionAgentFilter
-  ) {
-    return {
-      totals: localFilteredOverviewMemo.result,
-      stale: homeState.costStale,
-      generatedAt: homeState.overviewGeneratedAt,
-    };
-  }
-  const filtered = homeState.costTotals.filter((item) => {
-    if (sessionWorkspace) {
-      const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : '';
-      if (sessionWorkspace === noWorkspaceFilter ? Boolean(cwd) : cwd !== sessionWorkspace) {
-        return false;
-      }
-    }
-    if (sessionAgentFilter) {
-      const itemAgent = typeof item.agent === 'string' && item.agent ? item.agent : 'proxy';
-      if (itemAgent !== sessionAgentFilter) return false;
-    }
-    return true;
-  });
-  localFilteredOverviewMemo = {
-    source: homeState.costTotals,
-    workspace: sessionWorkspace,
-    agent: sessionAgentFilter,
-    result: filtered,
-  };
-  return {
-    totals: filtered,
-    stale: homeState.costStale,
-    generatedAt: homeState.overviewGeneratedAt,
-  };
-}
-
-export function scopedHomeCostTotals(): HomeCostTotal[] | null {
-  return scopedHomeCostState().totals;
-}
-
-function refreshScopedOverview(workspace: string, agent: HomeSessionAgentFilter): void {
-  if ((!workspace && !agent) || homeState.overviewAvailable === false) return;
-  scopedOverviewController?.abort();
-  const controller = newAbortController();
-  scopedOverviewController = controller;
-  const seq = ++scopedOverviewSeq;
-  const revision = homeState.snapshotRevision;
-  const queryParts: string[] = [];
-  if (workspace) queryParts.push(`cwd=${encodeURIComponent(workspace)}`);
-  if (agent) queryParts.push(`agent=${encodeURIComponent(agent)}`);
-  const cacheKey = overviewScopeKey(workspace, agent);
-  void api<{
-    totals: HomeCostTotal[] | null;
-    generatedAt: string | null;
-    stale: boolean;
-    error: string | null;
-  }>(
-    `/api/home/overview?${queryParts.join('&')}`,
-    controller ? { signal: controller.signal } : undefined,
-  )
-    .then((snapshot) => {
-      if (seq !== scopedOverviewSeq || revision !== homeState.snapshotRevision) return;
-      if (Array.isArray(snapshot.totals)) {
-        scopedOverviewCache.set(cacheKey, {
-          totals: snapshot.totals,
-          generatedAt: snapshot.generatedAt,
-          stale: snapshot.stale,
-        });
-        if (sessionWorkspace === workspace && sessionAgentFilter === agent) renderHomeOverview();
-      }
-    })
-    .catch(() => {
-      // Ignore aborts or legacy servers without scoped overview support; local filtered totals remain intact.
-    })
-    .finally(() => {
-      if (scopedOverviewController === controller) {
-        scopedOverviewController = undefined;
-      }
-    });
-}
-
-export function renderHomeOverview(): void {
-  if (homeState.rows !== undefined || !homeState.pageReady)
-    renderOverview([], [], true, [], homePageCapturedCount());
-  else renderHomeList();
-}
-
-function refreshHomeCostSnapshot(): void {
-  if (homeState.snapshotRequested || homeState.costTotals !== null) return;
-  homeState.snapshotRequested = true;
-  const revision = homeState.snapshotRevision;
-  void api<HomeCostTotal[] | null>('/api/cost-totals/snapshot')
-    .then((snapshot) => {
-      if (
-        revision === homeState.snapshotRevision &&
-        homeState.overviewAvailable !== true &&
-        homeState.costTotals === null &&
-        Array.isArray(snapshot)
-      ) {
-        homeState.costTotals = snapshot;
-        homeState.costStale = true;
-        renderHomeOverview();
-      }
-    })
-    .catch(() => {});
-}
-
-function refreshLegacyHomeCosts(): void {
-  refreshHomeCostSnapshot();
-  if (homeState.costPending) return;
-  // 旧接口的全量计算只在数据变化时触发，另加 30 秒的兜底刷新。
-  const costKey = JSON.stringify([
-    homeEnv.getRecords().map((item) => [item.id, item.cost?.amount ?? null]),
-    piState.sources.map((item) => [item.id, item.hidden, item.replies ?? 0, item.totalTokens ?? 0]),
-  ]);
-  if (homeState.costKey === costKey && Date.now() - homeState.costFetchedAt < 30_000) return;
-  homeState.costKey = costKey;
-  homeState.costFetchedAt = Date.now();
-  homeState.costPending = true;
-  const revision = homeState.snapshotRevision;
-  void api<HomeCostTotal[] | null>('/api/cost-totals')
-    .then(
-      (totals) => {
-        if (revision !== homeState.snapshotRevision) return;
-        const next = Array.isArray(totals) ? totals : homeState.costTotals;
-        const stale = !Array.isArray(totals) && next !== null;
-        const changed =
-          homeState.costError ||
-          homeState.costStale !== stale ||
-          JSON.stringify(homeState.costTotals) !== JSON.stringify(next);
-        homeState.costTotals = next;
-        homeState.costError = false;
-        homeState.costStale = stale;
-        if (changed) renderHomeOverview();
-      },
-      () => {
-        if (revision !== homeState.snapshotRevision) return;
-        homeState.costKey = '';
-        homeState.costError = true;
-        homeState.costStale = homeState.costTotals !== null;
-        renderHomeOverview();
-      },
-    )
-    .finally(() => {
-      homeState.costPending = false;
-    });
-}
-
-export function refreshHomeCosts(): void {
-  if (homeState.overviewAvailable === false) {
-    refreshLegacyHomeCosts();
-    return;
-  }
-  if (sessionWorkspace || sessionAgentFilter) {
-    refreshScopedOverview(sessionWorkspace, sessionAgentFilter);
-  }
-  if (homeState.overviewPending || Date.now() < homeState.overviewRetryAt) return;
-  homeState.overviewPending = true;
-  const revision = homeState.snapshotRevision;
-  void api<{
-    totals: HomeCostTotal[] | null;
-    generatedAt: string | null;
-    stale: boolean;
-    hasCwd?: boolean;
-    hasAgent?: boolean;
-    error: string | null;
-  }>('/api/home/overview')
-    .then((snapshot) => {
-      if (revision !== homeState.snapshotRevision) return;
-      homeState.overviewAvailable = true;
-      homeState.overviewRetryAt = 0;
-      const nextHasCwd =
-        snapshot.hasCwd === true ||
-        Boolean(snapshot.totals?.some((item) => typeof item.cwd === 'string' && item.cwd.trim()));
-      const nextHasAgent =
-        snapshot.hasAgent === true ||
-        Boolean(
-          snapshot.totals?.some((item) => typeof item.agent === 'string' && item.agent.trim()),
-        );
-      const changed =
-        homeState.overviewHasCwd !== nextHasCwd ||
-        homeState.overviewHasAgent !== nextHasAgent ||
-        homeState.costStale !== snapshot.stale ||
-        homeState.costError !== Boolean(snapshot.error) ||
-        homeState.overviewGeneratedAt !== snapshot.generatedAt ||
-        JSON.stringify(homeState.costTotals) !== JSON.stringify(snapshot.totals);
-      homeState.overviewHasCwd = nextHasCwd;
-      homeState.overviewHasAgent = nextHasAgent;
-      homeState.costTotals = snapshot.totals;
-      homeState.costStale = snapshot.stale;
-      homeState.costError = Boolean(snapshot.error);
-      homeState.overviewGeneratedAt = snapshot.generatedAt;
-      if (changed) renderHomeOverview();
-    })
-    .catch((error) => {
-      if (revision !== homeState.snapshotRevision) return;
-      if (error instanceof ApiResponseError && error.status === 404) {
-        homeState.overviewAvailable = false;
-        refreshLegacyHomeCosts();
-        return;
-      }
-      homeState.overviewAvailable = undefined;
-      homeState.overviewRetryAt = Date.now() + 5_000;
-      homeState.costError = true;
-      homeState.costStale = homeState.costTotals !== null;
-      refreshHomeCostSnapshot();
-      renderHomeOverview();
-    })
-    .finally(() => {
-      homeState.overviewPending = false;
-    });
 }
 
 export function refreshSessionTimes(): void {
@@ -3329,48 +809,48 @@ export function refreshSessionTimes(): void {
 }
 
 function requestSessionPage(next: number): void {
-  if (sessionPageRequestPending) return;
-  const pages = Math.max(1, Math.ceil(homeSessionTotal / sessionsPerPage));
-  sessionPage = Math.max(0, Math.min(pages - 1, next));
-  sessionPageRequestPending = true;
+  if (homeUi.sessionPageRequestPending) return;
+  const pages = Math.max(1, Math.ceil(homeUi.homeSessionTotal / sessionsPerPage));
+  homeUi.sessionPage = Math.max(0, Math.min(pages - 1, next));
+  homeUi.sessionPageRequestPending = true;
   try {
     void Promise.resolve(homeEnv.onRefresh())
       .catch(() => {})
       .finally(() => {
-        sessionPageRequestPending = false;
+        homeUi.sessionPageRequestPending = false;
       });
   } catch (error) {
-    sessionPageRequestPending = false;
+    homeUi.sessionPageRequestPending = false;
     throw error;
   }
 }
 
 function renderSessionPagination(): void {
-  const pages = Math.max(1, Math.ceil(homeSessionTotal / sessionsPerPage));
+  const pages = Math.max(1, Math.ceil(homeUi.homeSessionTotal / sessionsPerPage));
   const pagination = el('session-pagination');
   pagination.replaceChildren();
-  if (homeSessionTotal > sessionsPerPage) {
+  if (homeUi.homeSessionTotal > sessionsPerPage) {
     const first = node('button', t('首页', 'First'));
     first.type = 'button';
-    first.disabled = sessionPage === 0;
+    first.disabled = homeUi.sessionPage === 0;
     first.addEventListener('click', () => {
       requestSessionPage(0);
     });
     const previous = node('button', t('上一页', 'Prev'));
     previous.type = 'button';
-    previous.disabled = sessionPage === 0;
+    previous.disabled = homeUi.sessionPage === 0;
     previous.addEventListener('click', () => {
-      requestSessionPage(sessionPage - 1);
+      requestSessionPage(homeUi.sessionPage - 1);
     });
     const next = node('button', t('下一页', 'Next'));
     next.type = 'button';
-    next.disabled = sessionPage === pages - 1;
+    next.disabled = homeUi.sessionPage === pages - 1;
     next.addEventListener('click', () => {
-      requestSessionPage(sessionPage + 1);
+      requestSessionPage(homeUi.sessionPage + 1);
     });
     const last = node('button', t('尾页', 'Last'));
     last.type = 'button';
-    last.disabled = sessionPage === pages - 1;
+    last.disabled = homeUi.sessionPage === pages - 1;
     last.addEventListener('click', () => {
       requestSessionPage(pages - 1);
     });
@@ -3404,7 +884,13 @@ function renderSessionPagination(): void {
     pagination.append(
       first,
       previous,
-      node('span', t(`第 ${sessionPage + 1} / ${pages} 页`, `Page ${sessionPage + 1} / ${pages}`)),
+      node(
+        'span',
+        t(
+          `第 ${homeUi.sessionPage + 1} / ${pages} 页`,
+          `Page ${homeUi.sessionPage + 1} / ${pages}`,
+        ),
+      ),
       next,
       last,
       label,
@@ -3426,52 +912,53 @@ function renderHomeSummary(): void {
   renderSessionModelFilterChip();
   const staleSuffix = homeState.rowsStale ? t('（更新中）', ' (updating)') : '';
   const hasActiveFilter = Boolean(
-    sessionQuery ||
-      sessionModelFilter ||
-      sessionProviderFilter ||
-      sessionWorkspace ||
-      sessionAgentFilter ||
-      sessionEnvFilter ||
-      (homeView === 'active' && sessionQuickFilter !== ''),
+    homeUi.sessionQuery ||
+      homeUi.sessionModelFilter ||
+      homeUi.sessionProviderFilter ||
+      homeUi.sessionWorkspace ||
+      homeUi.sessionAgentFilter ||
+      homeUi.sessionEnvFilter ||
+      (homeUi.homeView === 'active' && homeUi.sessionQuickFilter !== ''),
   );
-  const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
+  const inDuplicateMode =
+    homeUi.homeView === 'active' && homeUi.sessionQuickFilter === 'duplicates';
   el('session-count').textContent =
-    homeView === 'trash'
+    homeUi.homeView === 'trash'
       ? hasActiveFilter
         ? t(
-            `回收站找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`,
-            `${homeSessionTotal} matching ${homeSessionTotal === 1 ? 'session' : 'sessions'} in Trash${staleSuffix}`,
+            `回收站找到 ${homeUi.homeSessionTotal} 个匹配会话${staleSuffix}`,
+            `${homeUi.homeSessionTotal} matching ${homeUi.homeSessionTotal === 1 ? 'session' : 'sessions'} in Trash${staleSuffix}`,
           )
         : t(
-            `回收站 ${homeSessionTotal} 个会话${staleSuffix}`,
-            `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'} in Trash${staleSuffix}`,
+            `回收站 ${homeUi.homeSessionTotal} 个会话${staleSuffix}`,
+            `${homeUi.homeSessionTotal} ${homeUi.homeSessionTotal === 1 ? 'session' : 'sessions'} in Trash${staleSuffix}`,
           )
       : inDuplicateMode
         ? t(
-            `找到 ${homeSessionTotal} 组重复标题（共 ${homeDuplicateSessionTotal} 个会话）${staleSuffix}`,
-            `${homeSessionTotal} duplicate title ${homeSessionTotal === 1 ? 'group' : 'groups'} (${homeDuplicateSessionTotal} ${homeDuplicateSessionTotal === 1 ? 'session' : 'sessions'})${staleSuffix}`,
+            `找到 ${homeUi.homeSessionTotal} 组重复标题（共 ${homeUi.homeDuplicateSessionTotal} 个会话）${staleSuffix}`,
+            `${homeUi.homeSessionTotal} duplicate title ${homeUi.homeSessionTotal === 1 ? 'group' : 'groups'} (${homeUi.homeDuplicateSessionTotal} ${homeUi.homeDuplicateSessionTotal === 1 ? 'session' : 'sessions'})${staleSuffix}`,
           )
         : hasActiveFilter
           ? t(
-              `找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`,
-              `${homeSessionTotal} matching ${homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
+              `找到 ${homeUi.homeSessionTotal} 个匹配会话${staleSuffix}`,
+              `${homeUi.homeSessionTotal} matching ${homeUi.homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
             )
           : t(
-              `${homeSessionTotal} 个会话${staleSuffix}`,
-              `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
+              `${homeUi.homeSessionTotal} 个会话${staleSuffix}`,
+              `${homeUi.homeSessionTotal} ${homeUi.homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
             );
   const list = el('sessions');
   list.replaceChildren();
-  homeSelectableEntries = [];
-  homeRowCheckboxes = new Map();
-  homeRowElements = new Map();
-  homeGroupCheckboxes = new Map();
+  homeUi.homeSelectableEntries = [];
+  homeUi.homeRowCheckboxes = new Map();
+  homeUi.homeRowElements = new Map();
+  homeUi.homeGroupCheckboxes = new Map();
 
   const makeSelectionEntry = (data: HomeSessionRow): HomeSelectionEntry => {
     const localAgentHistory: Partial<Record<KnownAgentId, boolean>> = {};
     for (const spec of CLI_PURGE_AGENT_SPECS) {
       localAgentHistory[spec.id] =
-        homeView === 'trash'
+        homeUi.homeView === 'trash'
           ? data.trashKind === 'agent' &&
             (data.agentSource?.agent === spec.id || data.client === spec.id)
           : data.agentSource?.status === 'available' && data.agentSource?.agent === spec.id;
@@ -3481,9 +968,9 @@ function renderHomeSummary(): void {
       sessionId: data.sessionId,
       sourceId: data.sourceId,
       hasPiHistory:
-        homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
+        homeUi.homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
       hasDshHistory:
-        homeView === 'trash'
+        homeUi.homeView === 'trash'
           ? data.trashKind === 'dsh' || data.trashKind === 'agent'
           : (data.dshSource?.status === 'available' && data.dshSource?.backend === 'jsonl') ||
             (data.agentSource?.status === 'available' &&
@@ -3501,7 +988,7 @@ function renderHomeSummary(): void {
       alreadyRegistered?: boolean;
     } = {},
   ): HTMLElement => {
-    const isDeleted = data.loomDeleted === true || homeView === 'trash';
+    const isDeleted = data.loomDeleted === true || homeUi.homeView === 'trash';
     const row = node(
       'tr',
       undefined,
@@ -3520,7 +1007,7 @@ function renderHomeSummary(): void {
     const selectCell = node('td', undefined, 'session-select-col');
     const checkbox = node('input');
     checkbox.type = 'checkbox';
-    const canSelect = homeView === 'trash' ? isDeleted : !isDeleted;
+    const canSelect = homeUi.homeView === 'trash' ? isDeleted : !isDeleted;
     if (!canSelect) {
       checkbox.disabled = true;
       checkbox.setAttribute(
@@ -3530,25 +1017,25 @@ function renderHomeSummary(): void {
     } else {
       addClass(selectCell, 'is-clickable');
       const entry = makeSelectionEntry(data);
-      if (!options.alreadyRegistered) homeSelectableEntries.push(entry);
-      homeRowCheckboxes.set(data.key, checkbox);
-      homeRowElements.set(data.key, row);
-      const checked = selectAllMatching || selectedHomeSessions.has(data.key);
+      if (!options.alreadyRegistered) homeUi.homeSelectableEntries.push(entry);
+      homeUi.homeRowCheckboxes.set(data.key, checkbox);
+      homeUi.homeRowElements.set(data.key, row);
+      const checked = homeUi.selectAllMatching || homeUi.selectedHomeSessions.has(data.key);
       checkbox.checked = checked;
       if (checked) addClass(row, 'is-selected');
-      checkbox.disabled = homeSessionActionPending;
+      checkbox.disabled = homeUi.homeSessionActionPending;
       checkbox.setAttribute(
         'aria-label',
-        homeView === 'trash'
+        homeUi.homeView === 'trash'
           ? t(`选择回收站会话 ${displayTitle}`, `Select trashed session ${displayTitle}`)
           : t(`选择会话 ${displayTitle}`, `Select session ${displayTitle}`),
       );
       const applySelection = (nextChecked: boolean) => {
-        selectOlderDuplicatesMatching = false;
-        if (nextChecked) selectedHomeSessions.set(data.key, entry);
+        homeUi.selectOlderDuplicatesMatching = false;
+        if (nextChecked) homeUi.selectedHomeSessions.set(data.key, entry);
         else {
-          selectAllMatching = false;
-          selectedHomeSessions.delete(data.key);
+          homeUi.selectAllMatching = false;
+          homeUi.selectedHomeSessions.delete(data.key);
         }
         syncHomeSelectionControls();
       };
@@ -3622,7 +1109,7 @@ function renderHomeSummary(): void {
       deletedTitle.title = data.sessionId;
       title.append(deletedTitle);
       row.addEventListener('dblclick', async (event) => {
-        if (homeSessionActionPending || event?.target === checkbox) return;
+        if (homeUi.homeSessionActionPending || event?.target === checkbox) return;
         const confirmed = await confirmDialog(
           hasArchivedPiFile
             ? {
@@ -3708,11 +1195,14 @@ function renderHomeSummary(): void {
                     },
         );
         if (!confirmed) return;
-        void restoreTrashedSession({
-          key: data.key,
-          sessionId: data.sessionId,
-          sourceId: data.sourceId,
-        });
+        void restoreTrashedSession(
+          {
+            key: data.key,
+            sessionId: data.sessionId,
+            sourceId: data.sourceId,
+          },
+          actionCallbacks(),
+        );
       });
     } else {
       const link = node('a', displayTitle, 'session-link');
@@ -3741,7 +1231,7 @@ function renderHomeSummary(): void {
       title.append(node('small', t('临时目录', 'Temp dir'), 'session-quick-badge'));
     }
     if (
-      sessionQuickFilter === 'empty_failed' &&
+      homeUi.sessionQuickFilter === 'empty_failed' &&
       data.requests === 0 &&
       Number(data.source?.replies ?? data.agentSource?.replies ?? data.dshSource?.replies ?? 0) ===
         0
@@ -3857,11 +1347,11 @@ function renderHomeSummary(): void {
   };
 
   if (inDuplicateMode) {
-    for (const group of homeDuplicateGroups) {
+    for (const group of homeUi.homeDuplicateGroups) {
       const groupEntries = group.rows.map(makeSelectionEntry);
-      for (const entry of groupEntries) homeSelectableEntries.push(entry);
+      for (const entry of groupEntries) homeUi.homeSelectableEntries.push(entry);
       const groupRowKeys = groupEntries.map((entry) => entry.key);
-      const isExpanded = expandedDuplicateGroups.has(group.groupKey);
+      const isExpanded = homeUi.expandedDuplicateGroups.has(group.groupKey);
 
       const groupRow = node(
         'tr',
@@ -3882,11 +1372,11 @@ function renderHomeSummary(): void {
         ),
       );
       const applyGroupSelection = (checked: boolean) => {
-        selectAllMatching = false;
-        selectOlderDuplicatesMatching = false;
+        homeUi.selectAllMatching = false;
+        homeUi.selectOlderDuplicatesMatching = false;
         for (const entry of groupEntries) {
-          if (checked) selectedHomeSessions.set(entry.key, entry);
-          else selectedHomeSessions.delete(entry.key);
+          if (checked) homeUi.selectedHomeSessions.set(entry.key, entry);
+          else homeUi.selectedHomeSessions.delete(entry.key);
         }
         syncHomeSelectionControls();
       };
@@ -3901,7 +1391,7 @@ function renderHomeSummary(): void {
         applyGroupSelection(groupCheckbox.checked);
       });
       selectCell.append(groupCheckbox);
-      homeGroupCheckboxes.set(group.groupKey, {
+      homeUi.homeGroupCheckboxes.set(group.groupKey, {
         checkbox: groupCheckbox,
         rowKeys: groupRowKeys,
       });
@@ -3922,10 +1412,10 @@ function renderHomeSummary(): void {
           : t(`展开重复组 ${displayGroupTitle}`, `Expand duplicate group ${displayGroupTitle}`),
       );
       const toggleGroup = () => {
-        if (expandedDuplicateGroups.has(group.groupKey)) {
-          expandedDuplicateGroups.delete(group.groupKey);
+        if (homeUi.expandedDuplicateGroups.has(group.groupKey)) {
+          homeUi.expandedDuplicateGroups.delete(group.groupKey);
         } else {
-          expandedDuplicateGroups.add(group.groupKey);
+          homeUi.expandedDuplicateGroups.add(group.groupKey);
         }
         renderHomeSummary();
       };
@@ -3950,17 +1440,17 @@ function renderHomeSummary(): void {
       keepNewestBtn.type = 'button';
       keepNewestBtn.addEventListener('click', (event) => {
         event?.stopPropagation?.();
-        selectAllMatching = false;
-        selectOlderDuplicatesMatching = false;
+        homeUi.selectAllMatching = false;
+        homeUi.selectOlderDuplicatesMatching = false;
         const sortedByUpdated = [...group.rows].sort((a, b) =>
           (b.updated ?? '').localeCompare(a.updated ?? ''),
         );
         const newestKey = sortedByUpdated[0]?.key;
         for (const entry of groupEntries) {
-          if (entry.key === newestKey) selectedHomeSessions.delete(entry.key);
-          else selectedHomeSessions.set(entry.key, entry);
+          if (entry.key === newestKey) homeUi.selectedHomeSessions.delete(entry.key);
+          else homeUi.selectedHomeSessions.set(entry.key, entry);
         }
-        expandedDuplicateGroups.add(group.groupKey);
+        homeUi.expandedDuplicateGroups.add(group.groupKey);
         renderHomeSummary();
       });
       headWrap.append(toggleBtn, titleSpan, countBadge, keepNewestBtn);
@@ -4042,17 +1532,23 @@ function renderHomeSummary(): void {
     }
   }
   syncHomeSelectionControls();
-  const isEmptyList = inDuplicateMode ? homeDuplicateGroups.length === 0 : !homeState.rows?.length;
+  const isEmptyList = inDuplicateMode
+    ? homeUi.homeDuplicateGroups.length === 0
+    : !homeState.rows?.length;
   if (isEmptyList) {
     const row = node('tr');
-    const modelLabelText = sessionModelFilter
+    const modelLabelText = homeUi.sessionModelFilter
       ? formatSessionModelLabel(
-          displayModel(sessionModelFilter),
-          displayProvider(sessionProviderFilter),
+          displayModel(homeUi.sessionModelFilter),
+          displayProvider(homeUi.sessionProviderFilter),
         )
       : '';
-    const workspaceLabelText = sessionWorkspace ? workspaceFilterLabel(sessionWorkspace) : '';
-    const agentLabelText = sessionAgentFilter ? agentFilterLabel(sessionAgentFilter) : '';
+    const workspaceLabelText = homeUi.sessionWorkspace
+      ? workspaceFilterLabel(homeUi.sessionWorkspace)
+      : '';
+    const agentLabelText = homeUi.sessionAgentFilter
+      ? agentFilterLabel(homeUi.sessionAgentFilter)
+      : '';
     const modelWorkspaceScopeZh =
       modelLabelText && workspaceLabelText
         ? `位于路径「${workspaceLabelText}」且使用过模型「${modelLabelText}」`
@@ -4063,7 +1559,8 @@ function renderHomeSummary(): void {
         : '';
     const pendingSuffixZh = '（会话列表仍在更新，稍后会自动刷新）';
     const pendingSuffixEn = ' (session list is still updating and will refresh automatically)';
-    const activeQuickSpec = homeView === 'active' ? quickFilterSpec(sessionQuickFilter) : undefined;
+    const activeQuickSpec =
+      homeUi.homeView === 'active' ? quickFilterSpec(homeUi.sessionQuickFilter) : undefined;
     const activeEmptyText = activeQuickSpec
       ? homeState.rowsPending
         ? t(
@@ -4071,7 +1568,7 @@ function renderHomeSummary(): void {
             `${activeQuickSpec.emptyEn}${pendingSuffixEn}.`,
           )
         : t(`${activeQuickSpec.emptyZh}。`, `${activeQuickSpec.emptyEn}.`)
-      : sessionQuery
+      : homeUi.sessionQuery
         ? homeState.rowsPending
           ? t(`未找到匹配会话${pendingSuffixZh}。`, `No matching sessions found${pendingSuffixEn}.`)
           : t('未找到匹配该标题的会话。', 'No sessions matching that title.')
@@ -4120,8 +1617,8 @@ function renderHomeSummary(): void {
                   : t('暂无会话。', 'No sessions yet.');
     const cell = node(
       'td',
-      homeView === 'trash'
-        ? sessionQuery
+      homeUi.homeView === 'trash'
+        ? homeUi.sessionQuery
           ? t('回收站中未找到匹配该标题的会话。', 'No trashed sessions matching that title.')
           : modelWorkspaceScopeZh
             ? t(
@@ -4214,7 +1711,10 @@ export function renderHomeList(): void {
     );
   };
   const order = new Map(
-    homeSessionOrder.map((item, index) => [`${item.sessionId}\u0000${item.sourceId ?? ''}`, index]),
+    homeUi.homeSessionOrder.map((item, index) => [
+      `${item.sessionId}\u0000${item.sourceId ?? ''}`,
+      index,
+    ]),
   );
   rows.sort((a, b) => {
     const aOrder = order.get(`${a.id}\u0000${a.source?.id ?? ''}`);
@@ -4235,14 +1735,14 @@ export function renderHomeList(): void {
   );
   syncHomeViewControls();
   el('session-count').textContent = t(
-    `${homeSessionTotal} 个会话`,
-    `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'}`,
+    `${homeUi.homeSessionTotal} 个会话`,
+    `${homeUi.homeSessionTotal} ${homeUi.homeSessionTotal === 1 ? 'session' : 'sessions'}`,
   );
   const list = el('sessions');
   list.replaceChildren();
-  homeSelectableEntries = [];
-  homeRowCheckboxes = new Map();
-  homeRowElements = new Map();
+  homeUi.homeSelectableEntries = [];
+  homeUi.homeRowCheckboxes = new Map();
+  homeUi.homeRowElements = new Map();
   for (const rowData of rows) {
     const { id, items, source } = rowData;
     const rowKey = source && isolated.includes(source) ? `source:${source.id}` : `session:${id}`;
@@ -4257,20 +1757,20 @@ export function renderHomeList(): void {
       sourceId: source?.id ?? null,
       hasPiHistory: source?.status === 'available',
     };
-    homeSelectableEntries.push(entry);
-    homeRowCheckboxes.set(rowKey, checkbox);
-    homeRowElements.set(rowKey, row);
-    const checked = selectedHomeSessions.has(rowKey);
+    homeUi.homeSelectableEntries.push(entry);
+    homeUi.homeRowCheckboxes.set(rowKey, checkbox);
+    homeUi.homeRowElements.set(rowKey, row);
+    const checked = homeUi.selectedHomeSessions.has(rowKey);
     checkbox.checked = checked;
     if (checked) addClass(row, 'is-selected');
-    checkbox.disabled = homeSessionActionPending;
+    checkbox.disabled = homeUi.homeSessionActionPending;
     checkbox.setAttribute(
       'aria-label',
       t(`选择会话 ${displayTitle}`, `Select session ${displayTitle}`),
     );
     const applySelection = (nextChecked: boolean) => {
-      if (nextChecked) selectedHomeSessions.set(rowKey, entry);
-      else selectedHomeSessions.delete(rowKey);
+      if (nextChecked) homeUi.selectedHomeSessions.set(rowKey, entry);
+      else homeUi.selectedHomeSessions.delete(rowKey);
       syncHomeSelectionControls();
     };
     checkbox.addEventListener('change', () => {
@@ -4460,17 +1960,19 @@ export function renderHomeList(): void {
   renderSessionPagination();
 }
 
+homeUi.onRenderHomeList = renderHomeList;
+
 export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<void> {
   if (!homeState.pageReady) renderHomeList();
-  const requestQuery = sessionQuery;
-  const requestView = homeView;
-  const requestWorkspace = sessionWorkspace;
-  const requestModel = sessionModelFilter;
-  const requestProvider = sessionProviderFilter;
-  const requestAgent = sessionAgentFilter;
-  const requestEnv = sessionEnvFilter;
+  const requestQuery = homeUi.sessionQuery;
+  const requestView = homeUi.homeView;
+  const requestWorkspace = homeUi.sessionWorkspace;
+  const requestModel = homeUi.sessionModelFilter;
+  const requestProvider = homeUi.sessionProviderFilter;
+  const requestAgent = homeUi.sessionAgentFilter;
+  const requestEnv = homeUi.sessionEnvFilter;
   const requestQuickFilter: HomeSessionQuickFilter =
-    requestView === 'active' ? sessionQuickFilter : '';
+    requestView === 'active' ? homeUi.sessionQuickFilter : '';
   const queryParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : '';
   const viewParam = requestView === 'trash' ? '&view=trash' : '';
   const cwdParam = requestWorkspace ? `&cwd=${encodeURIComponent(requestWorkspace)}` : '';
@@ -4523,7 +2025,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     stale?: boolean;
     pending?: number;
   }>(
-    `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}${filterParam}${agentParam}${envParam}`,
+    `/api/home/sessions?page=${homeUi.sessionPage}&limit=${sessionsPerPage}&sort=${homeUi.sessionSort}&dir=${homeUi.sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}${filterParam}${agentParam}${envParam}`,
   );
   if (!isCurrentSeq()) return;
   if (page.format === 'summary' && Array.isArray(page.rows)) {
@@ -4683,7 +2185,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
               '',
               requestAgent,
             ),
-            deleting: pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey),
+            deleting: pendingKindsFor(homeUi.pendingDeleteAllOps, duplicateFilterKey),
             deletingAllOlder: duplicateDeletingAllOlder,
             pageRemovedTotal: duplicateFilter.removed.total,
             pageDelta: duplicateDelta,
@@ -4805,7 +2307,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
       loomOnlyGroups: collapseBefore.loomOnlyGroups - pageCollapseAfter.loomOnlyGroups,
       loomOnlyNewestPi: collapseBefore.loomOnlyNewestPi - pageCollapseAfter.loomOnlyNewestPi,
     };
-    const pendingDeleting = pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey);
+    const pendingDeleting = pendingKindsFor(homeUi.pendingDeleteAllOps, duplicateFilterKey);
     const nextPiOnlyGroupTotal =
       requestQuickFilter !== 'duplicates'
         ? 0
@@ -4854,37 +2356,37 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     const changed =
       JSON.stringify([
         homeState.rows,
-        homeDuplicateGroups,
-        homeDuplicateSessionTotal,
-        homeOlderDuplicateTotal,
-        homeOlderDuplicateAgentTotals,
-        homeOlderDuplicateLoomTotal,
-        homeOlderDuplicatePiOnlyGroupTotal,
-        homeOlderDuplicatePiOnlyNewestPiTotal,
-        homeOlderDuplicateLoomOnlyGroupTotal,
-        homeOlderDuplicateLoomOnlyNewestPiTotal,
-        homeSessionTotal,
-        homeTrashTotal,
-        homeSelectableTotal,
-        homeSelectableAgentTotals,
-        homeSelectableLoomTotal,
-        homePiHistoryTotal,
-        homeWorkspaces,
-        homeAvailableAgents,
-        homeAvailableEnvs,
-        homeAvailableAgentEnvs,
-        homeHostEnv,
+        homeUi.homeDuplicateGroups,
+        homeUi.homeDuplicateSessionTotal,
+        homeUi.homeOlderDuplicateTotal,
+        homeUi.homeOlderDuplicateAgentTotals,
+        homeUi.homeOlderDuplicateLoomTotal,
+        homeUi.homeOlderDuplicatePiOnlyGroupTotal,
+        homeUi.homeOlderDuplicatePiOnlyNewestPiTotal,
+        homeUi.homeOlderDuplicateLoomOnlyGroupTotal,
+        homeUi.homeOlderDuplicateLoomOnlyNewestPiTotal,
+        homeUi.homeSessionTotal,
+        homeUi.homeTrashTotal,
+        homeUi.homeSelectableTotal,
+        homeUi.homeSelectableAgentTotals,
+        homeUi.homeSelectableLoomTotal,
+        homeUi.homePiHistoryTotal,
+        homeUi.homeWorkspaces,
+        homeUi.homeAvailableAgents,
+        homeUi.homeAvailableEnvs,
+        homeUi.homeAvailableAgentEnvs,
+        homeUi.homeHostEnv,
         homeState.rowsStale,
         homeState.rowsPending,
         homeState.hiddenSources,
-        homeRenderedQuery,
-        homeRenderedView,
-        homeRenderedWorkspace,
-        homeRenderedModel,
-        homeRenderedProvider,
-        homeRenderedQuickFilter,
-        homeRenderedAgent,
-        homeRenderedEnv,
+        homeUi.homeRenderedQuery,
+        homeUi.homeRenderedView,
+        homeUi.homeRenderedWorkspace,
+        homeUi.homeRenderedModel,
+        homeUi.homeRenderedProvider,
+        homeUi.homeRenderedQuickFilter,
+        homeUi.homeRenderedAgent,
+        homeUi.homeRenderedEnv,
       ]) !==
       JSON.stringify([
         effective.rows,
@@ -4921,41 +2423,41 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         requestEnv,
       ]);
     homeState.rows = effective.rows;
-    homeDuplicateGroups = nextGroups;
-    homeDuplicateSessionTotal = nextDuplicateSessionTotal;
-    homeOlderDuplicateTotal = nextOlderDuplicateTotal;
-    homeOlderDuplicateAgentTotals = nextOlderDuplicateAgentTotals;
-    homeOlderDuplicateLoomTotal = nextOlderDuplicateLoomTotal;
-    homeOlderDuplicatePiOnlyGroupTotal = nextPiOnlyGroupTotal;
-    homeOlderDuplicatePiOnlyNewestPiTotal = nextPiOnlyNewestPiTotal;
-    homeOlderDuplicateLoomOnlyGroupTotal = nextLoomOnlyGroupTotal;
-    homeOlderDuplicateLoomOnlyNewestPiTotal = nextLoomOnlyNewestPiTotal;
-    homeSessionTotal = effective.total;
-    homeTrashTotal = effective.trashTotal;
-    homeSelectableTotal = effective.selectableTotal;
-    homeSelectableAgentTotals = nextSelectableAgentTotals;
-    homeSelectableLoomTotal = effective.selectableLoomTotal;
-    homePiHistoryTotal = rawPiHistoryTotal;
-    homeWorkspaces = nextWorkspaces;
-    homeAvailableAgents = nextAvailableAgents;
-    homeAvailableEnvs = nextAvailableEnvs;
-    homeAvailableAgentEnvs = nextAvailableAgentEnvs;
-    homeHostEnv = nextHostEnv;
+    homeUi.homeDuplicateGroups = nextGroups;
+    homeUi.homeDuplicateSessionTotal = nextDuplicateSessionTotal;
+    homeUi.homeOlderDuplicateTotal = nextOlderDuplicateTotal;
+    homeUi.homeOlderDuplicateAgentTotals = nextOlderDuplicateAgentTotals;
+    homeUi.homeOlderDuplicateLoomTotal = nextOlderDuplicateLoomTotal;
+    homeUi.homeOlderDuplicatePiOnlyGroupTotal = nextPiOnlyGroupTotal;
+    homeUi.homeOlderDuplicatePiOnlyNewestPiTotal = nextPiOnlyNewestPiTotal;
+    homeUi.homeOlderDuplicateLoomOnlyGroupTotal = nextLoomOnlyGroupTotal;
+    homeUi.homeOlderDuplicateLoomOnlyNewestPiTotal = nextLoomOnlyNewestPiTotal;
+    homeUi.homeSessionTotal = effective.total;
+    homeUi.homeTrashTotal = effective.trashTotal;
+    homeUi.homeSelectableTotal = effective.selectableTotal;
+    homeUi.homeSelectableAgentTotals = nextSelectableAgentTotals;
+    homeUi.homeSelectableLoomTotal = effective.selectableLoomTotal;
+    homeUi.homePiHistoryTotal = rawPiHistoryTotal;
+    homeUi.homeWorkspaces = nextWorkspaces;
+    homeUi.homeAvailableAgents = nextAvailableAgents;
+    homeUi.homeAvailableEnvs = nextAvailableEnvs;
+    homeUi.homeAvailableAgentEnvs = nextAvailableAgentEnvs;
+    homeUi.homeHostEnv = nextHostEnv;
     homeState.rowsStale = page.stale ?? false;
     homeState.rowsPending = page.pending ?? 0;
     homeState.hiddenSources = page.hidden ?? [];
-    homeRenderedQuery = requestQuery;
-    homeRenderedView = requestView;
-    homeRenderedWorkspace = requestWorkspace;
-    homeRenderedModel = requestModel;
-    homeRenderedProvider = requestProvider;
-    homeRenderedQuickFilter = requestQuickFilter;
-    homeRenderedAgent = requestAgent;
-    homeRenderedEnv = requestEnv;
+    homeUi.homeRenderedQuery = requestQuery;
+    homeUi.homeRenderedView = requestView;
+    homeUi.homeRenderedWorkspace = requestWorkspace;
+    homeUi.homeRenderedModel = requestModel;
+    homeUi.homeRenderedProvider = requestProvider;
+    homeUi.homeRenderedQuickFilter = requestQuickFilter;
+    homeUi.homeRenderedAgent = requestAgent;
+    homeUi.homeRenderedEnv = requestEnv;
     piState.sources = effective.rows.flatMap((row) => (row.source ? [row.source] : []));
     piState.sourcesAvailable = true;
-    if (sessionPage > Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1)) {
-      sessionPage = Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1);
+    if (homeUi.sessionPage > Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1)) {
+      homeUi.sessionPage = Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1);
       void homeEnv.onRefresh();
       return;
     }
@@ -4987,11 +2489,11 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
           : [],
       )
     : [];
-  const totalChanged = homeSessionTotal !== page.total || !piState.sourcesAvailable;
-  homeSessionTotal = page.total;
-  const lastPage = Math.max(0, Math.ceil(homeSessionTotal / sessionsPerPage) - 1);
-  if (sessionPage > lastPage) {
-    sessionPage = lastPage;
+  const totalChanged = homeUi.homeSessionTotal !== page.total || !piState.sourcesAvailable;
+  homeUi.homeSessionTotal = page.total;
+  const lastPage = Math.max(0, Math.ceil(homeUi.homeSessionTotal / sessionsPerPage) - 1);
+  if (homeUi.sessionPage > lastPage) {
+    homeUi.sessionPage = lastPage;
     void homeEnv.onRefresh();
     return;
   }
@@ -5011,11 +2513,11 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
       piState.sources,
       homeEnv.getRecords(),
       homeState.hiddenSources,
-      homeAvailableAgents,
+      homeUi.homeAvailableAgents,
     ]) !== JSON.stringify([page.sources, page.records, page.hidden ?? [], legacyAgents]);
-  const orderChanged = JSON.stringify(homeSessionOrder) !== JSON.stringify(nextOrder);
-  homeSessionOrder = nextOrder;
-  homeAvailableAgents = legacyAgents;
+  const orderChanged = JSON.stringify(homeUi.homeSessionOrder) !== JSON.stringify(nextOrder);
+  homeUi.homeSessionOrder = nextOrder;
+  homeUi.homeAvailableAgents = legacyAgents;
   piState.sources = page.sources;
   homeState.hiddenSources = page.hidden ?? [];
   if (contentChanged) renderPiSync(piState.latestSyncStatus);
