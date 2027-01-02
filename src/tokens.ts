@@ -83,8 +83,10 @@ export function imageTokenEstimate(
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0)
     return undefined;
   if (!['auto', 'high', 'low', 'original'].includes(detail)) return undefined;
+  // OpenAI Vision low-detail mode processes a single fixed low-resolution thumbnail (85 tokens).
+  if (detail === 'low') return 85;
   const maxEdge = detail === 'original' ? 6000 : 2048;
-  const budget = detail === 'original' ? 10000 : detail === 'low' ? 6144 : 2500;
+  const budget = detail === 'original' ? 10000 : 2500;
   const scale = Math.min(1, maxEdge / Math.max(width, height));
   width = Math.max(1, Math.round(width * scale));
   height = Math.max(1, Math.round(height * scale));

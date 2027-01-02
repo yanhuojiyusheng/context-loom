@@ -13,9 +13,14 @@ import {
 // catch an encoding swap, not to claim the upstream counts the same way: only usage.prompt_tokens is
 // measured, everything per block is an estimate.
 test('GPT-5.4 image estimate uses dimensions and detail, not base64 length', () => {
+  assert.equal(imageTokenEstimate(1024, 1024, 'low'), 85);
+  assert.equal(imageTokenEstimate(2048, 2048, 'low'), 85);
   assert.equal(imageTokenEstimate(1024, 1024, 'high'), 1229);
   assert.equal(imageTokenEstimate(2048, 2048, 'high'), 3000);
   assert.equal(imageTokenEstimate(2048, 2048, 'original'), 4916);
+  assert.ok(
+    (imageTokenEstimate(2048, 2048, 'low') ?? 0) < (imageTokenEstimate(2048, 2048, 'high') ?? 0),
+  );
   assert.equal(imageTokenEstimate(0, 1024, 'high'), undefined);
 });
 
