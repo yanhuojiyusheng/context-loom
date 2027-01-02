@@ -312,9 +312,13 @@ export function createOpenClawPlugin(deps: OpenClawPluginDeps = {}): OpenClawPlu
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         timer.unref?.();
         try {
+          const authToken = env.LOOM_AUTH_TOKEN?.trim();
           const response = await fetchFn(`${baseUrl}${path}`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+            },
             body: JSON.stringify(body),
             signal: controller.signal,
           });

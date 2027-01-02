@@ -104,4 +104,72 @@ describe('Sec-Fetch-Site and /proxy browser SSRF guards', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('enforces opt-in global bearer auth across sensitive local APIs when apiAuthToken is configured', async () => {
+    const dir = makeTempDir('loom-api-auth-');
+    const token = 'test-global-loom-token-0123456789';
+    const server = createLoomServer({
+      dataDir: join(dir, 'data'),
+      apiAuthToken: token,
+      piRoots: [join(dir, 'pi')],
+      dshRoots: [join(dir, 'dsh')],
+      hermesRoots: [join(dir, 'hermes')],
+      opencodeRoots: [join(dir, 'opencode')],
+      codexRoots: [join(dir, 'codex')],
+      openclawRoots: [join(dir, 'openclaw')],
+      antigravityRoots: [join(dir, 'antigravity')],
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      await server.ready();
+
+      // Readiness probe remains accessible.
+      const statusRes = await fetch(`${baseUrl}/api/status`);
+      assert.equal(statusRes.status, 200);
+
+      // Sensitive endpoints reject unauthenticated or wrong-token local processes with 401.
+      for (const [method, url, body] of [
+        ['GET', '/api/settings', undefined],
+        ['POST', '/api/agents/toggle', JSON.stringify({ agent: 'codex', enabled: true })],
+        ['POST', '/api/agents/openclaw/rewrite', JSON.stringify({ sessionId: 's1' })],
+        ['GET', '/api/sessions/s1/context-edit', undefined],
+      ] as const) {
+        const unauth = await fetch(`${baseUrl}${url}`, {
+          method,
+          ...(body ? { headers: { 'content-type': 'application/json' }, body } : {}),
+        });
+        assert.equal(unauth.status, 401, `Expected 401 for unauthenticated ${method} ${url}`);
+
+        const wrong = await fetch(`${baseUrl}${url}`, {
+          method,
+          headers: {
+            authorization: 'Bearer wrong-token',
+            ...(body ? { 'content-type': 'application/json' } : {}),
+          },
+          ...(body ? { body } : {}),
+        });
+        assert.equal(wrong.status, 401, `Expected 401 for wrong token on ${method} ${url}`);
+      }
+
+      // Valid Authorization: Bearer or X-Loom-Auth-Token succeeds.
+      const okBearer = await fetch(`${baseUrl}/api/settings`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      assert.equal(okBearer.status, 200);
+
+      const okHeader = await fetch(`${baseUrl}/api/settings`, {
+        headers: { 'x-loom-auth-token': token },
+      });
+      assert.equal(okHeader.status, 200);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+      await server.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

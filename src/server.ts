@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
@@ -124,6 +124,7 @@ export function createLoomServer({
   agentDetection,
   crossEnvDetection,
   hermesAuthToken,
+  apiAuthToken,
   piCurrentNow,
   autoCompactDelayMs = 15_000,
   autoCompactIntervalMs = 400,
@@ -168,6 +169,12 @@ export function createLoomServer({
   crossEnvDetection?: CrossEnvDetectionOptions;
   /** Optional explicit Hermes pairing secret (defaults to `<dataDir>/.hermes-auth-token` or `LOOM_AUTH_TOKEN`). */
   hermesAuthToken?: string;
+  /**
+   * Optional opt-in global bearer token protecting local `/api/*` endpoints against untrusted
+   * local processes (also enabled automatically when `LOOM_REQUIRE_AUTH=1` using `LOOM_AUTH_TOKEN`
+   * or the persisted local auth token).
+   */
+  apiAuthToken?: string;
   /** Optional monotonic clock override for PiCurrentBroker (primarily for deterministic tests). */
   piCurrentNow?: () => number;
   /** Initial delay before automatic background lossless compaction starts (default 15s). */
@@ -543,6 +550,29 @@ export function createLoomServer({
       resolvedHermesAuthToken = randomBytes(32).toString('hex');
     }
   }
+  const requireGlobalAuth =
+    process.env.LOOM_REQUIRE_AUTH === '1' ||
+    process.env.LOOM_REQUIRE_AUTH?.toLowerCase() === 'true';
+  const resolvedApiAuthToken =
+    apiAuthToken?.trim() ||
+    (requireGlobalAuth ? process.env.LOOM_AUTH_TOKEN?.trim() || resolvedHermesAuthToken : '');
+  const expectedApiTokenDigest = resolvedApiAuthToken
+    ? createHash('sha256').update(resolvedApiAuthToken).digest()
+    : null;
+  const hasValidApiAuth = (req: IncomingMessage): boolean => {
+    if (!expectedApiTokenDigest) return true;
+    const authHeader =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const headerToken =
+      typeof req.headers['x-loom-auth-token'] === 'string'
+        ? req.headers['x-loom-auth-token'].trim()
+        : '';
+    const candidate = bearer || headerToken;
+    if (!candidate) return false;
+    const actualDigest = createHash('sha256').update(candidate).digest();
+    return timingSafeEqual(actualDigest, expectedApiTokenDigest);
+  };
   const hermesRoutes = createHermesRoutes({
     queue,
     contextEdits: contextEditCache,
@@ -857,6 +887,18 @@ export function createLoomServer({
       }
       if (path.startsWith('/proxy/')) {
         await proxyHandler.handle(req, res, host, path);
+        return;
+      }
+      if (
+        expectedApiTokenDigest &&
+        path.startsWith('/api/') &&
+        path !== '/api/status' &&
+        path !== '/api/health' &&
+        !path.startsWith('/api/agents/hermes/') &&
+        !hasValidApiAuth(req)
+      ) {
+        res.setHeader('WWW-Authenticate', 'Bearer realm="context-loom"');
+        json(res, 401, { error: 'Authentication required' });
         return;
       }
       if (await serveStaticAsset(req, res, path, signal)) return;

@@ -4,14 +4,20 @@
 
 ### Added
 
+- Opt-in global local-process API authentication (`LOOM_REQUIRE_AUTH=1` with `LOOM_AUTH_TOKEN`, or `apiAuthToken` server option) using timing-safe `Authorization: Bearer` / `X-Loom-Auth-Token` verification across `/api/*` endpoints (with OpenClaw plugin bearer support), extending local-process isolation beyond Hermes.
 - Cross-environment (Windows / WSL) on-demand detection and integration in Settings: running inside WSL detects Windows host users and installed agents (`codex`, `antigravity`, `pi`, `dsh`, `openclaw`) with hot-reloaded read-only History Sync and WSL-to-Windows live capture for Codex (CLI & Desktop), Antigravity, Pi, and OpenClaw; running on Windows detects WSL distributions on demand via `wsl.exe` without waking sleeping VMs at startup and enables read-only History Sync over `\\wsl.localhost`.
 - Home session list now distinguishes **Windows** and **WSL** directly inside the **Agent** column pills (`Codex · Win` / `Codex · WSL`) and the **Agent** column header selector (`Windows`, `WSL`, `Codex · Win`, `Codex · WSL`) whenever sessions span both environments, staying unchanged on single-environment setups.
+- Session Detail toolbar now includes an **Export** dropdown menu on the active request, supporting downloading as Markdown (`.md`), downloading as plain text (`.txt`), or copying either format directly to the clipboard.
 
 ### Fixed
 
+- Enforced `Sec-Fetch-Site` same-origin checks on `/api/*` and `/proxy/*` plus browser navigation/subresource (`Sec-Fetch-Mode` / `Sec-Fetch-Dest`) blocking on `/proxy/*` to prevent cross-site browser requests without an `Origin` header from using `/proxy/@<agent>/...` passthrough as a blind SSRF springboard.
+- OpenClaw plugin now defaults to port `18900` (fixing leftover `4321` fallback and placeholder), normalizes `http://localhost` to `http://127.0.0.1` consistently with `src/service.ts` and `src/server-http.ts`, and wraps `register()` service resolution in fail-open error handling so invalid `LOOM_URL`/`LOOM_PORT` env values never crash plugin startup.
+- Fixed `imageTokenEstimate` for `detail: 'low'` (now returns the flat low-detail 85-token estimate instead of an inverted 6,144-patch budget that exceeded `'high'`).
+- Antigravity history sync now recognizes `Carbon`, `Hydrogen`, `Argon`, and `Orchestrator` models as `google` and `o4*` as `openai`, includes `dev` with 64-bit `bigint` stats in `fileIdentity`, and writes `antigravity-meta.json` atomically via temp-file rename.
+- DeepSeek period calculation (`deepSeekPeriod`) now falls back to the standard weekday/weekend schedule beyond the built-in 2026–2027 statutory holiday tables instead of returning `'unknown'` and nullifying all weekday costs starting in 2028.
 - Background online compaction (`compactStep`) now iterates chunked responses over the `content_parts(object_id)` covering index and deduplicates `records` in strictly bounded cursor windows (deferring while live proxy requests are active and leaving full multi-million-row orphan sweeps to offline `loom compact`), `capturedPiSessions` now runs on the dedicated read worker, and `nextTotalsBatch` yields during overview setup while skipping redundant per-session trash checks when Trash is empty — eliminating multi-minute writer stalls and cascading `write_timeout` drops under concurrent traffic on large multi-GB databases.
 - Codex integration now detects when `config.toml` is already routed through another local loopback proxy (generic non-Loom `127.0.0.1` / `localhost` detection) and pauses one-click overwrites to avoid config conflicts, surfacing an inline `@codex` chained proxy URL builder while keeping read-only History Sync available; uninstalling or reconnecting Codex also skips restoring or reusing stale `.context-loom-codex.json` state if `config.toml` was modified externally.
-- Session Detail toolbar now includes an **Export** dropdown menu on the active request, supporting downloading as Markdown (`.md`), downloading as plain text (`.txt`), or copying either format directly to the clipboard.
 
 ### Changed
 
