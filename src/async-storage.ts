@@ -116,13 +116,20 @@ export class AsyncStorage {
         : defaultSlowStorageJobMs;
     this.onSlowJob = readOnly ? undefined : options?.onSlowJob;
     const requestedReaders = options?.readWorkers;
+    const envReaders = Number(process.env.LOOM_READ_WORKERS);
+    const defaultReaders =
+      Number.isSafeInteger(envReaders) && envReaders >= 1
+        ? envReaders
+        : process.env.NODE_TEST_CONTEXT
+          ? 1
+          : Math.min(3, Math.max(2, Math.floor(availableParallelism() / 2)));
     this.maxReaders = readOnly
       ? 0
       : Math.max(
           1,
           requestedReaders && Number.isSafeInteger(requestedReaders) && requestedReaders >= 1
             ? requestedReaders
-            : Math.min(3, Math.max(2, Math.floor(availableParallelism() / 2))),
+            : defaultReaders,
         );
     if (!readOnly) {
       this.maintenanceTimer = setInterval(() => {

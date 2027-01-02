@@ -27,6 +27,7 @@ type CliOptions = {
   verbose: boolean;
   coverage: boolean;
   concurrency: number;
+  timeoutMs: number;
   slice: SliceSpec | undefined;
   patterns: string[];
   targets: string[];
@@ -122,13 +123,32 @@ export function selectSliceFiles(
   return bins[slice.index - 1]?.files ?? [];
 }
 
+const DEFAULT_TEST_TIMEOUT_MS = 180_000;
+
 function defaultConcurrency(): number {
   const fromEnv = process.env.LOOM_TEST_CONCURRENCY;
   if (fromEnv) {
     const parsed = Number(fromEnv);
     if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
   }
-  return Math.max(1, availableParallelism());
+  return Math.min(8, Math.max(1, Math.floor(availableParallelism() / 2)));
+}
+
+function defaultTimeoutMs(): number {
+  const fromEnv = process.env.LOOM_TEST_TIMEOUT_MS;
+  if (fromEnv !== undefined && fromEnv.trim() !== '') {
+    const parsed = Number(fromEnv);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+  }
+  return DEFAULT_TEST_TIMEOUT_MS;
+}
+
+function parseNonNegativeInt(value: string | undefined, flag: string): number {
+  const parsed = Number(value);
+  if (!value || !Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`${flag} expects a non-negative integer, got: ${value ?? '(missing)'}`);
+  }
+  return parsed;
 }
 
 function parseArgs(argv: readonly string[]): CliOptions {
@@ -136,6 +156,7 @@ function parseArgs(argv: readonly string[]): CliOptions {
     verbose: false,
     coverage: false,
     concurrency: defaultConcurrency(),
+    timeoutMs: defaultTimeoutMs(),
     slice: defaultSlice(),
     patterns: [],
     targets: [],
@@ -168,6 +189,10 @@ function parseArgs(argv: readonly string[]): CliOptions {
         arg.slice('--test-concurrency='.length),
         '--test-concurrency',
       );
+    } else if (arg === '--timeout') {
+      options.timeoutMs = parseNonNegativeInt(argv[++index], arg);
+    } else if (arg.startsWith('--timeout=')) {
+      options.timeoutMs = parseNonNegativeInt(arg.slice('--timeout='.length), '--timeout');
     } else if (arg === '-t' || arg === '--test-name-pattern') {
       const pattern = argv[++index];
       if (!pattern) throw new Error(`${arg} expects a pattern`);
@@ -195,7 +220,8 @@ function printHelp(): void {
       '',
       'Options:',
       '  -v, --verbose                 Print full test output (spec reporter + logs)',
-      '  -j, --concurrency <n>         Parallel worker processes (default: CPU cores)',
+      '  -j, --concurrency <n>         Parallel worker processes (default: min(8, floor(CPUs/2)))',
+      '      --timeout <ms>            Per-file timeout in ms (default: 180000; 0 disables)',
       '      --slice <k/n>             Run deterministic slice k of n (or LOOM_TEST_SLICE)',
       '  -t, --test-name-pattern <re>  Only run tests matching pattern',
       '      --coverage                Collect and print code coverage',
@@ -416,6 +442,7 @@ async function main(): Promise<void> {
     coverage: options.coverage,
     signal: controller.signal,
     execArgv: ['--disable-warning=ExperimentalWarning'],
+    ...(options.timeoutMs > 0 ? { timeout: options.timeoutMs } : {}),
     ...(options.patterns.length ? { testNamePatterns: options.patterns } : {}),
   });
 
@@ -520,6 +547,27 @@ async function main(): Promise<void> {
   }, 1_000);
   heartbeat.unref();
 
+  const emitFailureNow = (failure: FailureRecord): void => {
+    clearProgressLine();
+    const location = formatLocation(failure.file, failure.line, failure.column);
+    process.stderr.write(
+      `FAIL ${location} — ${failure.name} (${formatDuration(failure.durationMs)})\n`,
+    );
+    process.stderr.write(`${formatError(failure.error)}\n`);
+  };
+  const printedOutputFiles = new Set<string>();
+  const emitCapturedOutputForFile = (absFile: string): void => {
+    if (printedOutputFiles.has(absFile)) return;
+    const captured = fileOutput.get(absFile)?.trim();
+    if (!captured) return;
+    printedOutputFiles.add(absFile);
+    clearProgressLine();
+    process.stderr.write(`  output (${relative(root, absFile)}):\n`);
+    for (const line of captured.split('\n')) {
+      process.stderr.write(`    ${line}\n`);
+    }
+  };
+
   try {
     for await (const event of stream) {
       switch (event.type) {
@@ -563,11 +611,15 @@ async function main(): Promise<void> {
               'failureType' in record.error
                 ? (record.error as { failureType?: unknown }).failureType
                 : undefined;
-            if (failureType !== 'subtestsFailed') suiteFailures.push(record);
+            if (failureType !== 'subtestsFailed') {
+              suiteFailures.push(record);
+              emitFailureNow(record);
+            }
             break;
           }
           if (!sawSummary) failedCount++;
           failures.push(record);
+          emitFailureNow(record);
           if (isTTY) renderProgress();
           break;
         }
@@ -579,7 +631,11 @@ async function main(): Promise<void> {
             activeFiles.delete(relFile);
             completedFiles++;
             lastFileAt = performance.now();
-            if (event.data.success) fileOutput.delete(absFile);
+            if (event.data.success) {
+              fileOutput.delete(absFile);
+            } else {
+              emitCapturedOutputForFile(absFile);
+            }
             renderProgress();
           } else {
             sawSummary = true;
@@ -616,25 +672,9 @@ async function main(): Promise<void> {
     failedCount += suiteFailures.length;
   }
 
-  if (failures.length > 0) {
-    const printedFiles = new Set<string>();
-    for (const failure of failures) {
-      const location = formatLocation(failure.file, failure.line, failure.column);
-      process.stderr.write(
-        `FAIL ${location} — ${failure.name} (${formatDuration(failure.durationMs)})\n`,
-      );
-      process.stderr.write(`${formatError(failure.error)}\n`);
-      if (failure.file && !printedFiles.has(failure.file)) {
-        const captured = fileOutput.get(failure.file)?.trim();
-        if (captured) {
-          printedFiles.add(failure.file);
-          process.stderr.write('  output:\n');
-          for (const line of captured.split('\n')) {
-            process.stderr.write(`    ${line}\n`);
-          }
-        }
-      }
-    }
+  // Emit any remaining buffered output for failing files that exited before a file summary arrived.
+  for (const failure of failures) {
+    if (failure.file) emitCapturedOutputForFile(failure.file);
   }
 
   const elapsed = formatDuration(performance.now() - startedAt);
