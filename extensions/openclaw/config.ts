@@ -28,7 +28,7 @@ export const OPENCLAW_PLUGIN_CONFIG_JSON_SCHEMA: Record<string, unknown> = {
   },
 };
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
 function expandHome(rawPath: string): string {
   const trimmed = rawPath.trim();
@@ -40,16 +40,21 @@ function expandHome(rawPath: string): string {
 }
 
 /**
- * Validate that a configured Loom URL points strictly at a local loopback HTTP origin
- * (`127.0.0.1`, `localhost`, or `[::1]`) with no credentials, path, query, or hash.
+ * Validate that a configured Loom URL points strictly at a local IPv4 loopback HTTP origin
+ * (`127.0.0.1` or `localhost`, normalized to `127.0.0.1` to match `src/service.ts` and
+ * `src/server-http.ts`) with no credentials, path, query, or hash.
  */
 export function normalizeLoopbackBaseUrl(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:') return null;
-    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!LOOPBACK_HOSTS.has(host)) return null;
     if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
     if (parsed.pathname !== '/' && parsed.pathname !== '') return null;
+    if (host === 'localhost') {
+      parsed.hostname = '127.0.0.1';
+    }
     return parsed.origin;
   } catch {
     return null;
@@ -95,7 +100,7 @@ export function parseOpenClawLoomConfig(
         config.baseUrl = normalized;
       } else {
         warnings.push(
-          `Ignoring non-loopback or invalid "baseUrl" (${obj.baseUrl}); Context Loom only permits http://127.0.0.1, http://localhost, or http://[::1].`,
+          `Ignoring non-loopback or invalid "baseUrl" (${obj.baseUrl}); Context Loom only permits http://127.0.0.1 or http://localhost.`,
         );
       }
     } else if (obj.baseUrl !== undefined && obj.baseUrl !== '') {

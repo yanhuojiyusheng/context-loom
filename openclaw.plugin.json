@@ -16,7 +16,7 @@
     },
     "baseUrl": {
       "label": "Loom Server URL",
-      "placeholder": "http://127.0.0.1:4321",
+      "placeholder": "http://127.0.0.1:18900",
       "help": "Localhost HTTP endpoint of Context Loom (loopback only)."
     },
     "dataDir": {

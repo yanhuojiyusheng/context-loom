@@ -139,16 +139,16 @@ test('openclaw.plugin.json and package.json openclaw metadata stay valid and con
 });
 
 test('parseOpenClawLoomConfig enforces loopback-only baseUrl and clamps timeouts', () => {
-  assert.equal(normalizeLoopbackBaseUrl('http://127.0.0.1:4321'), 'http://127.0.0.1:4321');
-  assert.equal(normalizeLoopbackBaseUrl('http://localhost:4321/'), 'http://localhost:4321');
-  assert.equal(normalizeLoopbackBaseUrl('http://[::1]:4321'), 'http://[::1]:4321');
-  assert.equal(normalizeLoopbackBaseUrl('https://127.0.0.1:4321'), null);
-  assert.equal(normalizeLoopbackBaseUrl('http://example.com:4321'), null);
-  assert.equal(normalizeLoopbackBaseUrl('http://127.0.0.1:4321/path'), null);
+  assert.equal(normalizeLoopbackBaseUrl('http://127.0.0.1:18900'), 'http://127.0.0.1:18900');
+  assert.equal(normalizeLoopbackBaseUrl('http://localhost:18900/'), 'http://127.0.0.1:18900');
+  assert.equal(normalizeLoopbackBaseUrl('http://[::1]:18900'), null);
+  assert.equal(normalizeLoopbackBaseUrl('https://127.0.0.1:18900'), null);
+  assert.equal(normalizeLoopbackBaseUrl('http://example.com:18900'), null);
+  assert.equal(normalizeLoopbackBaseUrl('http://127.0.0.1:18900/path'), null);
 
   const parsed = parseOpenClawLoomConfig(
     {
-      baseUrl: 'http://evil.example:4321',
+      baseUrl: 'http://evil.example:18900',
       rewriteTimeoutMs: 50,
       ingestTimeoutMs: 99999,
       autoStart: false,
@@ -160,6 +160,39 @@ test('parseOpenClawLoomConfig enforces loopback-only baseUrl and clamps timeouts
   assert.equal(parsed.config.rewriteTimeoutMs, 100);
   assert.equal(parsed.config.ingestTimeoutMs, 10000);
   assert.ok(parsed.warnings.some((w) => w.includes('non-loopback')));
+});
+
+test('OpenClaw plugin register() fails open on invalid LOOM_URL/LOOM_PORT and defaults to port 18900', () => {
+  const prevUrl = process.env.LOOM_URL;
+  const prevPort = process.env.LOOM_PORT;
+  process.env.LOOM_URL = 'http://localhost:18900';
+  process.env.LOOM_PORT = 'not-a-port';
+  try {
+    const warnings: string[] = [];
+    let registeredHooks = 0;
+    const plugin = createOpenClawPlugin({
+      env: {},
+      find: async () => null,
+      ensure: async () => null,
+    });
+    assert.doesNotThrow(() => {
+      plugin.register({
+        pluginConfig: { autoStart: false },
+        logger: { warn: (msg: string) => warnings.push(msg) },
+        on: () => {
+          registeredHooks++;
+        },
+        registerCommand: () => {},
+      });
+    });
+    assert.ok(registeredHooks > 0);
+    assert.ok(warnings.some((w) => w.includes('18900')));
+  } finally {
+    if (prevUrl === undefined) delete process.env.LOOM_URL;
+    else process.env.LOOM_URL = prevUrl;
+    if (prevPort === undefined) delete process.env.LOOM_PORT;
+    else process.env.LOOM_PORT = prevPort;
+  }
 });
 
 test('OpenClaw route helpers normalize usage, AgentMessage blocks, record IDs, and immutable guards', () => {

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  configuredDataDir,
   ensureService,
   findService,
+  projectRoot,
   type ServiceInfo,
   type ServiceOptions,
   serviceOptions,
@@ -184,14 +186,33 @@ function synthesizeRequestFromLlmInput(event: OpenClawLlmInputEvent): Record<str
   };
 }
 
-function resolveServiceConfig(config: OpenClawLoomConfig): ResolvedServiceConfig {
-  const defaults = serviceOptions();
-  const rawBaseUrl = config.baseUrl ?? defaults.baseUrl;
-  const loopbackBaseUrl = normalizeLoopbackBaseUrl(rawBaseUrl) ?? 'http://127.0.0.1:4321';
+const DEFAULT_LOOM_BASE_URL = 'http://127.0.0.1:18900';
+
+function resolveServiceConfig(
+  config: OpenClawLoomConfig,
+  logger?: OpenClawPluginApi['logger'],
+): ResolvedServiceConfig {
+  let defaultBaseUrl = DEFAULT_LOOM_BASE_URL;
+  let defaultDataDir = configuredDataDir();
+  let defaultCliPath = join(projectRoot, 'bin', 'loom.js');
+  try {
+    const defaults = serviceOptions();
+    defaultBaseUrl = defaults.baseUrl;
+    defaultDataDir = defaults.dataDir;
+    defaultCliPath = defaults.cliPath;
+  } catch (error) {
+    logger?.warn?.(
+      `[context-loom] Invalid LOOM_URL/LOOM_PORT in environment; falling back to ${DEFAULT_LOOM_BASE_URL}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  const rawBaseUrl = config.baseUrl ?? defaultBaseUrl;
+  const loopbackBaseUrl = normalizeLoopbackBaseUrl(rawBaseUrl) ?? DEFAULT_LOOM_BASE_URL;
   return {
     baseUrl: loopbackBaseUrl,
-    dataDir: config.dataDir ? resolve(config.dataDir) : defaults.dataDir,
-    cliPath: defaults.cliPath,
+    dataDir: config.dataDir ? resolve(config.dataDir) : defaultDataDir,
+    cliPath: defaultCliPath,
   };
 }
 
@@ -217,7 +238,7 @@ export function createOpenClawPlugin(deps: OpenClawPluginDeps = {}): OpenClawPlu
         api.logger?.warn?.(`[context-loom] ${warning}`);
       }
 
-      const serviceConfig = resolveServiceConfig(pluginConfig);
+      const serviceConfig = resolveServiceConfig(pluginConfig, api.logger);
       const baseUrl = serviceConfig.baseUrl;
 
       let stopped = false;
