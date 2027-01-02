@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
 import { object } from './protocol.ts';
@@ -81,14 +88,25 @@ export function createAntigravityRoutes(deps: AntigravityRoutesDeps) {
 
   const persistMetaNow = () => {
     persistTimer = undefined;
+    const resolvedDir = resolve(dataDir);
+    const tmpPath = join(
+      resolvedDir,
+      `${META_FILENAME}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+    );
     try {
-      mkdirSync(resolve(dataDir), { recursive: true });
+      mkdirSync(resolvedDir, { recursive: true });
       const serializable: Record<string, AntigravitySessionHookMeta> = {};
       for (const [id, meta] of sessionMeta) {
         serializable[id] = meta;
       }
-      writeFileSync(metaPath, JSON.stringify(serializable), { mode: 0o600, encoding: 'utf8' });
+      writeFileSync(tmpPath, JSON.stringify(serializable), { mode: 0o600, encoding: 'utf8' });
+      renameSync(tmpPath, metaPath);
     } catch {
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      } catch {
+        // Ignore temp file cleanup errors.
+      }
       // Best-effort cache: unwritable dataDir must never fail hooks or server shutdown.
     }
   };

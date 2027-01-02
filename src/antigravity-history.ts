@@ -253,11 +253,24 @@ export function normalizeAntigravityUsage(raw: {
 export function inferAntigravityProvider(model: string | null): string {
   const lower = (model ?? '').trim().toLowerCase();
   if (!lower) return 'antigravity';
-  if (lower.startsWith('gemini') || lower.includes('neon') || lower.includes('helium')) {
+  if (
+    lower.startsWith('gemini') ||
+    lower.includes('neon') ||
+    lower.includes('helium') ||
+    lower.includes('carbon') ||
+    lower.includes('hydrogen') ||
+    lower.includes('argon') ||
+    lower.includes('orchestrator')
+  ) {
     return 'google';
   }
   if (lower.startsWith('claude')) return 'anthropic';
-  if (lower.startsWith('gpt-') || lower.startsWith('o1') || lower.startsWith('o3')) {
+  if (
+    lower.startsWith('gpt-') ||
+    lower.startsWith('o1') ||
+    lower.startsWith('o3') ||
+    lower.startsWith('o4')
+  ) {
     return 'openai';
   }
   return 'antigravity';
@@ -331,13 +344,18 @@ function readSubagentMetadata(
   return { links, parentWorkspace };
 }
 
+/**
+ * Build a versioned identity including device+inode (`dev:ino`) and content-change dimensions
+ * (`size:mtimeMs`) so deferred Trash purge guards and trashed-session revive detect in-place
+ * transcript appends reliably across filesystems and Windows 64-bit NTFS inodes.
+ */
 function fileIdentity(stat: {
   dev?: number | bigint;
   ino?: number | bigint;
-  size: number;
-  mtimeMs: number;
+  size: number | bigint;
+  mtimeMs: number | bigint;
 }): string {
-  return `v1:${String(stat.ino ?? 0)}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+  return `v1:${String(stat.dev ?? 0)}:${String(stat.ino ?? 0)}:${String(stat.size)}:${Math.trunc(Number(stat.mtimeMs))}`;
 }
 
 /**
@@ -436,12 +454,17 @@ export async function discoverAntigravitySessionArtifacts(
       const fullPath = join(logsDir, ANTIGRAVITY_TRANSCRIPT_FULL);
       const compactPath = join(logsDir, ANTIGRAVITY_TRANSCRIPT_COMPACT);
       let transcriptPath: string | null = null;
-      let transcriptStat: Awaited<ReturnType<typeof lstat>> | null = null;
+      let transcriptStat: {
+        dev: bigint;
+        ino: bigint;
+        size: bigint;
+        mtimeMs: bigint;
+      } | null = null;
 
       for (const candidate of [fullPath, compactPath]) {
         try {
-          const st = await lstat(candidate);
-          if (st.isFile() && !st.isSymbolicLink() && st.size > 0) {
+          const st = await lstat(candidate, { bigint: true });
+          if (st.isFile() && !st.isSymbolicLink() && st.size > 0n) {
             transcriptPath = candidate;
             transcriptStat = st;
             break;
@@ -464,8 +487,8 @@ export async function discoverAntigravitySessionArtifacts(
         path: transcriptPath,
         dir: dirname(transcriptPath),
         identity: fileIdentity(transcriptStat),
-        size: transcriptStat.size,
-        mtimeMs: transcriptStat.mtimeMs,
+        size: Number(transcriptStat.size),
+        mtimeMs: Number(transcriptStat.mtimeMs),
         parentSession: null,
         subagentRole: null,
         workspacePath: null,
